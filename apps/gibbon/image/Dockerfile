@@ -73,16 +73,21 @@ RUN tar -xzf ./gibbon/installer/modules.tar.gz -C ./${GIBBON_PATH}/
 
 # twig/twig and phpoffice/phpspreadsheet: the bundle's 3.11.3 and 1.30.0 have critical advisories. These versions are
 # the newest at least 14 days old in Gibbon's own ranges (twig ^3.3, phpspreadsheet ^1.29), and the build checks each
-# one's release commit too. The bundle's composer.json resolves for PHP 8.0, and twig 3.21 and later need 8.1; this
-# image runs PHP 8.3. The bundle's moneyphp/money (Gibbon's payment library) asks for the bcmath extension, which this
-# image has never had; Composer is told so, and the update leaves that package as it is. Twig 3.30 no longer needs
-# symfony/polyfill-php81 (PHP 8.3 has those functions), so Composer removes it. Upstream's id and file list are
-# recorded first, so that refresh-vendor.sh can put the new libraries on sites the bundle installed
-# (tests/php-vendor.test.sh).
-ARG TWIG_VERSION=v3.30.0
-ARG TWIG_COMMIT=8c737079b726af72ff8ef3c595be9f6a810ea1ef
-ARG PHPSPREADSHEET_VERSION=1.30.7
-ARG PHPSPREADSHEET_COMMIT=f5dd9c1f084d336ea63cf53099533e061a9c157a
+# one's release commit too. One exception, for a security release (AJ, 2026-11-27): twig 3.31.1, out on 2026-11-24, is
+# pinned before it is 14 days old. Nine advisories published on 2026-11-23 and 24 (sandbox bypasses and a missing
+# autoescape; CVE-2026-133763 to 133772 except 133769, which is twig/html-extra's) affect every twig before it, 3.30.0
+# included, and Composer refuses to install an affected version, so no Gibbon image could be built. 3.31.1's commit
+# (TWIG_COMMIT) is the one the v3.31.1 tag in twigphp/Twig points at. phpspreadsheet 1.30.8 (2026-11-07, "Security
+# patches") is the newest 1.x at least 14 days old; the 1.x branch gets no more fixes after 1.30.9.
+# The bundle's composer.json resolves for PHP 8.0, and twig 3.20 and later need 8.1; this image runs PHP 8.3. The
+# bundle's moneyphp/money (Gibbon's payment library) asks for the bcmath extension, which this image has never had;
+# Composer is told so, and the update leaves that package as it is. Twig 3.31 doesn't need symfony/polyfill-php81 (PHP
+# 8.3 has those functions), so Composer removes it. Upstream's id and file list are recorded first, so that
+# refresh-vendor.sh can put the new libraries on sites the bundle installed (tests/php-vendor.test.sh).
+ARG TWIG_VERSION=v3.31.1
+ARG TWIG_COMMIT=6f6ec372231b53d1d564567a78beb8844cafa132
+ARG PHPSPREADSHEET_VERSION=1.30.8
+ARG PHPSPREADSHEET_COMMIT=8cbf46b81d25f5e8af8b5710b841ec0462c63421
 COPY --from=composer:2 /usr/bin/composer /usr/local/bin/composer
 RUN cd /clouve/${GIBBON_PATH} \
     && /clouve/gibbon/installer/refresh-vendor.sh --id vendor > /clouve/gibbon/vendor-upstream.id \

@@ -535,9 +535,10 @@ Verifying integration views...
 
 Gibbon copies its code, `vendor/` included, onto the site's volume at install, and again only when its version
 changes. An image can carry newer PHP libraries than the ones a site of the same Gibbon version was installed with:
-Clouve's 4.5.6 image has twig/twig 3.30.0 and phpoffice/phpspreadsheet 1.30.7, for critical advisories in the
-bundle's 3.11.3 and 1.30.0. So at every start, before Apache, `installer/refresh-vendor.sh` puts the image's `vendor/`
-on a site that runs the image's Gibbon version, when the site's `vendor/` is still the one a Clouve image put there:
+Clouve's images carry twig/twig 3.31.1 and phpoffice/phpspreadsheet 1.30.8 (4.5.6's images had 3.30.0 and 1.30.7),
+for critical advisories in the bundle's 3.11.3 and 1.30.0. So at every start, before Apache,
+`installer/refresh-vendor.sh` puts the image's `vendor/` on a site that runs the image's Gibbon version, when the
+site's `vendor/` is still the one a Clouve image put there:
 
 - It compares the package list (`vendor/composer/installed.json`) and every package file with what a Clouve image
   installed, packages under `vendor/composer/` (such as composer/pcre) included. Only the files Composer writes itself

@@ -131,7 +131,7 @@ installed() {
   printf '\n    ],\n    "dev": false,\n    "dev-package-names": []\n}\n'
 }
 UPSTREAM=(twig/twig:v3.11.3 phpoffice/phpspreadsheet:1.30.0 psr/log:1.1.4)
-IMAGE=(twig/twig:v3.30.0 phpoffice/phpspreadsheet:1.30.7 psr/log:1.1.4)
+IMAGE=(twig/twig:v3.31.1 phpoffice/phpspreadsheet:1.30.8 psr/log:1.1.4)
 
 # vendor_tree DIR TAG PACKAGES...: a vendor/ with a package list and a file that says which tree it is.
 vendor_tree() {

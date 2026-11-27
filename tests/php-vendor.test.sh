@@ -23,7 +23,7 @@
 #     version, and a restart doesn't copy again;
 #   - the site still works: Gibbon signs its admin in, serves the dashboard,
 #     Manage Users and a Students report (Twig pages) with no Twig or PHP
-#     error, exports that report as an XLSX file (PhpSpreadsheet) and never
+#     error, exports that report as an XLSX file (PhpSpreadsheet), reads it back and never
 #     serves its clouve/ state folder; Moodle serves its front page (not an
 #     upgrade page), signs its admin in and serves the dashboard (/my/), and
 #     JmesPath\search() runs under the site's own config.php and autoloader.
@@ -50,11 +50,11 @@ OLD_REF=0a9c049
 
 declare -A PKG_DIR=([gibbon]=/clouve/gibbon/gibbon-30.0.01 [moodle]=/clouve/moodle/moodle-5.3)
 declare -A EXPECT=(
-  [gibbon]="twig/twig=v3.30.0 phpoffice/phpspreadsheet=1.30.7"
+  [gibbon]="twig/twig=v3.31.1 phpoffice/phpspreadsheet=1.30.8"
   [moodle]="mtdowling/jmespath.php=2.9.2"
 )
 # Packages that may differ from the old image: the updated ones and the dependencies Composer had to move with them.
-# twig 3.30 needs PHP 8.1 and no longer the PHP 8.1 polyfill, so Composer removes symfony/polyfill-php81 (PHP 8.3 has
+# twig 3.31 needs PHP 8.1 and no longer the PHP 8.1 polyfill, so Composer removes symfony/polyfill-php81 (PHP 8.3 has
 # those functions built in).
 declare -A MAY_CHANGE=(
   [gibbon]="twig/twig phpoffice/phpspreadsheet symfony/polyfill-php81"
@@ -332,6 +332,9 @@ for app in "${APPS[@]}"; do
       ct=$(curl -s -o "$x" -w "%{content_type}" -c "$j" -b "$j" \
         "http://localhost/export.php?q=/modules/Students/report_transport_student.php&format=export")
       echo "export type=$ct zip=$(head -c 2 "$x")"
+      # The file read back through the site'"'"'s own autoloader: phpspreadsheet'"'"'s readers, which Import From File uses
+      # (IOFactory::load) and which 1.30.8 changed most.
+      echo "read $(php -r '"'"'require "/var/www/html/vendor/autoload.php"; try { $b = \PhpOffice\PhpSpreadsheet\IOFactory::load($argv[1]); echo $b->getSheetCount() > 0 && $b->getActiveSheet()->getHighestRow() > 0 ? "ok" : "empty"; } catch (\Throwable $e) { echo "failed"; }'"'"' "$x" 2>/dev/null)"
       echo "state code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost/clouve/installed/vendor-id)"
       rm -f "$j" "$h" "$x"' 2>&1)"
     assert_eq "Gibbon signs its admin in" "signin=yes" "$(sed -n 1p <<< "$out")"
@@ -345,6 +348,8 @@ for app in "${APPS[@]}"; do
       *spreadsheetml*zip=PK) pass "Gibbon exports the report as an XLSX file" ;;
       *) fail "Gibbon exports the report as an XLSX file"; printf '       %s\n' "$exp" ;;
     esac
+    assert_eq "PhpSpreadsheet reads the exported file back (its readers, as Import From File uses them)" "read ok" \
+      "$(grep '^read ' <<< "$out")"
     if docker logs "$A" 2>&1 | grep -qE 'PHP (Fatal|Parse) error|Twig\\Error'; then
       fail "the container's log has no PHP fatal or Twig error"
     else
