@@ -260,7 +260,7 @@ bash tests/gibbon-root-paths.test.sh [--image <name>=<ref>]... [--no-docker]
 # when its upgrade is cut off. The old Moodle's Classic theme is never copied back, and after the upgrade a config.php
 # line that only forces Classic becomes a comment (php -l checked). The last run uses the real metadata of the previous
 # pinned Moodle and the Dockerfile's, downloaded once (about 190 MB, checksums checked) into
-# ~/.cache/magneto/moodle-tarballs. Needs Docker: it runs in php:8.3-apache, the image's base
+# magneto/moodle-tarballs under devenv/.local/cache (on Clouve's machine, else your per-user cache folder). Needs Docker: it runs in php:8.3-apache, the image's base
 bash tests/moodle-upgrade-plugins.test.sh
 # The same, with real plugins as the added ones: a folder of plugin ZIPs as Install plugins takes them
 MOODLE_PLUGIN_ZIPS=<folder> bash tests/moodle-upgrade-plugins.test.sh

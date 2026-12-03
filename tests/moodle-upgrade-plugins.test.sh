@@ -46,7 +46,8 @@
 # Runs in the php:8.3-apache image (the Moodle image's base), because it needs
 # PHP, root and the www-data user. Needs Docker, and network the first time: the
 # two Moodle releases are downloaded once (about 190 MB), checked against their
-# sha256 and kept in ~/.cache/magneto/moodle-tarballs (MOODLE_TARBALL_CACHE).
+# sha256 and kept in <cache base>/magneto/moodle-tarballs (MOODLE_TARBALL_CACHE overrides it): the base is
+# $CLOUVE_LOCAL/cache, else devenv/.local/cache beside this clone, else the usual per-user cache folder.
 # Set TEST_PHP_IMAGE to use another image, for example
 # mirror.gcr.io/library/php:8.3-apache.
 #
@@ -72,7 +73,9 @@ if [[ "${1:-}" != "--in-container" ]]; then
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
   }
   # fetch_tarball URL SHA256: the release in the cache, downloaded once and checked every time.
-  CACHE="${MOODLE_TARBALL_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/magneto/moodle-tarballs}"
+  # shellcheck source=../lib/new-disk-passes.sh
+  . "$REPO_DIR/lib/new-disk-passes.sh"
+  CACHE="${MOODLE_TARBALL_CACHE:-$(nd_cache_base)/magneto/moodle-tarballs}"
   fetch_tarball() {
     local file="$CACHE/$2.tgz"
     mkdir -p "$CACHE" || return 1

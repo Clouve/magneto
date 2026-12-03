@@ -9,17 +9,38 @@
 # Source this file. It only defines functions and changes no shell option. It runs on bash 3.2 (the version macOS ships)
 # and needs git and python3 (its standard library only).
 #
+#   nd_cache_base                     the base folder of magneto's test caches
 #   nd_pass_dir                       the folder of the records
 #   nd_source_hash APP_DIR            the hash of the app's source (status 1 outside a git work tree)
 #   nd_record_pass APP HASH SETTLE [IMAGE..]  records a pass for APP at that source, its settle and its images
 #   nd_has_pass APP APP_DIR           status 0 when APP has a full pass (a settle of 90 s or more) for its current source
 #
-# The records live in ${MAGNETO_NEW_DISK_PASS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/magneto/new-disk-passes}, one file
-# per app, never in the repository. Errors start with ✗ and go to stderr.
+# The records live in <cache base>/magneto/new-disk-passes (MAGNETO_NEW_DISK_PASS_DIR overrides it), one file per app,
+# never in the repository. See nd_cache_base for the base. Errors start with ✗ and go to stderr.
+
+# The clone this file is in, found from the file itself (lib/ is one folder below the clone's top).
+_ND_CLONE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# nd_cache_base: where magneto's test caches go. $CLOUVE_LOCAL/cache when CLOUVE_LOCAL is set; else devenv/.local/cache
+# when a devenv checkout sits beside this clone (the way Clouve's machines are laid out); else the usual per-user cache
+# folder, for developers who have only this repository. The tests use <base>/magneto/....
+nd_cache_base() {
+    if [ -n "${CLOUVE_LOCAL:-}" ]; then
+        printf '%s\n' "$CLOUVE_LOCAL/cache"
+    elif [ -d "$_ND_CLONE/../devenv/.local" ]; then
+        printf '%s\n' "$(cd "$_ND_CLONE/../devenv/.local" && pwd)/cache"
+    else
+        printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}"
+    fi
+}
 
 # nd_pass_dir: the folder that holds one record per app.
 nd_pass_dir() {
-    printf '%s\n' "${MAGNETO_NEW_DISK_PASS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/magneto/new-disk-passes}"
+    if [ -n "${MAGNETO_NEW_DISK_PASS_DIR:-}" ]; then
+        printf '%s\n' "$MAGNETO_NEW_DISK_PASS_DIR"
+    else
+        printf '%s/magneto/new-disk-passes\n' "$(nd_cache_base)"
+    fi
 }
 
 # nd_source_hash APP_DIR: a sha256 over the app's files in byte order of their paths: for each, its path relative to
