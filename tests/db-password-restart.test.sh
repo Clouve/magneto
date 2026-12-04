@@ -19,7 +19,7 @@
 # namespace, so no Docker bridge is used. It never prints a password, and none is on a command line: the settings go
 # in mode 600 env files, a password reaches docker exec by its variable's name alone, and grep reads it from a file.
 #
-# The images are r.clv.zone/e2eorg/<name>:latest unless --image NAME=REF names another; they must be on this machine
+# The images are r0.clv.zone/e2eorg/<name>:latest unless --image NAME=REF names another; they must be on this machine
 # (./build.sh <app> first). Needs Docker and python3 with PyYAML. About 10 minutes for the four apps.
 #
 # Usage: bash tests/db-password-restart.test.sh [--image NAME=REF]... [wordpress|odoo|nextcloud|owncloud]...
@@ -121,7 +121,7 @@ run_service() {
   local name="$PREFIX$app-$svc"
   [ "$purpose" = Database ] && name="$PREFIX$app-db"
   docker run -d --pull=never --name "$name" --network "$net" --env-file "$env" "${mounts[@]}" \
-    "${IMAGE[$svc]:-r.clv.zone/e2eorg/$svc:latest}" > /dev/null
+    "${IMAGE[$svc]:-r0.clv.zone/e2eorg/$svc:latest}" > /dev/null
 }
 
 # answer APP PORT PATH MARK: the app's answer to GET PATH as "<http code> <db-error|clean> <marked|unmarked>" (MARK is
@@ -215,7 +215,7 @@ for app in "${APPS[@]}"; do
   port="$(awk -v s="$APP_SVC" '$1 == s {print $3}' <<< "$lines")"
   missing=""
   while read -r svc _ _ _; do
-    docker image inspect "${IMAGE[$svc]:-r.clv.zone/e2eorg/$svc:latest}" > /dev/null 2>&1 || missing="$missing $svc"
+    docker image inspect "${IMAGE[$svc]:-r0.clv.zone/e2eorg/$svc:latest}" > /dev/null 2>&1 || missing="$missing $svc"
   done <<< "$lines"
   [ -z "$missing" ] || { fail "$app: the images are on this machine (missing:$missing; ./build.sh $app, or --image)"; continue; }
 
@@ -249,7 +249,7 @@ for app in "${APPS[@]}"; do
     local -a mounts=() v
     if [ "$app_vols" != - ]; then IFS=, read -r -a v <<< "$app_vols"; for one in "${v[@]}"; do mounts+=(-v "$PREFIX$app-${one%%:*}:${one#*:}"); done; fi
     docker run -d --pull=never --name "$PREFIX$app-app" --network "container:$PREFIX$app-db" --env-file "$1" "${mounts[@]}" \
-      "${IMAGE[$APP_SVC]:-r.clv.zone/e2eorg/$APP_SVC:latest}" > /dev/null
+      "${IMAGE[$APP_SVC]:-r0.clv.zone/e2eorg/$APP_SVC:latest}" > /dev/null
   }
   start_app "$WORK/$app.$APP_SVC.env"
   if serves "$app" "$port" "${PATH_OF[$app]}" 900; then

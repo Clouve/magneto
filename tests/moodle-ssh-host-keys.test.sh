@@ -95,7 +95,7 @@ fingerprints() {
 for name in "${NAMES[@]}"; do
   echo
   echo "$name"
-  image="r.clv.zone/e2eorg/$name:$TAG"
+  image="r0.clv.zone/e2eorg/$name:$TAG"
   if ! docker image inspect "$image" >/dev/null 2>&1; then
     fail "$image is on this machine (run ./build.sh moodle first)"
     continue

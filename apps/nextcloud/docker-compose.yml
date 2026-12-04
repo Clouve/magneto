@@ -3,7 +3,7 @@
 # clv-docker-compose.yml is the marketplace projection of the same pod.
 services:
   nextcloud:
-    image: r.clv.zone/e2eorg/nextcloud
+    image: r0.clv.zone/e2eorg/nextcloud
     container_name: nextcloud_app
     restart: unless-stopped
     ports:
@@ -44,7 +44,7 @@ services:
       start_period: 60s
 
   nextcloud-mariadb:
-    image: r.clv.zone/e2eorg/nextcloud-mariadb
+    image: r0.clv.zone/e2eorg/nextcloud-mariadb
     container_name: nextcloud_mariadb
     restart: unless-stopped
     environment:
@@ -65,7 +65,7 @@ services:
       retries: 5
 
   magneto-agent:
-    image: r.clv.zone/clouveinc/magneto-agent
+    image: r0.clv.zone/clouveinc/magneto-agent
     container_name: nextcloud_magneto_agent
     restart: unless-stopped
     ports:

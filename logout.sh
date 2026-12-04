@@ -12,17 +12,53 @@
 # Run this script before logging in as a different user on the same registry.
 #
 # Usage:
-#   ./logout.sh              # Remove stored credential for r.clv.zone
+#   ./logout.sh              # Remove stored credential for this machine's rig's Harbor image host
 #   ./logout.sh <registry>   # Remove stored credential for another registry
+#
+# With no registry named, it clears this machine's own rig's Harbor image host: the RIG_REGISTRY_HOST that
+# devenv/rig --env prints in the devenv checkout next to magneto (r0.clv.zone on rig 0, r1.clv.zone on rig 1; docs
+# architecture/multi-rig.md), the host build.sh --push uses with no REGISTRY. On a machine that isn't a rig, with no
+# devenv beside magneto, or with a rig definition that names no host or a production one, it clears nothing and says
+# why. tests/logout.test.sh checks this.
 #
 # Typical flow when switching robot accounts:
 #   ./logout.sh
-#   docker login r.clv.zone -u 'robot$<project>+<name>' -p '<secret>'
+#   docker login <RIG_REGISTRY_HOST> -u 'robot$<project>+<name>' -p '<secret>'
 #   ./build.sh apps/ai-studio --push
 
 set -e
 
-REGISTRY="${1:-r.clv.zone}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEVENV_RIG="$(cd "$SCRIPT_DIR/.." && pwd)/devenv/rig"
+# The domains no rig's Harbor is ever under: production's, as in build.sh.
+PRODUCTION_REGISTRY_DOMAINS="clouve.com cr0.io"
+
+# no_default WHY: with no registry named and no rig image host to clear, say why and how to name one, and stop.
+no_default() {
+    echo "✗ With no registry named, logout.sh clears this machine's rig's Harbor image host, and $1. On a rig's" \
+        "own machine, run $DEVENV_RIG --set <rig>; anywhere else, name the registry: ./logout.sh <registry>" >&2
+    exit 1
+}
+
+if [ -n "${1:-}" ]; then
+    REGISTRY="$1"
+else
+    if [ ! -x "$DEVENV_RIG" ]; then
+        no_default "there is no $DEVENV_RIG"
+    fi
+    if ! RIG_ENV="$("$DEVENV_RIG" --env 2>/dev/null)"; then
+        no_default "devenv/rig --env failed ($("$DEVENV_RIG" --env 2>&1 >/dev/null | head -n 1 | cut -c1-240 || true))"
+    fi
+    REGISTRY="$(sed -n 's/^RIG_REGISTRY_HOST=//p' <<< "$RIG_ENV" | head -n 1 | tr '[:upper:]' '[:lower:]')"
+    if ! [[ "$REGISTRY" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$ ]]; then
+        no_default "devenv/rig --env names no RIG_REGISTRY_HOST that is a host name"
+    fi
+    for domain in $PRODUCTION_REGISTRY_DOMAINS; do
+        if [ "${REGISTRY%%:*}" = "$domain" ] || [[ "${REGISTRY%%:*}" == *".$domain" ]]; then
+            no_default "devenv/rig --env names $REGISTRY, a production registry, as this rig's RIG_REGISTRY_HOST"
+        fi
+    done
+fi
 CONFIG_FILE="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
 
 if ! command -v docker &> /dev/null; then

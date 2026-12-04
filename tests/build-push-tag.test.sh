@@ -32,9 +32,21 @@
 # found", and refuses when a lookup finds the tag or fails for another reason.
 # With --all it looks every target up before it builds any. No refusal echoes
 # the tag that was typed. PUSH_NEEDS_DATED_TAG=1 turns both rules on for any
-# registry. A local build (no --push), with or without --tag, works as before,
-# and so do pushes to the rig's registry (build-e2e.sh, and build.sh's
-# default), which also re-push the E2E suite's fixture tag.
+# registry. A local build (no --push), with or without --tag, works as before
+# on any machine and tags the names the compose files run (r0.clv.zone/e2eorg),
+# and so do pushes to the machine's own rig's registry (build-e2e.sh, and
+# build.sh's push with no REGISTRY), which also re-push the E2E suite's fixture
+# tag. That registry is the RIG_REGISTRY_HOST that devenv/rig --env prints, in
+# the devenv checkout next to build.sh (a stub here): r0.clv.zone on rig 0's
+# machine, r1.clv.zone on rig 1's. Every other rig's Harbor follows
+# both rules, and so does every Harbor on a machine that isn't a rig or has no
+# devenv/rig, where build.sh --push with no REGISTRY pushes nothing. A rig
+# definition that names a host a production wrapper pushes to gets no
+# exemption, and the production wrappers never ask devenv/rig. The retired
+# registry.clouve.dev and r.clv.zone (rig 0's image host until 2026-12-03) are
+# held to both rules like any other host.
+# build-e2e.sh pushes to the e2eorg project on the machine's own rig and builds
+# nothing on a machine that isn't a rig or has no devenv beside it.
 #
 # Runs copies of build.sh and the four wrappers against three fake apps in a
 # temporary directory, with `docker` stubbed on PATH. Every docker call is
@@ -104,20 +116,44 @@ esac
 EOF
 chmod +x "$WORK/bin/docker"
 
-# run SCRIPT ARGS... -> sets RC, CALLS_TXT, OUT_TXT. Call it directly (not in $(...)). SCRIPT is relative to the
-# sandbox's magneto folder, or, with RUN_DIR set, run as given from RUN_DIR (the app-directory mode).
+# devenv/rig stub beside the sandbox's magneto: build-e2e.sh and build.sh ask it for this machine's rig. It prints a
+# rig definition whose RIG_REGISTRY_HOST is $FAKE_RIG_REGISTRY (r0.clv.zone, rig 0's, unless set), one with no
+# RIG_REGISTRY_HOST with FAKE_RIG_NO_REGISTRY=1, or, with FAKE_RIG_FAILS=1, fails the way it does on a machine that
+# isn't a rig: its reason on the first stderr line, and a second line build.sh's one-line refusal leaves out. Each
+# call is recorded in $RIG_LOG.
+mkdir -p "$WORK/devenv"
+cat > "$WORK/devenv/rig" <<'EOF'
+#!/bin/bash
+echo "rig $*" >> "${RIG_LOG:-/dev/null}"
+[ "$1" = "--env" ] || exit 2
+if [ -n "${FAKE_RIG_FAILS:-}" ]; then
+  echo "rig: this machine has no rig (stub's reason)" >&2
+  echo "the stub's second stderr line" >&2
+  exit 1
+fi
+printf 'RIG=rigX\nRIG_HOST=rigx.clouve.dev\n'
+[ -n "${FAKE_RIG_NO_REGISTRY:-}" ] || printf 'RIG_REGISTRY_HOST=%s\n' "${FAKE_RIG_REGISTRY:-r0.clv.zone}"
+EOF
+chmod +x "$WORK/devenv/rig"
+
+# run SCRIPT ARGS... -> sets RC, CALLS_TXT, OUT_TXT and RIG_TXT (the devenv/rig calls). Call it directly (not in
+# $(...)). SCRIPT is relative to the sandbox's magneto folder, or, with RUN_DIR set, run as given from RUN_DIR (the
+# app-directory mode).
 run() {
   local script="$1" state rc=0
   shift
   state="$(mktemp -d "$WORK/state.XXXX")"
   if [ -n "${RUN_DIR:-}" ]; then
-    (cd "$RUN_DIR" && CALLS="$state/calls.log" PATH="$WORK/bin:$PATH" bash "$script" "$@") > "$state/out.log" 2>&1 || rc=$?
+    (cd "$RUN_DIR" && CALLS="$state/calls.log" RIG_LOG="$state/rig.log" PATH="$WORK/bin:$PATH" bash "$script" "$@") \
+      > "$state/out.log" 2>&1 || rc=$?
   else
-    CALLS="$state/calls.log" PATH="$WORK/bin:$PATH" bash "$M/$script" "$@" > "$state/out.log" 2>&1 || rc=$?
+    CALLS="$state/calls.log" RIG_LOG="$state/rig.log" PATH="$WORK/bin:$PATH" bash "$M/$script" "$@" \
+      > "$state/out.log" 2>&1 || rc=$?
   fi
-  touch "$state/calls.log"
+  touch "$state/calls.log" "$state/rig.log"
   CALLS_TXT="$(cat "$state/calls.log")"
   OUT_TXT="$(cat "$state/out.log")"
+  RIG_TXT="$(cat "$state/rig.log")"
   RC="$rc"
 }
 
@@ -128,7 +164,8 @@ reg_of() { sed -n 's/^export REGISTRY=//p' "$SRC/$1"; }
 UAT_REG="$(reg_of build-uat.sh)"
 PROD_REG="$(reg_of build-prod.sh)"
 DEV_REG="$(reg_of build-dev.sh)"
-E2E_REG="$(reg_of build-e2e.sh)"
+# build-e2e.sh pushes to the machine's rig: its RIG_REGISTRY_HOST (the stub's r0.clv.zone), project e2eorg.
+E2E_REG="r0.clv.zone/e2eorg"
 for v in UAT_REG PROD_REG DEV_REG E2E_REG; do
   if [ -z "${!v}" ]; then fail "read $v from its wrapper"; fi
 done
@@ -141,6 +178,22 @@ refused() {
   if [ "$RC" -ne 0 ]; then pass "$label: exits non-zero"; else fail "$label: exits non-zero"; fi
   assert_eq "$label: says why in one line" 1 "$(grep -c . <<< "$OUT_TXT")"
   assert_contains "$label: names the fix" "$OUT_TXT" "--push needs --tag <YYYY.MM.DD>"
+  assert_eq "$label: no docker call at all" 0 "$(grep -c . <<< "$CALLS_TXT")"
+}
+
+# refused_norig <label> SCRIPT ARGS...: a push with no REGISTRY on a machine whose rig registry is unknown: exits
+# non-zero with one line that names the fix (devenv/rig --set <rig> on a rig's own machine, or REGISTRY), never the
+# build-<env>.sh wrappers (they push to dev, UAT or prod), and calls no docker command.
+refused_norig() {
+  local label="$1"
+  shift
+  run "$@"
+  if [ "$RC" -ne 0 ]; then pass "$label: exits non-zero"; else fail "$label: exits non-zero"; fi
+  assert_eq "$label: says why in one line" 1 "$(grep -c . <<< "$OUT_TXT")"
+  assert_contains "$label: names devenv/rig --set" "$OUT_TXT" "devenv/rig --set <rig>"
+  assert_contains "$label: names REGISTRY" "$OUT_TXT" "REGISTRY"
+  assert_lacks "$label: never points to a production wrapper" "$OUT_TXT" "build-<env>.sh"
+  assert_lacks "$label: never points to a wrapper at all" "$OUT_TXT" "wrapper"
   assert_eq "$label: no docker call at all" 0 "$(grep -c . <<< "$CALLS_TXT")"
 }
 
@@ -253,13 +306,32 @@ assert_lacks "and pushes nothing" "$CALLS_TXT" "--push"
 run build-prod.sh alpha --tag 2026.11.11
 assert_eq "prod alpha --tag 2026.11.11 (local): exits 0" 0 "$RC"
 run build.sh alpha --push
-assert_eq "build.sh alpha --push: exits 0" 0 "$RC"
-assert_contains "pushes :latest as before" "$CALLS_TXT" "--tag r.clv.zone/e2eorg/alpha --provenance"
+assert_eq "build.sh alpha --push on rig 0's machine: exits 0" 0 "$RC"
+assert_contains "pushes :latest to rig 0's Harbor as before" "$CALLS_TXT" "--tag r0.clv.zone/e2eorg/alpha --provenance"
+assert_contains "... which it learns from devenv/rig --env" "$RIG_TXT" "rig --env"
+run build.sh alpha
+assert_eq "build.sh alpha (local): asks devenv/rig nothing" "" "$RIG_TXT"
 refused "build-dev.sh alpha --push (it would move dev's :latest)" build-dev.sh alpha --push
 REGISTRY="$DEV_REG" refused "REGISTRY=$DEV_REG build.sh alpha --push" build.sh alpha --push
 run build-e2e.sh alpha --push
 assert_eq "build-e2e.sh alpha --push: exits 0" 0 "$RC"
 assert_contains "pushes :latest to the rig's registry as before" "$CALLS_TXT" "--tag $E2E_REG/alpha --provenance"
+FAKE_RIG_REGISTRY=r1.clv.zone run build-e2e.sh alpha --push
+assert_eq "build-e2e.sh on rig 1's machine: exits 0" 0 "$RC"
+assert_contains "build-e2e.sh on rig 1's machine pushes to rig 1's Harbor" "$CALLS_TXT" \
+  "--tag r1.clv.zone/e2eorg/alpha --provenance"
+assert_lacks "... and not to rig 0's" "$CALLS_TXT" "r0.clv.zone/"
+FAKE_RIG_FAILS=1 run build-e2e.sh alpha --push
+if [ "$RC" -ne 0 ]; then pass "build-e2e.sh on a machine that isn't a rig: exits non-zero"; else
+  fail "build-e2e.sh on a machine that isn't a rig: exits non-zero"; fi
+assert_eq "build-e2e.sh on a machine that isn't a rig: no docker call at all" "" "$CALLS_TXT"
+mv "$WORK/devenv/rig" "$WORK/devenv/rig.off"
+run build-e2e.sh alpha --push
+if [ "$RC" -ne 0 ]; then pass "build-e2e.sh with no devenv/rig beside it: exits non-zero"; else
+  fail "build-e2e.sh with no devenv/rig beside it: exits non-zero"; fi
+assert_contains "build-e2e.sh with no devenv/rig beside it: says so" "$OUT_TXT" "devenv/rig"
+assert_eq "build-e2e.sh with no devenv/rig beside it: no docker call at all" "" "$CALLS_TXT"
+mv "$WORK/devenv/rig.off" "$WORK/devenv/rig"
 REGISTRY="dev.reg.clouve.com/clouveinc8" refused "dev's externalURL host, dev.reg.clouve.com" build.sh alpha --push
 echo "Every registry but the rig's follows both rules"
 REGISTRY="evil-$PROD_HOST/x" refused "a host that only ends in prod's host is held to the rules like any other" \
@@ -267,15 +339,127 @@ REGISTRY="evil-$PROD_HOST/x" refused "a host that only ends in prod's host is he
 REGISTRY="harbor.new-env.example/proj" refused "a registry no list names yet (a new environment's Harbor)" \
   build.sh alpha --push
 REGISTRY="$E2E_HOST.evil.com/x" refused "a host that only starts with the rig's isn't the rig's" build.sh alpha --push
-REGISTRY="registry.clouve.dev/e2eorg" run build.sh alpha --push
-assert_eq "the rig's other name, registry.clouve.dev, needs neither rule: exits 0" 0 "$RC"
+REGISTRY="registry.clouve.dev/e2eorg" refused "the retired rig name registry.clouve.dev" build.sh alpha --push
+REGISTRY="r.clv.zone/e2eorg" refused "the retired rig 0 image host r.clv.zone" build.sh alpha --push
 REGISTRY="$(printf '%s' "$E2E_HOST" | tr '[:lower:]' '[:upper:]'):443/e2eorg" run build.sh alpha --push
 assert_eq "the rig's host in upper case with a port: exits 0" 0 "$RC"
-if harbor_hosts e2e >/dev/null; then
-  for host in $(harbor_hosts e2e); do
-    REGISTRY="$host/e2eorg" run build.sh alpha --push
-    assert_eq "the rig's Harbor host $host (strato's values) needs neither rule: exits 0" 0 "$RC"
+
+echo "build.sh's push goes to this machine's own rig, and only that rig's Harbor needs neither rule"
+R1=r1.clv.zone
+FAKE_RIG_REGISTRY="$R1" run build.sh alpha --push
+assert_eq "build.sh alpha --push on rig 1's machine: exits 0" 0 "$RC"
+assert_contains "... pushes :latest to rig 1's Harbor" "$CALLS_TXT" "--tag $R1/e2eorg/alpha --provenance"
+assert_lacks "... and never names rig 0's r0.clv.zone" "$CALLS_TXT$OUT_TXT" "r0.clv.zone"
+FAKE_RIG_REGISTRY="$R1" run build.sh gamma --push
+assert_eq "build.sh gamma --push (an app and its db image) on rig 1's machine: exits 0" 0 "$RC"
+assert_eq "... both images go to rig 1's Harbor" 2 "$(grep -cF -- "--tag $R1/e2eorg/gamma" <<< "$CALLS_TXT")"
+assert_lacks "... and neither to rig 0's" "$CALLS_TXT$OUT_TXT" "r0.clv.zone"
+FAKE_RIG_REGISTRY="$R1" run build.sh --all --push
+assert_eq "build.sh --all --push on rig 1's machine: exits 0" 0 "$RC"
+assert_eq "... all four images go to rig 1's Harbor" 4 "$(grep -F -- "buildx build" <<< "$CALLS_TXT" | grep -cF -- "--tag $R1/e2eorg/")"
+assert_lacks "... and none to rig 0's" "$CALLS_TXT$OUT_TXT" "r0.clv.zone"
+FAKE_RIG_REGISTRY="$R1" RUN_DIR="$M/apps/alpha" run ../../build.sh ./ --push
+assert_eq "app-directory mode on rig 1's machine: exits 0" 0 "$RC"
+assert_contains "... pushes to rig 1's Harbor" "$CALLS_TXT" "--tag $R1/e2eorg/alpha --provenance"
+FAKE_RIG_REGISTRY="$R1" REGISTRY="r0.clv.zone/e2eorg" refused "rig 0's Harbor from rig 1's machine" \
+  build.sh alpha --push
+FAKE_RIG_REGISTRY="$R1" REGISTRY="R0.CLV.ZONE:443/e2eorg" refused "rig 0's Harbor from rig 1's machine, upper case" \
+  build.sh alpha --push
+REGISTRY="$R1/e2eorg" refused "rig 1's Harbor from rig 0's machine" build.sh alpha --push
+FAKE_RIG_REGISTRY="R1.Clv.Zone" REGISTRY="$R1/e2eorg" run build.sh alpha --push
+assert_eq "the machine's rig registry in mixed case: exits 0" 0 "$RC"
+FAKE_RIG_REGISTRY="$R1" run build.sh alpha
+assert_eq "build.sh alpha (local) on rig 1's machine: exits 0" 0 "$RC"
+assert_contains "... tags the name the compose files run" "$CALLS_TXT" "--tag r0.clv.zone/e2eorg/alpha:$DATE_TAG"
+assert_lacks "... and pushes nothing" "$CALLS_TXT" "--push"
+
+echo "A machine that isn't a rig pushes nowhere by default and has no rig registry"
+FAKE_RIG_FAILS=1 refused_norig "build.sh alpha --push on a machine that isn't a rig" build.sh alpha --push
+assert_contains "... with devenv's own reason, its first stderr line" "$OUT_TXT" "rig: this machine has no rig (stub's reason)"
+assert_lacks "... and only that line" "$OUT_TXT" "second stderr line"
+FAKE_RIG_FAILS=1 refused_norig "build.sh --all --push on a machine that isn't a rig" build.sh --all --push
+FAKE_RIG_FAILS=1 REGISTRY="r0.clv.zone/e2eorg" refused "rig 0's Harbor from a machine that isn't a rig" \
+  build.sh alpha --push
+FAKE_RIG_FAILS=1 REGISTRY="$R1/e2eorg" refused "rig 1's Harbor from a machine that isn't a rig" build.sh alpha --push
+FAKE_RIG_FAILS=1 run build.sh alpha
+assert_eq "build.sh alpha (local) on a machine that isn't a rig: exits 0" 0 "$RC"
+FAKE_RIG_NO_REGISTRY=1 refused_norig "a rig definition with no RIG_REGISTRY_HOST" build.sh alpha --push
+assert_contains "... says the definition names no RIG_REGISTRY_HOST" "$OUT_TXT" "RIG_REGISTRY_HOST"
+FAKE_RIG_REGISTRY='bad host!' refused_norig "a RIG_REGISTRY_HOST that isn't a host name" build.sh alpha --push
+mv "$WORK/devenv/rig" "$WORK/devenv/rig.off"
+refused_norig "build.sh alpha --push with no devenv/rig beside it" build.sh alpha --push
+assert_contains "... says there is no devenv/rig, and where it looked" "$OUT_TXT" "no $WORK/devenv/rig"
+REGISTRY="r0.clv.zone/e2eorg" refused "rig 0's Harbor with no devenv/rig beside it" build.sh alpha --push
+REGISTRY="$R1/e2eorg" refused "rig 1's Harbor with no devenv/rig beside it" build.sh alpha --push
+run build.sh alpha
+assert_eq "build.sh alpha (local) with no devenv/rig beside it: exits 0" 0 "$RC"
+assert_contains "... tags the name the compose files run" "$CALLS_TXT" "--tag r0.clv.zone/e2eorg/alpha:$DATE_TAG"
+run build-prod.sh alpha --push --tag 2026.11.11 --skip-new-disk-check
+assert_eq "build-prod.sh with no devenv/rig beside it: exits 0 as before" 0 "$RC"
+mv "$WORK/devenv/rig.off" "$WORK/devenv/rig"
+
+echo "A rig definition that names a production wrapper's registry gets no exemption"
+for reg in "$DEV_REG" "$UAT_REG" "$PROD_REG"; do
+  host="${reg%%/*}"
+  FAKE_RIG_REGISTRY="$host" REGISTRY="$reg" refused "a rig whose RIG_REGISTRY_HOST is $host: REGISTRY=$reg" \
+    build.sh alpha --push
+  FAKE_RIG_REGISTRY="$(printf '%s' "$host" | tr '[:lower:]' '[:upper:]')" refused_norig \
+    "a rig whose RIG_REGISTRY_HOST is $host, upper case: no default push" build.sh alpha --push
+done
+
+echo "A rig definition that names any registry under clouve.com or cr0.io gets no exemption either"
+# Each Harbor answers on a second host the wrappers don't name (strato's externalURL: dev.reg.clouve.com,
+# demo.reg.clouve.com, registry.clouve.com), and an environment may bring more: build.sh takes no host under either
+# production domain as a rig's.
+for host in dev.reg.clouve.com demo.reg.clouve.com registry.clouve.com Registry.Clouve.COM clouve.com cr0.io \
+    new.cr0.io harbor.new-env.clouve.com; do
+  lc="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+  FAKE_RIG_REGISTRY="$host" REGISTRY="$lc/clouveinc8" refused "a rig whose RIG_REGISTRY_HOST is $host: REGISTRY=$lc/..." \
+    build.sh alpha --push
+  FAKE_RIG_REGISTRY="$host" refused_norig "a rig whose RIG_REGISTRY_HOST is $host: no default push" build.sh alpha --push
+  assert_contains "... says it is a production registry" "$OUT_TXT" "production registry"
+done
+for host in xcr0.io clouve.com.rig.example notclouve.com; do
+  FAKE_RIG_REGISTRY="$host" REGISTRY="$host/e2eorg" run build.sh alpha --push
+  assert_eq "a rig registry only named like a production one ($host): exempt as the machine's rig's" 0 "$RC"
+done
+
+echo "The production wrappers never ask devenv/rig, and push as before on any machine"
+for w in build-dev.sh build-uat.sh build-prod.sh; do
+  FAKE_RIG_FAILS=1 run "$w" alpha --push --tag 2026.11.11 --skip-new-disk-check
+  assert_eq "$w --push --tag on a machine that isn't a rig: exits 0" 0 "$RC"
+  assert_eq "$w --push --tag: no devenv/rig call" "" "$RIG_TXT"
+  FAKE_RIG_REGISTRY="$R1" refused "$w --push on rig 1's machine: needs a dated tag as before" "$w" alpha --push
+  assert_eq "$w --push: no devenv/rig call" "" "$RIG_TXT"
+done
+
+echo "Only this machine's rig is exempt, whatever devenv/rigs/ holds"
+# build.sh reads no rig definition itself: devenv/rig --env gives it the machine's own (devenv's lib/rig counts only
+# rigN.env files and checks each one).
+mkdir -p "$WORK/devenv/rigs"
+printf 'RIG=rig7\nRIG_REGISTRY_HOST=registry.rig7.clouve.dev\n' > "$WORK/devenv/rigs/rig7.env"
+printf 'RIG=rig1\nRIG_REGISTRY_HOST=stray.example\n' > "$WORK/devenv/rigs/rig1-old.env"
+REGISTRY="registry.rig7.clouve.dev/e2eorg" refused "another rig's definition in devenv/rigs/" build.sh alpha --push
+REGISTRY="stray.example/x" refused "a stray devenv/rigs/rig1-old.env" build.sh alpha --push
+rm -rf "$WORK/devenv/rigs"
+# The real rig definitions, when a devenv checkout is next to this repo: on each rig's machine, its own Harbor needs
+# neither rule and is where a plain push goes, and every other rig's Harbor follows both.
+DEVENV="$SRC/../devenv"
+REAL_RIG_HOSTS="$(sed -nE 's/^RIG_REGISTRY_HOST="?([A-Za-z0-9.-]+)"?$/\1/p' "$DEVENV"/rigs/rig[0-9]*.env 2>/dev/null)"
+if [ -n "$REAL_RIG_HOSTS" ]; then
+  for host in $REAL_RIG_HOSTS; do
+    FAKE_RIG_REGISTRY="$host" REGISTRY="$host/e2eorg" run build.sh alpha --push
+    assert_eq "on the machine of the rig whose Harbor is $host (devenv's definitions): it needs neither rule" 0 "$RC"
+    FAKE_RIG_REGISTRY="$host" run build.sh alpha --push
+    assert_contains "on that machine, a plain push goes to $host" "$CALLS_TXT" "--tag $host/e2eorg/alpha --provenance"
+    for other in $REAL_RIG_HOSTS; do
+      [ "$other" = "$host" ] && continue
+      FAKE_RIG_REGISTRY="$host" REGISTRY="$other/e2eorg" refused "on $host's rig, the other rig's Harbor $other" \
+        build.sh alpha --push
+    done
   done
+else
+  echo "  - skipped the devenv rig definitions check: no devenv checkout at $DEVENV"
 fi
 
 echo "Dev pushes need a dated tag too, and no image of the target may have it already"
@@ -343,6 +527,10 @@ assert_lacks "a lookup that fails: echoes nothing typed" "$OUT_TXT" "2026.11.13"
 run build-e2e.sh alpha --push --tag 2026.10.12
 assert_eq "the rig: build-e2e.sh re-pushes the E2E fixture tag (exits 0)" 0 "$RC"
 assert_eq "the rig: no lookup" 0 "$(grep -cF -- "imagetools inspect" <<< "$CALLS_TXT")"
+FAKE_RIG_REGISTRY=r1.clv.zone REGISTRY="$E2E_REG" refused_existing \
+  "rig 0's Harbor from rig 1's machine: the tag is looked up, and rig 0's fixture tag is refused" \
+  build.sh alpha --push --tag 2026.10.12
+assert_contains "... it looked rig 0's image up" "$CALLS_TXT" "imagetools inspect $E2E_REG/alpha:2026.10.12"
 PUSH_NEEDS_DATED_TAG=1 refused_existing "PUSH_NEEDS_DATED_TAG=1 build-e2e.sh alpha --push --tag 2026.10.12" \
   build-e2e.sh alpha --push --tag 2026.10.12
 unset EXISTING

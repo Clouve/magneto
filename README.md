@@ -981,8 +981,11 @@ An image follows these rules:
    already has in that registry: it looks each one up first, and a lookup that fails for any reason other than "not
    found" refuses too. A dated tag is never pushed over, because every running deployment on it would pull the new
    image at its next restart. A rebuilt image reaches tenants only through a listing's new version. Every other
-   registry follows both rules too, a new environment's Harbor included; only the rig's Harbor (`r.clv.zone`,
-   `registry.clouve.dev`) needs neither.
+   registry follows both rules too, a new environment's Harbor included; only the Harbor of the machine's own local
+   rig needs neither: its `RIG_REGISTRY_HOST` from devenv's `devenv/rig --env` (`r0.clv.zone` on rig 0,
+   `r1.clv.zone` on rig 1). The other rig's Harbor follows both rules, and so does a registry under
+   `clouve.com` or `cr0.io` that a rig definition names. With no `REGISTRY`, `build.sh --push` pushes to the machine's
+   own rig, and pushes nothing on a machine that isn't a rig.
 
 ---
 

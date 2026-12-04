@@ -87,6 +87,12 @@ esac
 EOF
 chmod +x "$WORK/bin/docker"
 
+# devenv/rig stub beside the sandbox's magneto: a push with no REGISTRY goes to this machine's rig, so the sandbox is
+# rig 0's machine (tests/build-push-tag.test.sh covers the other machines).
+mkdir -p "$WORK/devenv"
+printf '#!/bin/bash\n[ "$1" = --env ] || exit 2\nprintf "RIG=rig0\\nRIG_REGISTRY_HOST=r0.clv.zone\\n"\n' > "$WORK/devenv/rig"
+chmod +x "$WORK/devenv/rig"
+
 # run ARGS... -> sets RC, BUILDS (the buildx build calls, one per line). Call it directly, not in $(...).
 run() {
   local state rc=0
@@ -140,8 +146,8 @@ every_build_pulls "--all --push" 5
 echo "S6: --push --tag gives each image that one tag and no bare name (no :latest)"
 run alpha --push --tag 2026.11.12
 assert_eq "exits 0" "0" "$RC"
-assert_eq "the app image's dated tag" "1" "$(count "$BUILDS" "--tag r.clv.zone/e2eorg/alpha:2026.11.12 ")"
-assert_eq "the db image's dated tag" "1" "$(count "$BUILDS" "--tag r.clv.zone/e2eorg/alpha-db:2026.11.12 ")"
+assert_eq "the app image's dated tag" "1" "$(count "$BUILDS" "--tag r0.clv.zone/e2eorg/alpha:2026.11.12 ")"
+assert_eq "the db image's dated tag" "1" "$(count "$BUILDS" "--tag r0.clv.zone/e2eorg/alpha-db:2026.11.12 ")"
 assert_eq "two --tag options in all" "2" "$(grep -oE -- '--tag [^ ]+' <<< "$BUILDS" | wc -l | tr -d ' ')"
 assert_eq "no tag without a version (that would be :latest)" "0" \
   "$(grep -oE -- '--tag [^ ]+' <<< "$BUILDS" | grep -cvE -- ':[^/]+$')"

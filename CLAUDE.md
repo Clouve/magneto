@@ -17,14 +17,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 # Build all apps
 ./build.sh --all
 
-# Build and push to registry. --tag pushes that one dated tag; without it a push tags :<DATE> and also moves :latest
+# Build and push to this machine's rig's Harbor (<RIG_REGISTRY_HOST>/e2eorg from devenv/rig --env; REGISTRY picks
+# another registry). --tag pushes that one dated tag; without it a push tags :<DATE> and also moves :latest
 ./build.sh wordpress --push --tag 2026.11.11
 
 # Rebuild from scratch, uploading every layer fresh (prunes the builder's cache first)
 ./build.sh wordpress --push --prune
 
 # Environment-specific builds
-./build-e2e.sh wordpress     # r.clv.zone/e2eorg (the local kind cluster's Harbor)
+./build-e2e.sh wordpress     # <RIG_REGISTRY_HOST>/e2eorg: this machine's rig's Harbor (devenv/rig --env)
 ./build-dev.sh wordpress
 ./build-prod.sh wordpress
 ./build-uat.sh wordpress
@@ -32,15 +33,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 # UAT and prod pushes are gated: build-uat.sh/build-prod.sh --push refuse an app until
 # `bash tests/new-disk-start.test.sh <app>` has passed on its current source (see "Testing on new cluster disks").
 # --skip-new-disk-check pushes anyway, for emergencies only.
-# A push to dev's, UAT's or prod's registry, or any other but the rig's, also needs --tag <YYYY.MM.DD>, a real date (a
-# hyphen suffix such as 2026.11.11-2 is fine), that none of the app's images has there yet: build.sh refuses one
-# without it (dev.cr0.io and dev.reg.clouve.com, demo.cr0.io and demo.reg.clouve.com, cr0.io and registry.clouve.com,
-# and any Harbor a new environment brings), before building, however REGISTRY is set and whichever script calls it.
+# A push to dev's, UAT's or prod's registry, or any other but this machine's rig's, also needs --tag <YYYY.MM.DD>, a
+# real date (a hyphen suffix such as 2026.11.11-2 is fine), that none of the app's images has there yet: build.sh
+# refuses one without it (dev.cr0.io and dev.reg.clouve.com, demo.cr0.io and demo.reg.clouve.com, cr0.io and
+# registry.clouve.com, and any Harbor a new environment brings), before building, however REGISTRY is set and
+# whichever script calls it.
 # It looks every image up first (docker buildx imagetools inspect) and refuses when one has the tag already, or when
 # the lookup doesn't say exactly that the image isn't there. Images reach an environment only as new dated tags,
-# through a listing's new version, never over a dated tag or as :latest (tests/build-push-tag.test.sh). Pushes to the
-# rig's Harbor (r.clv.zone, registry.clouve.dev; build-e2e.sh, build.sh's default) need neither, so the E2E suite can
-# re-push its fixture tag; PUSH_NEEDS_DATED_TAG=1 turns both rules on there.
+# through a listing's new version, never over a dated tag or as :latest (tests/build-push-tag.test.sh). Pushes to this
+# machine's own rig's Harbor need neither (its RIG_REGISTRY_HOST from devenv/rig --env: r0.clv.zone on rig 0,
+# r1.clv.zone on rig 1), so the E2E suite can re-push its fixture tag; PUSH_NEEDS_DATED_TAG=1 turns both
+# rules on there. The other rig's Harbor follows both rules, and so does every registry on a machine that isn't a rig
+# and any registry under clouve.com or cr0.io that a rig definition names.
+# With no REGISTRY, build.sh --push and build-e2e.sh push to the machine's own rig, and push nothing on a machine that
+# isn't a rig or has no devenv checkout beside magneto (build.sh says why: run devenv/rig --set <rig> on a rig's own
+# machine, or set REGISTRY). A local build with no REGISTRY tags r0.clv.zone/e2eorg/<image> on every machine, the
+# names the compose files run.
 # A rebuilt image with openssh-server goes to an environment only after that environment's AI Assistant image is
 # magneto-agent 4.5.3 or later (it saves no sibling host keys) and its AI Assistants have restarted onto it. Where such
 # an image runs, the AI Assistant image never goes back below 4.5.3 (README.md, "The clouve-ops SSH channel").
@@ -52,15 +60,21 @@ Docker stores one credential per registry, and the Docker Desktop credential
 helper silently ignores overwrites — `docker login` as a new user "succeeds"
 but pushes keep using the old (project-scoped) robot. Always logout first:
 ```bash
-./logout.sh                  # remove stored credential for r.clv.zone (default)
-./logout.sh my.registry.io   # ...or for another registry
-docker login r.clv.zone -u 'robot$<project>+<name>' -p '<secret>'
+./logout.sh                           # remove the stored credential for this machine's rig's Harbor image host, where a
+                                      # plain --push goes (RIG_REGISTRY_HOST from devenv/rig --env; nothing on a machine
+                                      # that isn't a rig)
+./logout.sh r0.clv.zone               # ...for a named registry: rig 0's Harbor, another rig's, or any other
+docker login <registry> -u 'robot$<project>+<name>' -p '<secret>'
 ```
 
-### Push Failures on r.clv.zone
+### Push Failures on a Rig's Harbor
 - **`unexpected status from HEAD request ... 401 Unauthorized`**: the robot belongs to
-  another Harbor project. Robots are project-scoped and `build-e2e.sh` pushes to
-  `e2eorg`, so use a `robot$e2eorg+...` login (issued on app.clouve.dev to ca@clouve.com).
+  another Harbor project, or to the other rig's Harbor. Robots are project-scoped and
+  belong to one Harbor, and `build-e2e.sh` and a plain `build.sh --push` push to `e2eorg`
+  on this machine's rig, so log in to that rig's Harbor with its own `robot$e2eorg+...`:
+  - rig 0 (clouve-jobs): `r0.clv.zone`, a robot issued on rig 0, rig0.clouve.dev, to ca@clouve.com;
+  - rig 1 (clouve-dev): `r1.clv.zone`, a robot issued on rig 1, rig1.clouve.dev, the same way.
+    Rig 0's robot gets the same 401 there.
 - **`unknown: blob sha256:... not found`**, with only never-pushed images succeeding:
   Harbor's database was recreated but its storage kept older repositories (a rebuilt
   kind cluster that reused the shared e2e bucket). BuildKit remembers which repositories
@@ -127,8 +141,12 @@ bash tests/build-pull.test.sh
 # wrappers or build.sh with REGISTRY set by hand, in every target mode, and so is a date that doesn't exist; a tag
 # one of the app's images already has, or a lookup that fails, is refused before anything is built (with --all,
 # before any target is); no refusal echoes the tag typed; the four wrappers pass their arguments on unchanged; local
-# builds and pushes to the rig's registry work as before. Stubbed docker
+# builds work as before; build.sh --push and build-e2e.sh push to the machine's own rig, and only that rig's Harbor is
+# exempt from both rules (a stubbed devenv/rig, as rig 0's machine, rig 1's and one that isn't a rig). Stubbed docker
 bash tests/build-push-tag.test.sh
+# logout.sh with no registry named clears this machine's rig's image host, and nothing on a machine that isn't a rig;
+# a named registry is cleared on any machine. Stubbed docker and devenv/rig
+bash tests/logout.test.sh
 # Every FROM and COPY --from names a tag other than :latest, so --pull never moves a base to a new major version.
 # The scan checks itself on a probe first. No Docker needed
 bash tests/dockerfile-base-tags.test.sh
@@ -170,10 +188,10 @@ bash tests/new-disk-start.test.sh <app-or-bundle>      # or --all
 bash tests/new-disk-start.test.sh <app> --upgrade-from <previous dated tag>
 # Starting from what an environment's tenants run: pull each container's image the listing pins, by digest (a listing
 # that pins :latest: read the digest :latest has now, before any push), tag every one of them with one name of its own
-# (r.clv.zone/e2eorg/<repo>:envpin), then run --no-build --upgrade-from envpin and check the log names that tag for
+# (r0.clv.zone/e2eorg/<repo>:envpin), then run --no-build --upgrade-from envpin and check the log names that tag for
 # every service. The runner refuses --upgrade-from latest and a tag only some of the target's images have
 # (tests/new-disk-upgrade-tags.test.sh)
-docker pull <registry>/<org>/<repo>@sha256:<digest> && docker tag <registry>/<org>/<repo>@sha256:<digest> r.clv.zone/e2eorg/<repo>:envpin
+docker pull <registry>/<org>/<repo>@sha256:<digest> && docker tag <registry>/<org>/<repo>@sha256:<digest> r0.clv.zone/e2eorg/<repo>:envpin
 bash tests/new-disk-start.test.sh --no-build --upgrade-from envpin <app>
 # A pass counts only for a git work tree (its source hash comes from git ls-files), so a UAT or prod build runs from a
 # work tree at the release's commit, never from a git archive copy, and never with --skip-new-disk-check:

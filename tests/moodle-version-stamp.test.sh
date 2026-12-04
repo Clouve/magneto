@@ -47,7 +47,7 @@
 #     still runs, and records the code's $version and the release's timestamp.
 #
 # --image NAME=REF (moodle, moodle-mysql) picks the images; the default is
-# r.clv.zone/e2eorg/<name>:latest, as ./build.sh moodle tags them. --no-docker
+# r0.clv.zone/e2eorg/<name>:latest, as ./build.sh moodle tags them. --no-docker
 # runs only the unit and static cases. Every container, volume and file it
 # makes is removed at the end.
 #
@@ -69,7 +69,7 @@ usage() {
   exit 2
 }
 
-declare -A IMAGE=([moodle]=r.clv.zone/e2eorg/moodle:latest [moodle-mysql]=r.clv.zone/e2eorg/moodle-mysql:latest)
+declare -A IMAGE=([moodle]=r0.clv.zone/e2eorg/moodle:latest [moodle-mysql]=r0.clv.zone/e2eorg/moodle-mysql:latest)
 DOCKER=true
 while [ $# -gt 0 ]; do
   case "$1" in
