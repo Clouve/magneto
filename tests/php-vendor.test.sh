@@ -97,6 +97,12 @@ RESET=$'\033[0m'
 FAILED=0
 pass() { printf '  %sPASS%s %s\n' "$GREEN" "$RESET" "$1"; }
 fail() { printf '  %sFAIL%s %s\n' "$RED" "$RESET" "$1"; FAILED=1; }
+
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/php-vendor.test.sh" || fail "tests/lib/early-grep.sh is there and runs"
+
 assert_eq() { if [[ "$2" == "$3" ]]; then pass "$1"; else
   fail "$1"; printf '       expected: %q\n       actual:   %q\n' "$2" "$3"; fi; }
 
@@ -350,7 +356,7 @@ for app in "${APPS[@]}"; do
     esac
     assert_eq "PhpSpreadsheet reads the exported file back (its readers, as Import From File uses them)" "read ok" \
       "$(grep '^read ' <<< "$out")"
-    if docker logs "$A" 2>&1 | grep -qE 'PHP (Fatal|Parse) error|Twig\\Error'; then
+    if grep -qE 'PHP (Fatal|Parse) error|Twig\\Error' < <(docker logs "$A" 2>&1); then
       fail "the container's log has no PHP fatal or Twig error"
     else
       pass "the container's log has no PHP fatal or Twig error"

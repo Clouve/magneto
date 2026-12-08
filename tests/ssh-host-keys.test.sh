@@ -119,6 +119,11 @@ FAILED=0
 pass() { printf '  %sPASS%s %s\n' "$GREEN" "$RESET" "$1"; }
 fail() { printf '  %sFAIL%s %s\n' "$RED" "$RESET" "$1"; FAILED=1; }
 
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/ssh-host-keys.test.sh" || fail "tests/lib/early-grep.sh is there and runs"
+
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "This test needs Docker." >&2
   exit 2
@@ -194,7 +199,7 @@ for name in "${NAMES[@]}"; do
   # /etc/ssh always holds sshd_config, so a listing without it means the run failed: no key found then proves nothing.
   listing="$(docker run --rm --pull=never --network none --entrypoint sh "$image" -c 'ls -A /etc/ssh' 2>&1)"
   baked="$(printf '%s\n' "$listing" | grep '^ssh_host_')"
-  if ! printf '%s\n' "$listing" | grep -qx 'sshd_config'; then
+  if ! grep -qx 'sshd_config' <<< "$listing"; then
     fail "the image holds no SSH host key (its /etc/ssh couldn't be listed)"
     printf '%s\n' "$listing" | tail -n 3 | sed 's/^/       /'
   elif [ -z "$baked" ]; then
