@@ -22,6 +22,8 @@ set -e
 # Determine working directory
 # ============================================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/compose.sh
+. "$SCRIPT_DIR/lib/compose.sh"
 
 # Check if we're being called with an app/bundle name or from within a directory
 if [ $# -ge 1 ]; then
@@ -99,8 +101,8 @@ fi
 # ============================================================================
 # Check prerequisites
 # ============================================================================
-if ! command -v docker-compose &> /dev/null; then
-    echo "✗ Error: docker-compose is not installed or not in PATH"
+if ! COMPOSE="$(clv_compose_command)"; then
+    echo "✗ Error: Docker Compose isn't installed: this machine has neither the docker compose plugin nor docker-compose"
     exit 1
 fi
 
@@ -115,21 +117,21 @@ echo "=========================================="
 echo ""
 
 # Check if any containers are running
-if ! docker-compose ps --services --filter "status=running" 2>/dev/null | grep -q .; then
+if ! clv_compose ps --services --filter "status=running" 2>/dev/null | grep -q .; then
     echo "⚠ $DISPLAY_NAME is not running"
     echo ""
-    echo "To start: docker-compose up -d"
+    echo "To start: $COMPOSE up -d"
     exit 0
 fi
 
 # Display container status
 echo "Container Status:"
 echo ""
-docker-compose ps
+clv_compose ps
 echo ""
 
 # Display resource usage if containers are running
-RUNNING_CONTAINERS=$(docker-compose ps -q 2>/dev/null)
+RUNNING_CONTAINERS=$(clv_compose ps -q 2>/dev/null)
 if [ -n "$RUNNING_CONTAINERS" ]; then
     echo "=========================================="
     echo "Resource Usage"

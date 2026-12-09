@@ -104,6 +104,11 @@ SUITECRM_TEST_PREFIX="$PREFIX"
 # shellcheck source=lib/suitecrm-test-lib.sh
 . "$SCRIPT_DIR/lib/suitecrm-test-lib.sh"
 
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/crm-kit.test.sh" "$SCRIPT_DIR/lib/limesurvey-test-lib.sh" "$SCRIPT_DIR/lib/suitecrm-test-lib.sh" || fail "tests/lib/early-grep.sh is there and runs"
+
 BUNDLE="$REPO_DIR/bundles/crm-kit"
 MANIFEST="$BUNDLE/clv-docker-compose.yml"
 # The last commit whose images are LimeSurvey 6.16.1 and SuiteCRM 8.9.1, and whose manifest is the old kit's.
@@ -361,7 +366,7 @@ ls_real() { [ "$(ls_pid1 "$(c_of limesurvey)")" = apache2 ] && [ "$(ls_http "$(c
 sc_real() { sc_apache_serves "$(c_of suitecrm)"; }
 # waits_for_repair SERVICE: 0 when the app found a site that it must not start. Its container then stays up with
 # the stand-in's "needs attention" page and passes its probe, and the app itself never answers.
-waits_for_repair() { docker logs "$(c_of "$1")" 2>&1 | grep -qF "The container stays up so that the site can be repaired"; }
+waits_for_repair() { grep -qF "The container stays up so that the site can be repaired" < <(docker logs "$(c_of "$1")" 2>&1); }
 # wait_real SECONDS: 0 once both apps themselves answer (Apache is PID 1 in each, not the stand-in). 2 when a
 # container stopped, 3 when one waits for a repair, 1 when the time ran out.
 wait_real() {
@@ -616,7 +621,7 @@ holders() {
       [ "${p#/proc/}" = "$me" ] && continue
       [ "$(sed -n "s/^PPid:[[:space:]]*//p" "$p/status" 2>/dev/null)" = "$me" ] && continue
       if e="$(tr "\0" "\n" < "$p/environ" 2>/dev/null)"; then
-        printf "%s\n" "$e" | grep -q "^CLOUVE_OPS_PASSWORD=" && cat "$p/comm" 2>/dev/null
+        printf "%s\n" "$e" | grep -q "^CLOUVE_OPS_PASSWORD=" && cat "$p/comm" 2>/dev/null  # no pipefail: the sh of the container
       elif [ -e "$p/comm" ]; then
         echo unreadable
       fi
@@ -1004,7 +1009,7 @@ kit_run seed old suitecrm "${OLD_IMAGE[suitecrm]}" --memory 2g --memory-swap 2g 
 # The faulty case below covers a kit that was hit.
 # shellcheck disable=SC2329  # sc_wait_for calls it
 old_ready() {
-  docker logs "$(c_of limesurvey)" 2>&1 | grep -q -e 'Demo data installation complete' -e 'DEMO-DATA ERROR' && sc_real
+  grep -q -e 'Demo data installation complete' -e 'DEMO-DATA ERROR' < <(docker logs "$(c_of limesurvey)" 2>&1) && sc_real
 }
 if sc_wait_for 900 old_ready && [ "$(ls_http "$(c_of limesurvey)" /)" = 200 ] &&
   [ "$(lsql "SELECT CONCAT(active, ' ', load_error) FROM lime_plugins WHERE name = 'SuiteCRMIntegration'")" = "1 0" ] &&

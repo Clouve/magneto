@@ -107,6 +107,11 @@ docker login <registry> -u 'robot$<project>+<name>' -p '<secret>'
 export MAGNETO_AGENT_LLM_BASE_URL=https://llm.example.com MAGNETO_AGENT_LLM_KEY=<litellm-key>
 # ...or: export ANTHROPIC_API_KEY=<your-anthropic-key>
 ./start.sh wordpress
+
+# start.sh, stop.sh, logs.sh, status.sh and test.sh run the docker compose plugin, or docker-compose where Docker has
+# no plugin (lib/compose.sh), and stop with one message when the machine has neither. Stubbed docker and
+# docker-compose, no daemon needed
+bash tests/compose-command.test.sh
 ```
 
 ### Monitoring & Debugging
@@ -464,9 +469,10 @@ bash tests/limesurvey-entrypoint.test.sh
 bash tests/limesurvey-apache.test.sh
 # A real LimeSurvey 6 site (6.16.1 and 6.17.18, built from this repo's earlier Dockerfile, on mariadb:11.8) with
 # surveys, responses, an added plugin and an added theme, upgraded in place by the new image. The health check holds
-# through an upgrade slowed past 105 s; a failed database update ends on a working 6.16.1; kills in every phase and
-# at random moments end on one whole version; a dump that is cut short is never loaded; a volume that fills up; a
-# stop request; a planted state folder; the README's runbook, run as written; the starts that wait for repair.
+# through an upgrade slowed past 105 s; a failed database update ends on a working 6.16.1; kills in every phase, at
+# test pauses and in one live state after another, end on one whole version; a dump that is cut short is never
+# loaded; a volume that fills up; a stop request; a planted state folder; the README's runbook, run as written; the
+# starts that wait for repair.
 # Cases: upgrade, upgrade-6.17, failure, kills, kills-random, bad-dump, no-space, full-volume, stuck-state, stop,
 # untrusted-state, runbook, refusals (default: all, about 12 minutes). --old-image 6.16.1=<ref> and 6.17.18=<ref>
 # take old images that are already built, and --snapshot 6.16.1=<volume> keeps the seeded old site for the next run.
@@ -595,6 +601,21 @@ bash tests/db-password-restart.test.sh [--image <name>=<ref>]... [wordpress|odoo
 # none), clouve-ops still signs in, no password reaches the log, and Moodle's admin signs in with the password given
 # at install. Installs each app for real with no network. Needs Docker
 bash tests/app-ops-password.test.sh [--image <name>=<ref>]... [wordpress|gibbon|moodle|limesurvey|suitecrm]
+```
+
+### Pipes into a grep that stops early
+Under `set -o pipefail`, a pipe into a grep that can stop before its input ends (`-q`, `--quiet`, `--silent`, `-m`,
+`-l`, `-L`) fails at random on a busy machine: grep exits at its first match, and the command writing into it dies of
+SIGPIPE on its next write. Give grep its text with `grep -q x < <(cmd)` or `grep -q x <<< "$out"`, and keep the output
+in a variable first when the writer's exit status matters (`out="$(cmd)" && grep -q x <<< "$out"`). A test that sources
+`tests/lib/early-grep.sh` and calls `early_grep_check pass fail <file>...` fails on such a line in the files it names.
+It also catches `|&`, a grep after `timeout 5`, `sudo` or `env`, and a pipe split over several lines. A line that only a
+shell without pipefail runs, such as a script for the `sh` in a container, can end with `# no pipefail` and the reason,
+and the check skips it. For a pipe split over lines, the marker goes at the end of its last line. magneto-skills, strato
+and tunnel have the same two files, byte for byte, so change all four repos together.
+```bash
+# The check against samples it must flag and samples it must pass. No Docker
+bash tests/early-grep.test.sh
 ```
 
 ## Architecture

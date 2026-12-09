@@ -25,6 +25,8 @@ set -e
 # Determine working directory
 # ============================================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/compose.sh
+. "$SCRIPT_DIR/lib/compose.sh"
 
 # Check if we're being called with an app/bundle name or from within a directory
 if [ $# -ge 1 ] && [ "${1:0:1}" != "-" ]; then
@@ -120,8 +122,8 @@ done
 # ============================================================================
 # Check prerequisites
 # ============================================================================
-if ! command -v docker-compose &> /dev/null; then
-    echo "✗ Error: docker-compose is not installed or not in PATH"
+if ! clv_compose_command >/dev/null; then
+    echo "✗ Error: Docker Compose isn't installed: this machine has neither the docker compose plugin nor docker-compose"
     exit 1
 fi
 
@@ -131,9 +133,9 @@ fi
 cd "$WORK_DIR"
 
 if [ "$REMOVE_VOLUMES" = true ]; then
-    if docker-compose down -v; then
+    if clv_compose down -v; then
         # Remove local path bind mounts found in docker-compose.yml.
-        # docker-compose down -v only removes named volumes, not bind mounts.
+        # Compose's down -v only removes named volumes, not bind mounts.
         # On macOS Docker Desktop, bind-mount directories can be left with
         # inaccessible permissions after chown inside a container (VirtioFS
         # UID mapping issue), causing failures on the next start.
@@ -170,7 +172,7 @@ if [ "$REMOVE_VOLUMES" = true ]; then
     fi
 else
     echo "Stopping $DISPLAY_NAME (data will be preserved)..."
-    if docker-compose down; then
+    if clv_compose down; then
         echo ""
         echo "✓ $DISPLAY_NAME stopped successfully"
         echo ""

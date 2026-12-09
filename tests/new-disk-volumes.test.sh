@@ -336,8 +336,10 @@ EOF
   up_fn="$(sed -n '/^docker_compose_up()/,/^}/p' "$REPO/test.sh")"
   assert_contains "test.sh's docker_compose_up makes new disks" "$up_fn" "prepare_new_disk_volumes"
   assert_contains "... unless --docker-volumes" "$up_fn" "--docker-volumes"
-  out="$(docker run --rm -v "$REPO:/nd-repo:ro" "$BASH32" bash -n /nd-repo/start.sh /nd-repo/test.sh 2>&1)"
-  assert_eq "bash 3.2 parses start.sh and test.sh" "0|" "$?|$out"
+  # bash -n reads only its first file (the others are its arguments), so each file gets its own.
+  out="$(docker run --rm -v "$REPO:/nd-repo:ro" "$BASH32" bash -c 'for f; do bash -n "$f" || exit 1; done' _ \
+    /nd-repo/start.sh /nd-repo/stop.sh /nd-repo/logs.sh /nd-repo/status.sh /nd-repo/test.sh /nd-repo/lib/compose.sh 2>&1)"
+  assert_eq "bash 3.2 parses start.sh, stop.sh, logs.sh, status.sh, test.sh and lib/compose.sh" "0|" "$?|$out"
 fi
 
 # ============================================================================
@@ -806,7 +808,8 @@ if wants 4; then
 
   # bash 3.2, the version macOS ships, for the library and build.sh.
   if [[ -f "$PASSES_LIB" ]]; then
-    out="$(docker run --rm -v "$REPO:/nd-repo:ro" "$BASH32" bash -n /nd-repo/lib/new-disk-passes.sh /nd-repo/build.sh 2>&1)"
+    out="$(docker run --rm -v "$REPO:/nd-repo:ro" "$BASH32" bash -c 'for f; do bash -n "$f" || exit 1; done' _ \
+      /nd-repo/lib/new-disk-passes.sh /nd-repo/build.sh 2>&1)"
     assert_eq "bash 3.2 parses lib/new-disk-passes.sh and build.sh" "0|" "$?|$out"
     gate_fn="$(sed -n '/^new_disk_gate()/,/^}/p' "$REPO/build.sh")"
     assert_eq "they use nothing bash 3.2 lacks" "" \

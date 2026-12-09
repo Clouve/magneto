@@ -42,6 +42,11 @@ FAILED=0
 pass() { printf '  %sPASS%s %s\n' "$GREEN" "$RESET" "$1"; }
 fail() { printf '  %sFAIL%s %s\n' "$RED" "$RESET" "$1"; FAILED=1; }
 
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/listing-ai-copy-rules.test.sh" || fail "tests/lib/early-grep.sh is there and runs"
+
 if ! python3 -I -c 'import yaml' 2>/dev/null; then
   echo "This test needs python3 with PyYAML." >&2
   exit 2
@@ -71,7 +76,7 @@ show_result() {
 # caught <label> <rule fragment> <text>: the copy test fails the text, and one of its failures is that rule's.
 caught() {
   run_copy_test "$3"
-  if [ "$RC" -eq 1 ] && printf '%s\n' "$OUT" | grep -F 'FAIL' | grep -qF -- "$2"; then
+  if [ "$RC" -eq 1 ] && grep -qF -- "$2" < <(grep -F 'FAIL' <<< "$OUT"); then
     pass "caught: $1"
   else
     fail "caught: $1 (wanted exit 1 and a FAIL line naming \"$2\")"
@@ -145,7 +150,7 @@ echo
 echo "What --text prints"
 marker="never-printed-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 run_copy_test "Buy more $marker usage from OpenAI."
-if [ "$RC" -eq 1 ] && ! printf '%s\n' "$OUT" | grep -qF -- "$marker"; then
+if [ "$RC" -eq 1 ] && ! grep -qF -- "$marker" <<< "$OUT"; then
   pass "it fails the text and never prints it"
 else
   fail "it fails the text and never prints it"

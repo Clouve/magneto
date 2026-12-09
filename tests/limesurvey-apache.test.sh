@@ -54,6 +54,11 @@ PREFIX="${LS_TEST_PREFIX:-ls-ap-t-}"
 # shellcheck source=lib/limesurvey-test-lib.sh
 . "$SCRIPT_DIR/lib/limesurvey-test-lib.sh"
 
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/limesurvey-apache.test.sh" "$SCRIPT_DIR/lib/limesurvey-test-lib.sh" || fail "tests/lib/early-grep.sh is there and runs"
+
 VERSION=7.10.0
 DB_VERSION=718
 
@@ -96,7 +101,7 @@ logs() { docker logs "$1" 2>&1; }
 wait_logged() {
   local i
   for ((i = 0; i < ${3:-15} * 5; i++)); do
-    if logs "$1" | grep -qF -- "$2"; then return 0; fi
+    if grep -qF -- "$2" < <(logs "$1"); then return 0; fi
     sleep 0.2
   done
   return 1

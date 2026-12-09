@@ -34,6 +34,11 @@ FAILED=0
 pass() { printf '  %bPASS%b %s\n' "$GREEN" "$NC" "$1"; }
 fail() { printf '  %bFAIL%b %s\n' "$RED" "$NC" "$1"; FAILED=1; }
 
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/db-password-restart.test.sh" || fail "tests/lib/early-grep.sh is there and runs"
+
 declare -A IMAGE=()
 APPS=()
 while [ $# -gt 0 ]; do
@@ -297,7 +302,7 @@ os.write(fd, ("\n".join("%s=%s" % (k, new if v == old else v) for k, v in lines)
     fail "$app: restarted with the new password, it serves ${PATH_OF[$app]} without a database error (last answer: $LAST_ANSWER)"
   fi
   leaked=0
-  docker logs "$PREFIX$app-app" 2>&1 | grep -qF -f <(printf '%s\n' "$new") && leaked=1
+  grep -qF -f <(printf '%s\n' "$new") < <(docker logs "$PREFIX$app-app" 2>&1) && leaked=1
   [ "$leaked" -eq 0 ] && pass "$app: the app's log doesn't hold the new password" || fail "$app: the app's log holds the new password"
   old=""; new=""
   # shellcheck disable=SC2046  # one id per word

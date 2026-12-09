@@ -45,8 +45,13 @@
 #                  with the data. Where the upgrade had not reached the
 #                  database, the tables are compared at the restore: none was
 #                  dropped and made again, and their rows are the same.
-#   kills-random   The container is killed at random moments, start after
-#                  start on the same volumes (LS_KILL_ROUNDS, 14). The site
+#   kills-random   The container is killed in one state of the upgrade
+#                  after another (the backup, moving and copying the code,
+#                  the database update at its start and part way through,
+#                  the restore, the finish), start after start on the same
+#                  volumes (LS_KILL_ROUNDS, 14). Each kill waits for its
+#                  state's own line in the log, never for a time, so a busy
+#                  machine can't bunch the kills into one state. The site
 #                  ends on 7.10.0 and its whole database is what an upgrade
 #                  without a kill gives. Then two kills in a row: the image
 #                  gives up, 6.16.1 runs, and no table was touched.
@@ -115,6 +120,11 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PREFIX="${LS_TEST_PREFIX:-ls-up-t-}"
 # shellcheck source=lib/limesurvey-test-lib.sh
 . "$SCRIPT_DIR/lib/limesurvey-test-lib.sh"
+
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/limesurvey-upgrade.test.sh" "$SCRIPT_DIR/lib/limesurvey-test-lib.sh" || fail "tests/lib/early-grep.sh is there and runs"
 
 # The last commit whose apps/limesurvey/image is the LimeSurvey 6 image.
 OLD_COMMIT=cb6cca2b0fb83f658ec732764a728706296ec7df
@@ -566,11 +576,17 @@ if wants upgrade; then
     if [ "${first_ok:-99}" -le 5 ]; then pass "the stand-in answered within 5 s of the container's start"; else
       fail "the stand-in answered within 5 s of the container's start (answer ${first_ok:-none} was the first 200)"; fi
     assert_eq "the health check never failed while the upgrade ran ($during answers, one a second)" "0" "$during_bad"
-    if [ "$during" -ge 100 ]; then pass "and it was asked for more than 100 s before the hand-over"; else
-      fail "and it was asked for more than 100 s before the hand-over ($during answers)"; fi
+    # Asked for more than 100 s: the span from the first counted answer to the hand-over (the health file's own
+    # timestamps), not a count of answers; under load the loop answers less often than once a second. And no gap
+    # longer than 10 s (a slow answer is at most 5 s, the curl limit, plus the 1 s sleep) between answers, or between
+    # the last one and the hand-over, so the stand-in was asked all through that span.
+    span="$(awk -v t="$handover" 'NR == 1 {first = $1} END {print t - first}' "$WORK/health.counted")"
+    maxgap="$(awk -v t="$handover" '$1 < t {if (prev != "" && $1 - prev > g) g = $1 - prev; prev = $1} END {if (prev != "" && t - prev > g) g = t - prev; print g + 0}' "$WORK/health.counted")"
+    if [ "$span" -ge 100 ] && [ "$maxgap" -le 10 ]; then pass "and it was asked for more than 100 s before the hand-over, with no gap over 10 s"; else
+      fail "and it was asked for more than 100 s before the hand-over, with no gap over 10 s (span $span s, longest gap $maxgap s)"; fi
     if [ "$after_bad" -le 2 ]; then pass "the hand-over to Apache cost at most 2 answers ($after_bad failed)"; else
       fail "the hand-over to Apache cost at most 2 answers ($after_bad failed)"; fi
-    echo "       health check: $during answers before the hand-over, $during_bad not 200; $after answers from the hand-over on, $after_bad not 200"
+    echo "       health check: $during answers over $span s before the hand-over (longest gap $maxgap s), $during_bad not 200; $after answers from the hand-over on, $after_bad not 200"
     awk '$3 != 200 {print "         not 200: answer " NR " (PID 1 " $2 ", status " $3 ")"}' "$WORK/health"
     check_new_site "after the upgrade"
     echo "       the ranking survey after the upgrade (id, rank 1, rank 2, question 13, question 2):"
@@ -932,7 +948,7 @@ if wants refusals; then
   docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
-# --- 8. kills at random moments, and two kills in a row -------------------------------------------------------------
+# --- 8. kills in one state of the upgrade after another, and two kills in a row -------------------------------------
 if wants kills-random; then
   echo
   echo "An upgrade without a kill, to compare with"
@@ -942,31 +958,56 @@ if wants kills-random; then
   assert_eq "the upgraded site comes up" "0" "$rc"
   REF_SUM="$(upgraded_sum "$DB")"
   ls_db_sums "$DB" "$UPGRADED_SKIP" > "$WORK/ref-sums"
-  # How long the upgrade took, from its first log line to its last, in milliseconds.
-  t_first="$(docker logs -t "$APP" 2>&1 | sed -n 's/^\([^ ]*\) \[clouve-upgrade\] .*/\1/p' | head -n 1)"
-  t_last="$(docker logs -t "$APP" 2>&1 | sed -n 's/^\([^ ]*\) \[clouve-upgrade\] done: .*/\1/p' | head -n 1)"
-  window=$(( $(date -d "$t_last" +%s%3N) - $(date -d "$t_first" +%s%3N) + 500 ))
-  echo "       the upgrade took $((window - 500)) ms. Kills come at a random moment within $window ms of a start's first [clouve-upgrade] line"
   docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+
+  # Each kill aims at a state of the upgrade: it waits for the line the upgrade writes as it gets there, never for a
+  # time, so a busy machine slows the upgrade down but can't bunch the kills into one state (D501-482). mid-update
+  # waits on past that line until the database's version has moved on from the old one: the update has written to
+  # the database. In this order each state is one that the start after the kill before it goes through. A kill in
+  # the finish leaves only the finish to run, so the next start ends the upgrade, and that round runs again on a new
+  # site.
+  aims=(backup moving restore copying updating restore mid-update finishing)
+  declare -A AIM_LINE=(
+    [backup]="[clouve-upgrade] backup: limesurvey "
+    [moving]="[clouve-upgrade] upgrade: moving the LimeSurvey "
+    [restore]="[clouve-upgrade] restore: putting LimeSurvey "
+    [copying]="[clouve-upgrade] upgrade: copying LimeSurvey "
+    [updating]="[clouve-upgrade] upgrade: updating the database from version "
+    [mid-update]="[clouve-upgrade] upgrade: updating the database from version "
+    [finishing]="[clouve-upgrade] upgrade: the SuiteCRM plugin was on before the update and is on again"
+  )
+  # wait_line TEXT: 0 as soon as this start's log has a line with TEXT; 1 when the start's upgrade ended first (done,
+  # FAILED, skipped, or a wait for repair) or the container stopped.
+  wait_line() {
+    local line
+    while IFS= read -r line; do
+      case "$line" in
+        *"$1"*) return 0 ;;
+        *"[clouve-upgrade] done: "* | *"[clouve-upgrade] FAILED "* | *"[clouve-upgrade] skipped: "* | \
+          *"The container stays up so that the site can be repaired"*) return 1 ;;
+      esac
+    done < <(timeout 900 docker logs -f "$APP" 2>&1)
+    return 1
+  }
 
   rounds="${LS_KILL_ROUNDS:-14}"
   echo
-  echo "The container is killed at $rounds random moments, one start after the other, on the same volumes"
+  echo "The container is killed $rounds times, one start after the other, on the same volumes, in these states in turn:"
+  echo "       ${aims[*]}"
   new_case rnd 6.16.1
+  old_db="$(ls_db_version "$DB")"
   landed=""
   fresh=0
   round=1
   while [ "$round" -le "$rounds" ] && [ "$fresh" -le "$rounds" ]; do
+    aim="${aims[$(((round - 1) % ${#aims[@]}))]}"
     start_new rnd
-    # Until this start's upgrade (or its restore) has begun.
-    for ((i = 0; i < 1200; i++)); do
-      docker logs "$APP" 2>&1 | grep -qF '[clouve-upgrade]' && break
-      [ "$(ls_pid1 "$APP")" = apache2 ] && break
-      ls_running "$APP" || break
-      sleep 0.05
-    done
-    offset=$(( (RANDOM * 32768 + RANDOM) % window ))
-    sleep "$(printf '%d.%03d' $((offset / 1000)) $((offset % 1000)))"
+    if wait_line "${AIM_LINE[$aim]}" && [ "$aim" = mid-update ]; then
+      until_t=$((SECONDS + 600))
+      while [ "$SECONDS" -lt "$until_t" ] && ls_running "$APP" && [ "$(ls_db_version "$DB")" = "$old_db" ]; do
+        :
+      done
+    fi
     docker kill "$APP" >/dev/null 2>&1
     where="$(vol_run "${PREFIX}rnd-html" 'f=$(ls /v/clouve/upgrade-*/state 2>/dev/null | head -n 1); if [ -n "$f" ]; then
       p=$(sed -n "s/^phase=//p" "$f"); s=$(sed -n "s/^step=//p" "$f"); r=$(sed -n "s/^rstep=//p" "$f")
@@ -977,12 +1018,12 @@ if wants kills-random; then
       new_case rnd 6.16.1
       continue
     fi
-    landed="$landed$round:${offset}ms:$where "
+    landed="$landed$round:$aim:$where "
     # Every round is a first attempt: this case is about the kills, and the next one about the count.
     vol_run "${PREFIX}rnd-html" 'rm -f /v/clouve/upgrade-attempts /v/clouve/upgrade-failed' >/dev/null
     round=$((round + 1))
   done
-  echo "       kills (round:offset:state on the volume): $landed"
+  echo "       kills (round:aimed at:state on the volume): $landed"
   echo "       states hit: $(tr ' ' '\n' <<< "$landed" | cut -d: -f3 | grep . | sort | uniq -c | tr -s ' ' | tr '\n' ',')"
   if [ "$(tr ' ' '\n' <<< "$landed" | cut -d: -f3 | grep . | sort -u | wc -l)" -ge 3 ]; then
     pass "the kills landed in at least three different states of the upgrade"
@@ -995,15 +1036,15 @@ if wants kills-random; then
   rc=0; ls_wait_apache "$APP" 900 || rc=$?
   assert_eq "after the kills, a start that is left alone comes up" "0" "$rc"
   [ "$rc" -eq 0 ] || docker logs --tail 25 "$APP" 2>&1 | sed 's/^/       | /'
-  check_new_site "after kills at random moments"
-  assert_eq "after kills at random moments: the whole database is what an upgrade without a kill gives (tables, and a checksum of their rows)" \
+  check_new_site "after kills aimed at named states"
+  assert_eq "after kills aimed at named states: the whole database is what an upgrade without a kill gives (tables, and a checksum of their rows)" \
     "$REF_SUM" "$(upgraded_sum "$DB")"
   if [ "$REF_SUM" != "$(upgraded_sum "$DB")" ]; then
     echo "       tables that differ from the upgrade without a kill:"
     ls_db_sums "$DB" "$UPGRADED_SKIP" | diff "$WORK/ref-sums" - | grep '^[<>]' | cut -f1 | sort -u | sed 's/^/         /'
   fi
-  assert_eq "after kills at random moments: the state says done" "done" "$(state_of rnd)"
-  assert_eq "after kills at random moments: the SuiteCRM plugin is on again" "1" \
+  assert_eq "after kills aimed at named states: the state says done" "done" "$(state_of rnd)"
+  assert_eq "after kills aimed at named states: the SuiteCRM plugin is on again" "1" \
     "$(ls_sql "$DB" "SELECT active FROM lime_plugins WHERE name = 'SuiteCRMIntegration'")"
   docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 

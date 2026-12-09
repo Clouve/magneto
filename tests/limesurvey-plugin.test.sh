@@ -89,6 +89,11 @@ PREFIX="${LS_TEST_PREFIX:-ls-pl-t-}"
 # shellcheck source=lib/limesurvey-test-lib.sh
 . "$SCRIPT_DIR/lib/limesurvey-test-lib.sh"
 
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/limesurvey-plugin.test.sh" "$SCRIPT_DIR/lib/limesurvey-test-lib.sh" || fail "tests/lib/early-grep.sh is there and runs"
+
 PLUGIN_DIR="$LS_APP_DIR/image/installer/SuiteCRMIntegration"
 CRM_PW="crm-pw-5d81e0c7"
 CRM_DB_PW="crmdb-pw-a94f2b16"
@@ -817,7 +822,7 @@ web get /tmp/admin.jar "/index.php/$SID?lang=en&newtest=Y" >/dev/null
 assert_eq "a signed-in admin's page still loads it" "loaded" "$(editor_js "$(body)")"
 M1="m1x7731"
 assert_eq "a response submitted over HTTP is completed" "submitted" "$(submit "$M1")"
-for _ in $(seq 1 20); do stub_log | grep -q "Zebulon-$M1" && break; sleep 1; done
+for _ in $(seq 1 20); do grep -q "Zebulon-$M1" < <(stub_log) && break; sleep 1; done
 requests="$(stub_log)"
 token="$(grep '"path":"\\/Api\\/access_token"' <<< "$requests" | tail -n 1)"
 assert_contains "the stand-in got a token request with the admin name from the environment" "$token" '"grant_type":"password","username":"crm_admin"'
@@ -839,7 +844,7 @@ echo "With debug mode on"
 ls_sql "$DB" "UPDATE lime_plugin_settings SET value = '\"1\"' WHERE \`key\` = 'debug_mode' AND model IS NULL AND plugin_id = $PLUGIN_ID" >/dev/null
 M2="m2x9054"
 assert_eq "a second response is completed" "submitted" "$(submit "$M2")"
-for _ in $(seq 1 20); do stub_log | grep -q "Zebulon-$M2" && break; sleep 1; done
+for _ in $(seq 1 20); do grep -q "Zebulon-$M2" < <(stub_log) && break; sleep 1; done
 assert_contains "and becomes a lead too" "$(stub_log)" "\"first_name\":\"Zebulon-$M2\""
 debug_lines="$(docker exec "$A" sh -c 'wc -l < /var/www/html/tmp/runtime/suitecrm_integration.log 2>/dev/null || echo 0')"
 if [ "$debug_lines" -ge 5 ]; then pass "the debug log is written, in LimeSurvey's runtime folder ($debug_lines lines)"; else

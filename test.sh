@@ -31,6 +31,8 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/compose.sh
+. "$SCRIPT_DIR/lib/compose.sh"
 
 # Color codes for output
 RED='\033[0;31m'
@@ -240,7 +242,7 @@ docker_compose_up() {
     local domain="$2"
     local port="$3"
 
-    print_step "Starting application with docker-compose..."
+    print_step "Starting application with $COMPOSE..."
     cd "$app_path"
     # Export environment variables for docker-compose substitution
     export TEST_DOMAIN="$domain"
@@ -261,7 +263,7 @@ docker_compose_up() {
             exit 1
         fi
     fi
-    docker-compose up -d
+    clv_compose up -d
     cd - > /dev/null
     print_success "Application started"
 }
@@ -271,7 +273,7 @@ docker_compose_down() {
 
     print_step "Stopping application..."
     cd "$app_path"
-    docker-compose down
+    clv_compose down
     cd - > /dev/null
     print_success "Application stopped"
 }
@@ -401,7 +403,7 @@ cleanup() {
     # Stop any running containers
     print_step "Stopping application..."
     cd "$app_path"
-    docker-compose down 2>/dev/null || true
+    clv_compose down 2>/dev/null || true
     cd - > /dev/null
 
     # Unset environment variables
@@ -512,6 +514,11 @@ main() {
 
     # Parse arguments and set global configuration
     parse_arguments "$@"
+
+    if ! COMPOSE="$(clv_compose_command)"; then
+        print_error "Docker Compose isn't installed: this machine has neither the docker compose plugin nor docker-compose"
+        exit 1
+    fi
 
     # Resolve app path: absolute, relative to cwd, or relative to SCRIPT_DIR.
     local app_path

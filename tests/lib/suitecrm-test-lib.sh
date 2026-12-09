@@ -193,7 +193,7 @@ sc_wait_for() {
 sc_running() { [ "$(docker inspect --format '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 
 # sc_log_has CONTAINER TEXT: 0 when the container's log holds TEXT.
-sc_log_has() { docker logs "$1" 2>&1 | grep -qF -- "$2"; }
+sc_log_has() { grep -qF -- "$2" < <(docker logs "$1" 2>&1); }
 
 # sc_wait_log CONTAINER TEXT SECONDS: 0 once the log holds TEXT, 2 when the container stopped first, 1 after SECONDS.
 sc_wait_log() {
@@ -219,7 +219,7 @@ sc_pid1() { docker exec "$1" cat /proc/1/comm 2>/dev/null; }
 # sc_apache_serves CONTAINER: 0 once Apache is PID 1 and /session-status says SuiteCRM is installed.
 sc_apache_serves() {
   [ "$(sc_pid1 "$1")" = apache2 ] &&
-    docker exec "$1" curl -s http://127.0.0.1/session-status 2>/dev/null | grep -q '"installed":true'
+    grep -q '"installed":true' < <(docker exec "$1" curl -s http://127.0.0.1/session-status 2>/dev/null)
 }
 
 # sc_sql DB_CONTAINER DATABASE QUERY: rows of a query run as root in the database container, tab-separated.

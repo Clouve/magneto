@@ -35,7 +35,12 @@ FAILED=0
 pass() { printf '  %sPASS%s %s\n' "$GREEN" "$RESET" "$1"; }
 fail() { printf '  %sFAIL%s %s\n' "$RED" "$RESET" "$1"; FAILED=1; }
 
-if locale -a 2>/dev/null | grep -qiE '^en_US\.utf-?8$'; then
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/ssh-host-keys-checks.test.sh" || fail "tests/lib/early-grep.sh is there and runs"
+
+if grep -qiE '^en_US\.utf-?8$' < <(locale -a 2>/dev/null); then
   export LC_ALL=en_US.UTF-8
 fi
 
@@ -124,7 +129,7 @@ expect() {
   shift 2
   [ "$RC" = "$status" ] || ok=false
   for line in "$@"; do
-    printf '%s\n' "$OUT" | grep -qxF -- "$line" || ok=false
+    grep -qxF -- "$line" <<< "$OUT" || ok=false
   done
   if $ok; then
     pass "$label"
@@ -141,7 +146,7 @@ new_case good
 run_case
 expect "both images pass" 0 \
   "  PASS a second container from the same image has different keys"
-if printf '%s\n' "$OUT" | grep -q 'sorted order'; then
+if grep -q 'sorted order' <<< "$OUT"; then
   fail "comm gives no warning about the order of its input"
   printf '%s\n' "$OUT" | grep 'sorted order' | sed 's/^/       | /'
 else
@@ -164,6 +169,16 @@ rm "$CASE/ls-fake_odoo"
 run_case
 expect "it fails instead of passing as an image with no key" 1 \
   "  FAIL the image holds no SSH host key (its /etc/ssh couldn't be listed)"
+
+echo
+echo "A listing of /etc/ssh longer than a pipe holds (D501-415)"
+# sshd_config, then about 300 KiB of names: read through a pipe into grep -q, the check once found sshd_config,
+# stopped, and printf's next line died of SIGPIPE, so under pipefail the listing read as failed every time.
+new_case long-listing
+{ printf '%s\n' "$GOOD_LS"; printf 'zz-not-a-key-%060d\n' $(seq 4000); } > "$CASE/ls-fake_odoo"
+run_case
+expect "it passes, as an image with no key" 0 \
+  "  PASS the image holds no SSH host key"
 
 echo
 echo "Two containers share all their keys"
