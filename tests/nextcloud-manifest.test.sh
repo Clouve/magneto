@@ -265,8 +265,8 @@ AGENT_BLOCK = {"enabled": True,
                "advanced": {"sidecarPullTimeout": 600}}
 
 COMPOSE_NAMES = {APP: "nextcloud_app", DB: "nextcloud_mariadb", AGENT: "nextcloud_magneto_agent"}
-COMPOSE_IMAGES = {APP: "r.clv.zone/e2eorg/nextcloud", DB: "r.clv.zone/e2eorg/nextcloud-mariadb",
-                  AGENT: "r.clv.zone/clouveinc/magneto-agent"}
+COMPOSE_IMAGES = {APP: "r0.clv.zone/e2eorg/nextcloud", DB: "r0.clv.zone/e2eorg/nextcloud-mariadb",
+                  AGENT: "r0.clv.zone/clouveinc/magneto-agent"}
 
 # Values that are fixed. The database passwords are left out: they are checked for being set, for being one value
 # on the app and the database, and for the root password being another.

@@ -451,7 +451,9 @@ if ! run_upgrade; then
   if ! run_upgrade; then
     culprit="$({ grep -E '^-->[a-z][a-z0-9_]*$' "$UPGRADE_OUT" || true; } | tail -n 1 | sed 's/^-->//')"
     upgraded=0
-    if [[ -n "$culprit" ]] && printf '%s\n' "${KEPT[@]}" | grep -q "^$culprit"$'\t'; then
+    # grep reads the list from a process substitution, not a pipe: under pipefail, printf's next line could die of
+    # SIGPIPE once grep had found the culprit and stopped, and the whole test then read as no match (D501-415).
+    if [[ -n "$culprit" ]] && grep -q "^$culprit"$'\t' < <(printf '%s\n' "${KEPT[@]}"); then
       echo "  WARNING: Moodle's upgrade failed twice while upgrading $culprit, a plugin the site's admin added. Holding it back and running it once more."
       hold_back "$culprit" "Moodle's upgrade failed twice while upgrading it"
       run_upgrade && upgraded=1

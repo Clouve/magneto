@@ -129,7 +129,7 @@ def standin_of(seen):
 
 
 def image_repo(ref):
-    """The image reference without its tag: r.clv.zone/e2eorg/nextcloud:latest -> r.clv.zone/e2eorg/nextcloud."""
+    """The image reference without its tag: r0.clv.zone/e2eorg/nextcloud:latest -> r0.clv.zone/e2eorg/nextcloud."""
     ref = ref.split("@", 1)[0]
     head, _, last = ref.rpartition("/")
     return (head + "/" if head else "") + last.split(":", 1)[0]

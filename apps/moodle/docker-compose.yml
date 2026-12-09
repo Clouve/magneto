@@ -50,7 +50,7 @@ volumes:
 
 services:
   moodle-mysql:
-    image: r.clv.zone/e2eorg/moodle-mysql
+    image: r0.clv.zone/e2eorg/moodle-mysql
     container_name: moodle_db
     restart: unless-stopped
     environment:
@@ -76,7 +76,7 @@ services:
       retries: 5
 
   moodle:
-    image: r.clv.zone/e2eorg/moodle
+    image: r0.clv.zone/e2eorg/moodle
     container_name: moodle_app
     restart: unless-stopped
     ports:
@@ -114,7 +114,7 @@ services:
       - moodle_network
 
   magneto-agent:
-    image: r.clv.zone/clouveinc/magneto-agent
+    image: r0.clv.zone/clouveinc/magneto-agent
     container_name: moodle_magneto_agent
     restart: unless-stopped
     ports:

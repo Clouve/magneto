@@ -33,7 +33,7 @@
 # container alone gets; a read that fails is a failure.
 #
 # --image REF uses an image already built (./build.sh ai-studio tags
-# r.clv.zone/e2eorg/ai-studio). Without it the test builds the image and
+# r0.clv.zone/e2eorg/ai-studio). Without it the test builds the image and
 # removes it at the end. Every container it starts is named aistudio-page-t-*.
 #
 # Usage: bash tests/ai-studio-page.test.sh [--static | --image REF]

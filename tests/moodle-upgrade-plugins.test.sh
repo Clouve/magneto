@@ -46,7 +46,8 @@
 # Runs in the php:8.3-apache image (the Moodle image's base), because it needs
 # PHP, root and the www-data user. Needs Docker, and network the first time: the
 # two Moodle releases are downloaded once (about 190 MB), checked against their
-# sha256 and kept in ~/.cache/magneto/moodle-tarballs (MOODLE_TARBALL_CACHE).
+# sha256 and kept in <cache base>/magneto/moodle-tarballs (MOODLE_TARBALL_CACHE overrides it): the base is
+# $CLOUVE_LOCAL/cache, else devenv/.local/cache beside this clone, else the usual per-user cache folder.
 # Set TEST_PHP_IMAGE to use another image, for example
 # mirror.gcr.io/library/php:8.3-apache.
 #
@@ -72,7 +73,9 @@ if [[ "${1:-}" != "--in-container" ]]; then
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
   }
   # fetch_tarball URL SHA256: the release in the cache, downloaded once and checked every time.
-  CACHE="${MOODLE_TARBALL_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/magneto/moodle-tarballs}"
+  # shellcheck source=../lib/new-disk-passes.sh
+  . "$REPO_DIR/lib/new-disk-passes.sh"
+  CACHE="${MOODLE_TARBALL_CACHE:-$(nd_cache_base)/magneto/moodle-tarballs}"
   fetch_tarball() {
     local file="$CACHE/$2.tgz"
     mkdir -p "$CACHE" || return 1
@@ -142,6 +145,11 @@ assert_not_contains() { if ! grep -qF -- "$3" <<< "$2"; then pass "$1"; else
 assert_file() { if [[ -f "$2" ]]; then pass "$1"; else fail "$1"; printf '       missing: %s\n' "$2"; fi; }
 assert_dir() { if [[ -d "$2" && ! -L "$2" ]]; then pass "$1"; else fail "$1"; printf '       not a folder: %s\n' "$2"; fi; }
 assert_absent() { if [[ ! -e "$2" ]]; then pass "$1"; else fail "$1"; printf '       still there: %s\n' "$2"; fi; }
+
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/moodle-upgrade-plugins.test.sh" "$UPGRADE_SH" || fail "tests/lib/early-grep.sh is there and runs"
 
 WORK="$(mktemp -d)"
 chmod 755 "$WORK"
@@ -751,6 +759,43 @@ assert_file "which is in the stash" "$STASH/local/academictranscript/version.php
 assert_file "while the other added plugins stay" "$H/public/mod/assign/submission/extra/version.php"
 assert_contains "the log names it and says why" "$OUT" \
   "local_academictranscript held back (Moodle's upgrade failed twice while upgrading it)"
+
+echo "upgrade.sh: the same with 400 more added plugins, more than a pipe holds (D501-415)"
+# The check for the plugin Moodle named once read the list of carried plugins through a pipe into grep -q: grep
+# stopped at the named plugin, printf's next line died of SIGPIPE, and under pipefail every added plugin was held back
+# instead of that one. About 250 KiB of list after it makes that happen every time.
+OLD50MANY="$WORK/old50many"
+cp -a "$OLD50" "$OLD50MANY"
+many="$(printf 'x%.0s' $(seq 200))"
+for i in $(seq -w 1 400); do plugin "$OLD50MANY/local/zz$i$many" "local_zz$i$many"; done
+make_site "$OLD50MANY" siteculpritmany
+H="$WORK/siteculpritmany/html"
+OUT="$(upgrade_site siteculpritmany STUB_FAIL_WITH=public/local/academictranscript STUB_CULPRIT=local_academictranscript)"
+RC=$?
+assert_eq "the site comes up" "0" "$RC"
+assert_absent "without that plugin" "$H/public/local/academictranscript"
+assert_file "while the first of the 400 stays" "$H/public/local/zz001$many/version.php"
+assert_file "and the last" "$H/public/local/zz400$many/version.php"
+assert_contains "the log names it and says why" "$OUT" \
+  "local_academictranscript held back (Moodle's upgrade failed twice while upgrading it)"
+
+echo "upgrade.sh: Moodle names a component whose name ends an added plugin's name (D501-432)"
+# upgrade.sh matches the plugin Moodle named against the start of each entry in the list of carried plugins. Without
+# that anchor, mod_assign would match local_mymod_assign's entry: upgrade.sh would call mod_assign an added plugin,
+# hold back nothing for it and run Moodle's upgrade once more for nothing before it held back the added plugins.
+OLD50SUFFIX="$WORK/old50suffix"
+cp -a "$OLD50" "$OLD50SUFFIX"
+plugin "$OLD50SUFFIX/local/mymod_assign" local_mymod_assign
+make_site "$OLD50SUFFIX" siteculpritsuffix
+H="$WORK/siteculpritsuffix/html"
+OUT="$(upgrade_site siteculpritsuffix STUB_FAIL_WITH=public/local/academictranscript STUB_CULPRIT=mod_assign)"
+RC=$?
+assert_eq "the site comes up" "0" "$RC"
+assert_not_contains "the log never calls mod_assign an added plugin" "$OUT" "while upgrading mod_assign"
+assert_contains "it holds back the added plugins instead" "$OUT" "failed twice with the added plugins in place"
+assert_absent "academictranscript among them" "$H/public/local/academictranscript"
+assert_eq "Moodle's upgrade ran three times, not four" "3" \
+  "$(grep -c '^upgrade ' "$WORK/siteculpritsuffix/moodledata/cli.log")"
 
 # --- The previous Moodle to the image's Moodle, on the real releases' metadata ---------
 # The trees above are made up. This run builds the old and new trees from the real releases (the previous pinned build

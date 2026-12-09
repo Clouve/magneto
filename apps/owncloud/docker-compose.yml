@@ -11,7 +11,7 @@ volumes:
 
 services:
   owncloud-mariadb:
-    image: r.clv.zone/e2eorg/owncloud-mariadb
+    image: r0.clv.zone/e2eorg/owncloud-mariadb
     container_name: owncloud_mariadb
     restart: unless-stopped
     environment:
@@ -32,7 +32,7 @@ services:
       retries: 5
 
   owncloud-redis:
-    image: r.clv.zone/e2eorg/owncloud-redis
+    image: r0.clv.zone/e2eorg/owncloud-redis
     container_name: owncloud_redis
     restart: unless-stopped
     command: ["--databases", "1"]
@@ -47,7 +47,7 @@ services:
       retries: 5
 
   owncloud:
-    image: r.clv.zone/e2eorg/owncloud
+    image: r0.clv.zone/e2eorg/owncloud
     container_name: owncloud_app
     restart: unless-stopped
     depends_on:

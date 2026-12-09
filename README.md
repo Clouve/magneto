@@ -981,8 +981,11 @@ An image follows these rules:
    already has in that registry: it looks each one up first, and a lookup that fails for any reason other than "not
    found" refuses too. A dated tag is never pushed over, because every running deployment on it would pull the new
    image at its next restart. A rebuilt image reaches tenants only through a listing's new version. Every other
-   registry follows both rules too, a new environment's Harbor included; only the rig's Harbor (`r.clv.zone`,
-   `registry.clouve.dev`) needs neither.
+   registry follows both rules too, a new environment's Harbor included; only the Harbor of the machine's own local
+   rig needs neither: its `RIG_REGISTRY_HOST` from devenv's `devenv/rig --env` (`r0.clv.zone` on rig 0,
+   `r1.clv.zone` on rig 1). The other rig's Harbor follows both rules, and so does a registry under
+   `clouve.com` or `cr0.io` that a rig definition names. With no `REGISTRY`, `build.sh --push` pushes to the machine's
+   own rig, and pushes nothing on a machine that isn't a rig.
 
 ---
 
@@ -1121,7 +1124,7 @@ answers, and it has the 600 seconds for that, because the stand-in keeps the pro
 (`tests/new-disk-standin.test.sh` checks this part of the runner with made-up answers).
 
 `build-uat.sh` and `build-prod.sh` push an app only when this test passed on its current source, on the machine that
-pushes: a record of each pass is kept in `~/.cache/magneto/new-disk-passes/` there, and any change to the app's files
+pushes: a record of each pass is kept there, in `magneto/new-disk-passes/` under the test cache folder (`devenv/.local/cache/` on Clouve's machine, else your usual per-user cache folder), and any change to the app's files
 makes it stale. A pass counts only from a full run, built by the test itself and with the full 90-second settle. In an
 emergency, `--skip-new-disk-check` pushes anyway and says so. It doesn't lift the dated-tag rule: a push there still
 needs `--tag <YYYY.MM.DD>`.

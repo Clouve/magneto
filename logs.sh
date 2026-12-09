@@ -28,6 +28,8 @@ set -e
 # Determine working directory
 # ============================================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/compose.sh
+. "$SCRIPT_DIR/lib/compose.sh"
 
 # Check if we're being called with an app/bundle name or from within a directory
 TARGET_NAME=""
@@ -122,8 +124,8 @@ done
 # ============================================================================
 # Check prerequisites
 # ============================================================================
-if ! command -v docker-compose &> /dev/null; then
-    echo "✗ Error: docker-compose is not installed or not in PATH"
+if ! clv_compose_command >/dev/null; then
+    echo "✗ Error: Docker Compose isn't installed: this machine has neither the docker compose plugin nor docker-compose"
     exit 1
 fi
 
@@ -135,18 +137,18 @@ cd "$WORK_DIR"
 if [ "$FOLLOW_MODE" = true ]; then
     if [ -z "$SERVICE" ]; then
         echo "Following logs from $DISPLAY_NAME (press Ctrl+C to stop)..."
-        docker-compose logs -f
+        clv_compose logs -f
     else
         echo "Following logs from $DISPLAY_NAME/$SERVICE (press Ctrl+C to stop)..."
-        docker-compose logs -f "$SERVICE"
+        clv_compose logs -f "$SERVICE"
     fi
 else
     if [ -z "$SERVICE" ]; then
         echo "Showing last $LINES lines of $DISPLAY_NAME logs..."
-        docker-compose logs --tail="$LINES"
+        clv_compose logs --tail="$LINES"
     else
         echo "Showing last $LINES lines of $DISPLAY_NAME/$SERVICE logs..."
-        docker-compose logs --tail="$LINES" "$SERVICE"
+        clv_compose logs --tail="$LINES" "$SERVICE"
     fi
 fi
 

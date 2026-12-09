@@ -92,7 +92,7 @@ remove_test_resources() {
 cleanup() {
   remove_test_resources
   docker image rm -f nd-test-image:latest nd-test-user:latest nd-test-up:old nd-test-up:latest nd-test-py:latest \
-    r.clv.zone/e2eorg/nd-test-own:pinned >/dev/null 2>&1
+    r0.clv.zone/e2eorg/nd-test-own:pinned >/dev/null 2>&1
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -336,8 +336,10 @@ EOF
   up_fn="$(sed -n '/^docker_compose_up()/,/^}/p' "$REPO/test.sh")"
   assert_contains "test.sh's docker_compose_up makes new disks" "$up_fn" "prepare_new_disk_volumes"
   assert_contains "... unless --docker-volumes" "$up_fn" "--docker-volumes"
-  out="$(docker run --rm -v "$REPO:/nd-repo:ro" "$BASH32" bash -n /nd-repo/start.sh /nd-repo/test.sh 2>&1)"
-  assert_eq "bash 3.2 parses start.sh and test.sh" "0|" "$?|$out"
+  # bash -n reads only its first file (the others are its arguments), so each file gets its own.
+  out="$(docker run --rm -v "$REPO:/nd-repo:ro" "$BASH32" bash -c 'for f; do bash -n "$f" || exit 1; done' _ \
+    /nd-repo/start.sh /nd-repo/stop.sh /nd-repo/logs.sh /nd-repo/status.sh /nd-repo/test.sh /nd-repo/lib/compose.sh 2>&1)"
+  assert_eq "bash 3.2 parses start.sh, stop.sh, logs.sh, status.sh, test.sh and lib/compose.sh" "0|" "$?|$out"
 fi
 
 # ============================================================================
@@ -632,9 +634,9 @@ if wants 4; then
   mkdir -p "$G/apps/eps/image"
   printf 'FROM scratch\n' > "$G/apps/eps/image/Dockerfile"
   printf 'APP_IMAGE="nd-test-own"\n' > "$G/apps/eps/image/build.config"
-  printf 'services:\n  app:\n    image: r.clv.zone/e2eorg/nd-test-own:pinned\n    command: ["sleep", "600"]\n' > "$G/apps/eps/docker-compose.yml"
+  printf 'services:\n  app:\n    image: r0.clv.zone/e2eorg/nd-test-own:pinned\n    command: ["sleep", "600"]\n' > "$G/apps/eps/docker-compose.yml"
   printf 'services:\n  app:\n    x-clouve-healthcheck: {enabled: false, type: TCP, port: 1}\n' > "$G/apps/eps/clv-docker-compose.yml"
-  docker tag nd-test-image:latest r.clv.zone/e2eorg/nd-test-own:pinned
+  docker tag nd-test-image:latest r0.clv.zone/e2eorg/nd-test-own:pinned
   # gamma and delta can really start: one container, its probe off, so it passes once it runs.
   for d in apps/gamma bundles/delta; do
     printf 'services:\n  app:\n    image: nd-test-image:latest\n    command: ["sleep", "600"]\n    volumes: ["data:/data"]\nvolumes:\n  data:\n' \
@@ -713,6 +715,11 @@ if wants 4; then
     echo 'esac'
   } > "$WORK/gbin/docker"
   chmod +x "$WORK/gbin/docker"
+  # devenv/rig stub beside the throwaway repository: a push with no REGISTRY, and build-e2e.sh, go to this machine's
+  # rig, so it is rig 0's machine here (tests/build-push-tag.test.sh covers the other machines).
+  mkdir -p "$WORK/devenv"
+  printf '#!/bin/bash\n[ "$1" = --env ] || exit 2\nprintf "RIG=rig0\\nRIG_REGISTRY_HOST=r0.clv.zone\\n"\n' > "$WORK/devenv/rig"
+  chmod +x "$WORK/devenv/rig"
   # build SCRIPT ARGS...: the copy of SCRIPT in the throwaway repository; sets RC, OUT and CALLS_TXT
   build() {
     local script="$1" state
@@ -792,16 +799,17 @@ if wants 4; then
   assert_contains "... and the shortened run's record says so" "$out" "too short for a UAT or prod push"
   assert_eq "... it holds the settle" "settle=2" "$(grep '^settle=' "$WORK/passes/gamma" 2>/dev/null)"
   rm -f "$WORK/passes/"*
-  # An image the build makes (r.clv.zone/e2eorg/...) that isn't the one this run built: no pass is recorded.
+  # An image the build makes (r0.clv.zone/e2eorg/...) that isn't the one this run built: no pass is recorded.
   out="$(gnd eps)"
   assert_contains "a target that runs an own image the build didn't make: it passes" "$out" "PASS eps"
   assert_contains "... but no pass is recorded" "$out" \
-    "No pass recorded: r.clv.zone/e2eorg/nd-test-own:pinned is not the image this run's build made"
+    "No pass recorded: r0.clv.zone/e2eorg/nd-test-own:pinned is not the image this run's build made"
   assert_eq "... and there is no record" "no" "$([[ -e "$WORK/passes/eps" ]] && echo yes || echo no)"
 
   # bash 3.2, the version macOS ships, for the library and build.sh.
   if [[ -f "$PASSES_LIB" ]]; then
-    out="$(docker run --rm -v "$REPO:/nd-repo:ro" "$BASH32" bash -n /nd-repo/lib/new-disk-passes.sh /nd-repo/build.sh 2>&1)"
+    out="$(docker run --rm -v "$REPO:/nd-repo:ro" "$BASH32" bash -c 'for f; do bash -n "$f" || exit 1; done' _ \
+      /nd-repo/lib/new-disk-passes.sh /nd-repo/build.sh 2>&1)"
     assert_eq "bash 3.2 parses lib/new-disk-passes.sh and build.sh" "0|" "$?|$out"
     gate_fn="$(sed -n '/^new_disk_gate()/,/^}/p' "$REPO/build.sh")"
     assert_eq "they use nothing bash 3.2 lacks" "" \

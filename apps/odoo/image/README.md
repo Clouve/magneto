@@ -22,7 +22,7 @@ image/
 
 ## Images
 
-### 1. Odoo Application Image (`r.clv.zone/e2eorg/odoo`)
+### 1. Odoo Application Image (`r0.clv.zone/e2eorg/odoo`)
 
 **Base Image:** `odoo:19.0`
 
@@ -55,7 +55,7 @@ image/
 6. Start the Odoo server as the `odoo` user, with `odoo.conf` and no password on its command line or in its
    environment
 
-### 2. PostgreSQL Database Image (`r.clv.zone/e2eorg/odoo-postgres`)
+### 2. PostgreSQL Database Image (`r0.clv.zone/e2eorg/odoo-postgres`)
 
 **Base Image:** `postgres:18`
 
@@ -84,7 +84,7 @@ image/
 
 - Docker with BuildKit enabled
 - Multi-platform build support (buildx)
-- Access to `r.clv.zone/e2eorg` registry
+- Access to `r0.clv.zone/e2eorg` registry
 
 ### Build Commands
 
@@ -92,8 +92,8 @@ image/
 ```bash
 cd magneto/apps/odoo/image
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t r.clv.zone/e2eorg/odoo \
-  -t r.clv.zone/e2eorg/odoo:19.0 \
+  -t r0.clv.zone/e2eorg/odoo \
+  -t r0.clv.zone/e2eorg/odoo:19.0 \
   --push .
 ```
 
@@ -101,8 +101,8 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 ```bash
 cd magneto/apps/odoo/image/postgres
 docker buildx build --platform linux/amd64,linux/arm64 \
-  -t r.clv.zone/e2eorg/odoo-postgres \
-  -t r.clv.zone/e2eorg/odoo-postgres:18 \
+  -t r0.clv.zone/e2eorg/odoo-postgres \
+  -t r0.clv.zone/e2eorg/odoo-postgres:18 \
   --push .
 ```
 
@@ -478,27 +478,27 @@ Alternatively, use `pg_upgrade` for in-place upgrades (advanced users only).
 
 ```bash
 # Login to registry
-docker login r.clv.zone
+docker login r0.clv.zone
 
 # Push Odoo image
-docker push r.clv.zone/e2eorg/odoo
-docker push r.clv.zone/e2eorg/odoo:19.0
+docker push r0.clv.zone/e2eorg/odoo
+docker push r0.clv.zone/e2eorg/odoo:19.0
 
 # Push PostgreSQL image
-docker push r.clv.zone/e2eorg/odoo-postgres
-docker push r.clv.zone/e2eorg/odoo-postgres:18
+docker push r0.clv.zone/e2eorg/odoo-postgres
+docker push r0.clv.zone/e2eorg/odoo-postgres:18
 ```
 
 ### Pulling Images
 
 ```bash
 # Pull latest versions
-docker pull r.clv.zone/e2eorg/odoo
-docker pull r.clv.zone/e2eorg/odoo-postgres
+docker pull r0.clv.zone/e2eorg/odoo
+docker pull r0.clv.zone/e2eorg/odoo-postgres
 
 # Pull specific versions
-docker pull r.clv.zone/e2eorg/odoo:19.0
-docker pull r.clv.zone/e2eorg/odoo-postgres:18
+docker pull r0.clv.zone/e2eorg/odoo:19.0
+docker pull r0.clv.zone/e2eorg/odoo-postgres:18
 ```
 
 ## License

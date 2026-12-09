@@ -56,7 +56,7 @@ import sys, types
 sys.path.insert(0, sys.argv[1])
 import new_disk_start as nd
 target = types.SimpleNamespace(upgrade_from=sys.argv[2], label="shop")
-config = {"services": {"app": {"image": "r.clv.zone/e2eorg/shop"}, "db": {"image": "r.clv.zone/e2eorg/shop-db"}}}
+config = {"services": {"app": {"image": "r0.clv.zone/e2eorg/shop"}, "db": {"image": "r0.clv.zone/e2eorg/shop-db"}}}
 try:
     nd.Target.older_images(target, config, ["app", "db"])
 except nd.SetupError as err:
@@ -65,13 +65,13 @@ PY
 }
 
 echo "Every image has the tag: phase 1 runs each at it"
-out="$(lookup envpin455 r.clv.zone/e2eorg/shop:envpin455 r.clv.zone/e2eorg/shop-db:envpin455)"
-assert_eq "app at the tag" "1" "$(grep -cxF '  phase 1 runs app as r.clv.zone/e2eorg/shop:envpin455' <<< "$out")"
-assert_eq "db at the tag" "1" "$(grep -cxF '  phase 1 runs db as r.clv.zone/e2eorg/shop-db:envpin455' <<< "$out")"
+out="$(lookup envpin455 r0.clv.zone/e2eorg/shop:envpin455 r0.clv.zone/e2eorg/shop-db:envpin455)"
+assert_eq "app at the tag" "1" "$(grep -cxF '  phase 1 runs app as r0.clv.zone/e2eorg/shop:envpin455' <<< "$out")"
+assert_eq "db at the tag" "1" "$(grep -cxF '  phase 1 runs db as r0.clv.zone/e2eorg/shop-db:envpin455' <<< "$out")"
 assert_eq "no refusal" "0" "$(grep -c '^error:' <<< "$out")"
 
 echo "Only some images have the tag: refused, naming the others"
-out="$(lookup envpin455 r.clv.zone/e2eorg/shop:envpin455)"
+out="$(lookup envpin455 r0.clv.zone/e2eorg/shop:envpin455)"
 assert_eq "refused" "1" "$(grep -c '^error: .*have the tag envpin455' <<< "$out")"
 assert_eq "it names the service with no such image" "1" "$(grep -c '^error: .*: db' <<< "$out")"
 assert_eq "phase 1 isn't announced" "0" "$(grep -c 'phase 1 runs' <<< "$out")"
@@ -81,7 +81,7 @@ out="$(lookup envpin455)"
 assert_eq "refused" "1" "$(grep -c '^error: no image of shop has the tag envpin455' <<< "$out")"
 
 echo "--upgrade-from latest: refused, the current build is :latest"
-out="$(lookup latest r.clv.zone/e2eorg/shop:latest r.clv.zone/e2eorg/shop-db:latest)"
+out="$(lookup latest r0.clv.zone/e2eorg/shop:latest r0.clv.zone/e2eorg/shop-db:latest)"
 assert_eq "refused" "1" "$(grep -c '^error: .*latest' <<< "$out")"
 assert_eq "phase 1 isn't announced" "0" "$(grep -c 'phase 1 runs' <<< "$out")"
 

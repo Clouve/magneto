@@ -513,7 +513,7 @@ The scripts automatically detect:
 - Confirmation prompts for destructive operations (--cleanup, --cleanup)
 - Clear error messages with helpful suggestions
 - Validation of docker-compose.yml existence
-- Docker and docker-compose availability checks
+- A check that Docker Compose is installed: the `docker compose` plugin, or `docker-compose` where the plugin is missing
 
 ### Flexible Usage
 

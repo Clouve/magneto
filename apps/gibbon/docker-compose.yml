@@ -36,7 +36,7 @@
 # magneto-agent service below.
 services:
   gibbon-mysql:
-    image: r.clv.zone/e2eorg/gibbon-mysql
+    image: r0.clv.zone/e2eorg/gibbon-mysql
     container_name: gibbon_mysql
     restart: unless-stopped
     environment:
@@ -64,7 +64,7 @@ services:
       retries: 5
 
   gibbon:
-    image: r.clv.zone/e2eorg/gibbon
+    image: r0.clv.zone/e2eorg/gibbon
     container_name: gibbon_app
     restart: unless-stopped
     ports:
@@ -97,7 +97,7 @@ services:
       - gibbon_network
 
   magneto-agent:
-    image: r.clv.zone/clouveinc/magneto-agent
+    image: r0.clv.zone/clouveinc/magneto-agent
     container_name: gibbon_magneto_agent
     restart: unless-stopped
     ports:

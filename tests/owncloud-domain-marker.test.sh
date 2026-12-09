@@ -69,7 +69,7 @@
 #     names the folder (put back, the next start finishes).
 #
 # --image NAME=REF (owncloud, owncloud-mariadb, owncloud-redis) picks the
-# images; the default is r.clv.zone/e2eorg/<name>:latest, as ./build.sh
+# images; the default is r0.clv.zone/e2eorg/<name>:latest, as ./build.sh
 # owncloud tags them. --no-docker runs only the static cases. Containers and
 # volumes are named ocdm-<pid>-* and removed at the end. Needs Docker for the
 # rest.
@@ -93,8 +93,8 @@ usage() {
   exit 2
 }
 
-declare -A IMAGE=([owncloud]=r.clv.zone/e2eorg/owncloud:latest
-  [owncloud-mariadb]=r.clv.zone/e2eorg/owncloud-mariadb:latest [owncloud-redis]=r.clv.zone/e2eorg/owncloud-redis:latest)
+declare -A IMAGE=([owncloud]=r0.clv.zone/e2eorg/owncloud:latest
+  [owncloud-mariadb]=r0.clv.zone/e2eorg/owncloud-mariadb:latest [owncloud-redis]=r0.clv.zone/e2eorg/owncloud-redis:latest)
 DOCKER=true
 while [ $# -gt 0 ]; do
   case "$1" in

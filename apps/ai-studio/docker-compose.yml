@@ -42,7 +42,7 @@
 # magneto-agent service below.
 services:
   ai-studio:
-    image: r.clv.zone/e2eorg/ai-studio
+    image: r0.clv.zone/e2eorg/ai-studio
     container_name: ai_studio
     restart: unless-stopped
     ports:
@@ -91,7 +91,7 @@ services:
       start_period: 90s
 
   magneto-agent:
-    image: r.clv.zone/clouveinc/magneto-agent
+    image: r0.clv.zone/clouveinc/magneto-agent
     container_name: ai_studio_magneto_agent
     restart: unless-stopped
     ports:

@@ -187,8 +187,8 @@ ls_wait_apache() {
 ls_wait_log() {
   local i
   for ((i = 0; i < ${3:-300}; i++)); do
-    if docker logs "$1" 2>&1 | grep -qF -- "$2"; then return 0; fi
-    ls_running "$1" || { docker logs "$1" 2>&1 | grep -qF -- "$2" && return 0; return 2; }
+    if grep -qF -- "$2" < <(docker logs "$1" 2>&1); then return 0; fi
+    ls_running "$1" || { grep -qF -- "$2" < <(docker logs "$1" 2>&1) && return 0; return 2; }
     sleep 1
   done
   return 1

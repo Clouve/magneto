@@ -14,7 +14,7 @@ volumes:
 
 services:
   suitecrm-mariadb:
-    image: r.clv.zone/e2eorg/suitecrm-mariadb
+    image: r0.clv.zone/e2eorg/suitecrm-mariadb
     container_name: suitecrm_db
     restart: unless-stopped
     environment:
@@ -39,7 +39,7 @@ services:
       retries: 5
 
   suitecrm:
-    image: r.clv.zone/e2eorg/suitecrm
+    image: r0.clv.zone/e2eorg/suitecrm
     container_name: suitecrm_app
     restart: unless-stopped
     ports:
@@ -64,7 +64,7 @@ services:
       - suitecrm_network
 
   magneto-agent:
-    image: r.clv.zone/clouveinc/magneto-agent
+    image: r0.clv.zone/clouveinc/magneto-agent
     container_name: suitecrm_magneto_agent
     restart: unless-stopped
     ports:

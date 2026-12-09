@@ -93,7 +93,7 @@
 #     start installs Gibbon again: the line never runs as root.
 #
 # --image NAME=REF (gibbon, gibbon-mysql) picks the images; the default is
-# r.clv.zone/e2eorg/<name>:latest, as ./build.sh gibbon tags them. --no-docker
+# r0.clv.zone/e2eorg/<name>:latest, as ./build.sh gibbon tags them. --no-docker
 # runs only the unit and static cases. Every container, volume and file it
 # makes is removed at the end. Needs bash, coreutils and python3 (the races);
 # Docker for the last part.
@@ -117,7 +117,7 @@ usage() {
   exit 2
 }
 
-declare -A IMAGE=([gibbon]=r.clv.zone/e2eorg/gibbon:latest [gibbon-mysql]=r.clv.zone/e2eorg/gibbon-mysql:latest)
+declare -A IMAGE=([gibbon]=r0.clv.zone/e2eorg/gibbon:latest [gibbon-mysql]=r0.clv.zone/e2eorg/gibbon-mysql:latest)
 DOCKER=true
 while [ $# -gt 0 ]; do
   case "$1" in

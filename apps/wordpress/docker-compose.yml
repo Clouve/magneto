@@ -1,6 +1,6 @@
 services:
   wordpress-mariadb:
-    image: r.clv.zone/e2eorg/wordpress-mariadb
+    image: r0.clv.zone/e2eorg/wordpress-mariadb
     container_name: wordpress_mariadb
     restart: unless-stopped
     environment:
@@ -26,7 +26,7 @@ services:
       retries: 5
 
   wordpress:
-    image: r.clv.zone/e2eorg/wordpress
+    image: r0.clv.zone/e2eorg/wordpress
     container_name: wordpress_app
     restart: unless-stopped
     ports:
@@ -56,7 +56,7 @@ services:
       - wordpress_network
 
   magneto-agent:
-    image: r.clv.zone/clouveinc/magneto-agent
+    image: r0.clv.zone/clouveinc/magneto-agent
     container_name: wordpress_magneto_agent
     restart: unless-stopped
     ports:

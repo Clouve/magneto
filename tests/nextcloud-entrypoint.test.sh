@@ -45,7 +45,7 @@
 #     password, and a wrong one is refused.
 # No check prints a password: the test compares them inside its own shell.
 #
-# The image is r.clv.zone/e2eorg/nextcloud, which ./build.sh nextcloud builds
+# The image is r0.clv.zone/e2eorg/nextcloud, which ./build.sh nextcloud builds
 # (NC_TEST_IMAGE names another). The test first checks that the image's
 # installer folder, hooks and persona match this checkout, and stops if they
 # don't, so it never passes against an old build. Nothing here needs the
@@ -62,7 +62,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 IMAGE_DIR="$REPO_DIR/apps/nextcloud/image"
-IMAGE="${NC_TEST_IMAGE:-r.clv.zone/e2eorg/nextcloud:latest}"
+IMAGE="${NC_TEST_IMAGE:-r0.clv.zone/e2eorg/nextcloud:latest}"
 PREFIX="nc-tf-ep-"    # every container and volume this test makes begins with this
 WAIT_SECONDS=90
 

@@ -37,9 +37,18 @@
 # registry, or the lookup fails for any reason other than "not found", nothing
 # is built or pushed (with --all, nothing of any target). A dated tag is never
 # pushed over. Pushes to any other registry, a new environment's included,
-# follow both rules too; only the rig's Harbor (r.clv.zone, registry.clouve.dev)
-# needs neither. PUSH_NEEDS_DATED_TAG=1 turns both rules on there as well;
-# build-dev.sh, build-uat.sh and build-prod.sh set it too.
+# follow both rules too; only this machine's own rig's Harbor (its
+# RIG_REGISTRY_HOST from devenv/rig --env: r0.clv.zone on rig 0, and
+# r1.clv.zone on rig 1) needs neither, and another rig's Harbor
+# follows both. A rig definition that names a registry under clouve.com or
+# cr0.io gets no exemption. PUSH_NEEDS_DATED_TAG=1 turns both rules on there as
+# well; build-dev.sh, build-uat.sh and build-prod.sh set it too.
+#
+# Registry: REGISTRY when set. Otherwise a push goes to this machine's own rig,
+# <RIG_REGISTRY_HOST>/e2eorg, and pushes nothing on a machine that isn't a rig
+# or has no devenv checkout next to this repo (it says why, and to run
+# devenv/rig --set <rig> on a rig's own machine or set REGISTRY); a local build
+# tags r0.clv.zone/e2eorg/<image>, the names the compose files run.
 #
 # New-disk gate: build-uat.sh and build-prod.sh set NEW_DISK_GATE=1. With it and
 # --push, every app about to be pushed must have passed
@@ -49,7 +58,7 @@
 #
 # Examples:
 #   ./build.sh gibbon                      # Build Gibbon multi-platform images locally (amd64 + arm64)
-#   ./build.sh gibbon --push               # Build and push Gibbon multi-platform images to registry
+#   ./build.sh gibbon --push               # Build and push Gibbon multi-platform images to this machine's rig
 #   ./build.sh gibbon --cleanup            # Remove Gibbon images, then build multi-platform locally
 #   ./build.sh gibbon --cleanup --push     # Remove Gibbon images, then build and push multi-platform
 #   ./build.sh gibbon --push --tag 2025.11.20  # Build and push ONLY the :2025.11.20 tag (no :latest/:DATE)
@@ -542,14 +551,90 @@ done
 
 # The dated-tag rule, checked before any docker call: without --tag a push also
 # moves :latest, which every deployment that pins it pulls at its next restart.
-# It holds for every registry except the rig's Harbor, which answers on two
-# hosts: r.clv.zone (build-e2e.sh and this script's default) and its
-# externalURL host, registry.clouve.dev (strato cluster/k8s/manifests/
-# clouve-e2e/harbor/values.yaml). So dev's, UAT's and prod's Harbors, and any
-# Harbor a new environment brings, follow it without a list to keep up.
-# tests/build-push-tag.test.sh reads strato's values, when a checkout is there,
-# to check both lists.
-RIG_HOSTS="r.clv.zone registry.clouve.dev"
+# It holds for every registry except this machine's own rig's Harbor. Each rig
+# names its Harbor in its definition, RIG_REGISTRY_HOST in devenv/rigs/<rig>.env
+# (docs architecture/multi-rig.md): r0.clv.zone for rig 0 (clouve-jobs) and
+# r1.clv.zone for rig 1 (clouve-dev). This script learns the
+# machine's rig only from devenv/rig --env in the devenv checkout next to this
+# repo, and only when it pushes. Another rig's Harbor follows the rule like any
+# other registry, and so does every registry on a machine that isn't a rig. A
+# rig definition that names a production registry gets no exemption: any host
+# under clouve.com or cr0.io (each Harbor's wrapper host and its externalURL
+# host, such as cr0.io and registry.clouve.com, and any host a new environment
+# brings there), or a host one of the production wrappers pushes to. So dev's,
+# UAT's and prod's Harbors follow the rule without a list to keep up.
+#
+# A push with no REGISTRY goes to the machine's own rig, in its e2eorg project,
+# as build-e2e.sh's does; on a machine with no rig registry it pushes nothing,
+# and says why in one line (devenv's own first line when devenv/rig --env
+# fails) and what to do: devenv/rig --set <rig> on a rig's own machine, or
+# REGISTRY.
+# A local build (no --push) with no REGISTRY tags the names the compose files
+# run, r0.clv.zone/e2eorg/<image>, on every machine, and asks devenv nothing.
+# tests/build-push-tag.test.sh checks all of this with a stubbed devenv/rig.
+LOCAL_REGISTRY="r0.clv.zone/e2eorg"
+
+# wrapper_registry_hosts: the host each wrapper next to this script pushes to
+# when it names its registry outright (build-dev.sh, build-uat.sh,
+# build-prod.sh), one per line.
+wrapper_registry_hosts() {
+    local w reg
+    for w in "$SCRIPT_DIR"/build-*.sh; do
+        [ -r "$w" ] || continue
+        reg="$(sed -nE 's#^export REGISTRY=([A-Za-z0-9.:/_-]+)[[:space:]]*$#\1#p' "$w" | head -n 1)"
+        [ -n "$reg" ] && registry_host "$reg" && echo
+    done
+    return 0
+}
+
+# The domains no rig registry is ever under: production's (dev.cr0.io,
+# demo.cr0.io, cr0.io, and their externalURL hosts dev.reg.clouve.com,
+# demo.reg.clouve.com, registry.clouve.com).
+PRODUCTION_REGISTRY_DOMAINS="clouve.com cr0.io"
+
+# production_registry HOST: true when HOST (lower case) is under one of
+# PRODUCTION_REGISTRY_DOMAINS, or a wrapper next to this script pushes to it.
+production_registry() {
+    local d
+    for d in $PRODUCTION_REGISTRY_DOMAINS; do
+        if [ "$1" = "$d" ] || [[ "$1" == *".$d" ]]; then
+            return 0
+        fi
+    done
+    grep -qxF -- "$1" <<< "$(wrapper_registry_hosts)"
+}
+
+# machine_rig_registry: sets RIG_REGISTRY_HOST to this machine's rig's
+# RIG_REGISTRY_HOST, lower case, from devenv/rig --env next to this repo. When
+# there is none, it leaves RIG_REGISTRY_HOST empty and puts the reason in
+# RIG_REGISTRY_WHY: there is no devenv/rig, devenv/rig --env failed (with its
+# first stderr line), the definition names no host name, or it names a
+# production registry.
+DEVENV_RIG="$(cd "$SCRIPT_DIR/.." && pwd)/devenv/rig"
+machine_rig_registry() {
+    local env host
+    RIG_REGISTRY_HOST=""
+    RIG_REGISTRY_WHY=""
+    if [ ! -x "$DEVENV_RIG" ]; then
+        RIG_REGISTRY_WHY="there is no $DEVENV_RIG"
+        return 0
+    fi
+    if ! env="$("$DEVENV_RIG" --env 2>/dev/null)"; then
+        RIG_REGISTRY_WHY="devenv/rig --env failed ($("$DEVENV_RIG" --env 2>&1 >/dev/null | head -n 1 | cut -c1-240 || true))"
+        return 0
+    fi
+    host="$(sed -n 's/^RIG_REGISTRY_HOST=//p' <<< "$env" | head -n 1)"
+    if ! [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+        RIG_REGISTRY_WHY="devenv/rig --env names no RIG_REGISTRY_HOST that is a host name"
+        return 0
+    fi
+    host="$(registry_host "$host")"
+    if production_registry "$host"; then
+        RIG_REGISTRY_WHY="devenv/rig --env names $host, a production registry, as this rig's RIG_REGISTRY_HOST"
+        return 0
+    fi
+    RIG_REGISTRY_HOST="$host"
+}
 
 # registry_host REF: REF's host, lower case, without a scheme, a port or a
 # trailing dot, so CR0.IO:443 and cr0.io name the same registry.
@@ -574,11 +659,25 @@ is_dated_tag() {
     (( d <= last ))
 }
 
-PUSH_HOST="$(registry_host "${REGISTRY:-r.clv.zone/e2eorg}")"
+# The machine's rig registry, asked for only when it can matter: a push with no
+# REGISTRY, or one that may be exempt. The production wrappers set REGISTRY and
+# PUSH_NEEDS_DATED_TAG=1, so they never ask.
+RIG_REGISTRY_HOST=""
+RIG_REGISTRY_WHY=""
+if [ "$PUSH_IMAGES" = true ] && { [ -z "${REGISTRY:-}" ] || [ "${PUSH_NEEDS_DATED_TAG:-}" != 1 ]; }; then
+    machine_rig_registry
+fi
+DEFAULT_REGISTRY="$LOCAL_REGISTRY"
+if [ "$PUSH_IMAGES" = true ] && [ -z "${REGISTRY:-}" ]; then
+    if [ -z "$RIG_REGISTRY_HOST" ]; then
+        echo "✗ --push with no REGISTRY pushes to this machine's rig's Harbor, and this machine has none: $RIG_REGISTRY_WHY. On a rig's own machine, run $DEVENV_RIG --set <rig>; anywhere else, set REGISTRY to the registry to push to"
+        exit 1
+    fi
+    DEFAULT_REGISTRY="$RIG_REGISTRY_HOST/e2eorg"
+fi
+PUSH_HOST="$(registry_host "${REGISTRY:-$DEFAULT_REGISTRY}")"
 NEEDS_DATED_TAG=true
-for rig_host in $RIG_HOSTS; do
-    [ "$PUSH_HOST" = "$rig_host" ] && NEEDS_DATED_TAG=false
-done
+[ -n "$RIG_REGISTRY_HOST" ] && [ "$PUSH_HOST" = "$RIG_REGISTRY_HOST" ] && NEEDS_DATED_TAG=false
 [ "${PUSH_NEEDS_DATED_TAG:-}" = 1 ] && NEEDS_DATED_TAG=true
 if [ "$NEEDS_DATED_TAG" = true ] && [ "$PUSH_IMAGES" = true ] \
         && ! is_dated_tag "$CUSTOM_TAG"; then
@@ -643,7 +742,7 @@ if [ "$BUILD_ALL" = true ]; then
     fi
 
     # Allow IMAGE_REGISTRY to be overridden via REGISTRY environment variable
-    IMAGE_REGISTRY="${REGISTRY:-r.clv.zone/e2eorg}"
+    IMAGE_REGISTRY="${REGISTRY:-$DEFAULT_REGISTRY}"
 
     # Cleanup all images if requested
     if [ "$CLEANUP" = true ]; then
@@ -773,7 +872,7 @@ new_disk_gate "$TARGET_DIR"
 # Configure global variables
 # ============================================================================
 # Allow IMAGE_REGISTRY to be overridden via REGISTRY environment variable
-IMAGE_REGISTRY="${REGISTRY:-r.clv.zone/e2eorg}"
+IMAGE_REGISTRY="${REGISTRY:-$DEFAULT_REGISTRY}"
 
 DATE_TAG=$(date +%Y.%m.%d)
 PLATFORMS="linux/amd64,linux/arm64"

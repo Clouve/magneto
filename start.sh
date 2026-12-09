@@ -29,6 +29,8 @@ set -e
 # Determine working directory
 # ============================================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/compose.sh
+. "$SCRIPT_DIR/lib/compose.sh"
 
 # Check if we're being called with an app/bundle name or from within a directory
 if [ $# -ge 1 ] && [ "${1:0:2}" != "--" ]; then
@@ -128,8 +130,8 @@ done
 # ============================================================================
 # Check prerequisites
 # ============================================================================
-if ! command -v docker-compose &> /dev/null; then
-    echo "✗ Error: docker-compose is not installed or not in PATH"
+if ! COMPOSE="$(clv_compose_command)"; then
+    echo "✗ Error: Docker Compose isn't installed: this machine has neither the docker compose plugin nor docker-compose"
     exit 1
 fi
 
@@ -140,8 +142,8 @@ if [ "$CLEAN_MODE" = true ]; then
     echo ""
     echo "Stopping containers and removing volumes..."
     cd "$WORK_DIR"
-    docker-compose down -v 2>/dev/null || true
-    # Remove local path bind mounts (docker-compose down -v only removes named volumes).
+    clv_compose down -v 2>/dev/null || true
+    # Remove local path bind mounts (Compose's down -v only removes named volumes).
     while IFS= read -r local_path; do
         [ -z "$local_path" ] && continue
         if [[ "$local_path" == /* ]]; then
@@ -197,12 +199,12 @@ else
     fi
 fi
 
-if docker-compose up -d; then
+if clv_compose up -d; then
     echo ""
     echo "✓ $DISPLAY_NAME started successfully!"
     echo ""
     echo "Container Status:"
-    docker-compose ps
+    clv_compose ps
     echo ""
     
     # Try to detect and display access information
@@ -211,7 +213,7 @@ if docker-compose up -d; then
     echo "=========================================="
     
     # Check for common ports and display URLs
-    PORTS=$(docker-compose ps --format json 2>/dev/null | grep -o '"PublishedPort":[0-9]*' | cut -d: -f2 | sort -u || docker-compose port 2>/dev/null | grep -o '0.0.0.0:[0-9]*' | cut -d: -f2 | sort -u || echo "")
+    PORTS=$(clv_compose ps --format json 2>/dev/null | grep -o '"PublishedPort":[0-9]*' | cut -d: -f2 | sort -u || clv_compose port 2>/dev/null | grep -o '0.0.0.0:[0-9]*' | cut -d: -f2 | sort -u || echo "")
     
     if [ -n "$PORTS" ]; then
         for port in $PORTS; do
@@ -222,15 +224,15 @@ if docker-compose up -d; then
     fi
     
     echo ""
-    echo "For logs: docker-compose logs -f"
-    echo "To stop: docker-compose down"
+    echo "For logs: $COMPOSE logs -f"
+    echo "To stop: $COMPOSE down"
     echo ""
 else
     echo "✗ Failed to start $DISPLAY_NAME"
     echo ""
     echo "Troubleshooting:"
-    echo "  - Check logs: docker-compose logs"
-    echo "  - Check container status: docker-compose ps"
+    echo "  - Check logs: $COMPOSE logs"
+    echo "  - Check container status: $COMPOSE ps"
     echo "  - Verify Docker is running: docker info"
     exit 1
 fi

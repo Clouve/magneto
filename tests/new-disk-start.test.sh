@@ -105,14 +105,14 @@ if [ "$ALL" = true ]; then
 fi
 [ ${#TARGETS[@]} -gt 0 ] || usage
 
-# own_images_built DIR: whether every image of the target that build.sh makes (the r.clv.zone/e2eorg/ ones) is the image
+# own_images_built DIR: whether every image of the target that build.sh makes (the r0.clv.zone/e2eorg/ ones) is the image
 # this run's build just tagged with today's date. Otherwise the run judged something else (a pinned tag, an older
 # :latest), and no pass may be recorded for this source.
 own_images_built() {
   local ref repo today id built ok=0
   today="$(date +%Y.%m.%d)"
   for ref in $(docker compose -f "$1/docker-compose.yml" config --images 2>/dev/null); do
-    case "$ref" in r.clv.zone/e2eorg/*) ;; *) continue ;; esac
+    case "$ref" in r0.clv.zone/e2eorg/*) ;; *) continue ;; esac
     repo="${ref%%@*}"
     case "${repo##*/}" in *:*) repo="${repo%:*}" ;; esac
     id="$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null)"
@@ -162,7 +162,7 @@ for t in "${TARGETS[@]}"; do
   fi
   if [ "$BUILD" = true ] && [ "$kind" = app ]; then
     echo "Building $label with $BUILD_CMD (host platform)..."
-    # Without REGISTRY, build.sh tags the images the compose files run (r.clv.zone/e2eorg/...), whatever the shell has.
+    # Without REGISTRY, build.sh tags the images the compose files run (r0.clv.zone/e2eorg/...), whatever the shell has.
     if ! env -u REGISTRY "$BUILD_CMD" "$dir" > "$LOGS/build-$label.log" 2>&1; then
       tail -n 20 "$LOGS/build-$label.log" | sed 's/^/    build: /'
       echo "✗ $label: the build failed, so it wasn't started"

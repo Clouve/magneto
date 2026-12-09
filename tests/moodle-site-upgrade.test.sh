@@ -39,7 +39,7 @@
 # newer version); uninstalling it in Moodle, as the log says, must let the next
 # start upgrade the site.
 #
-# The images are r.clv.zone/e2eorg/moodle and moodle-mysql at each tag, as
+# The images are r0.clv.zone/e2eorg/moodle and moodle-mysql at each tag, as
 # ./build.sh tags them; the database image comes from --from both times. Needs
 # Docker and python3. Everything it starts runs on a network of its own with no
 # published ports, and it removes all of it at the end unless --keep is given.
@@ -84,9 +84,9 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "This test needs Docker." >&2
   exit 2
 fi
-OLD_IMAGE="r.clv.zone/e2eorg/moodle:$FROM"
-NEW_IMAGE="r.clv.zone/e2eorg/moodle:$TO"
-DB_IMAGE="r.clv.zone/e2eorg/moodle-mysql:$FROM"
+OLD_IMAGE="r0.clv.zone/e2eorg/moodle:$FROM"
+NEW_IMAGE="r0.clv.zone/e2eorg/moodle:$TO"
+DB_IMAGE="r0.clv.zone/e2eorg/moodle-mysql:$FROM"
 for image in "$OLD_IMAGE" "$NEW_IMAGE" "$DB_IMAGE"; do
   if ! docker image inspect "$image" >/dev/null 2>&1; then
     echo "No image $image on this machine." >&2

@@ -64,6 +64,11 @@ FAILED=0
 pass() { printf '  %sPASS%s %s\n' "$GREEN" "$RESET" "$1"; }
 fail() { printf '  %sFAIL%s %s\n' "$RED" "$RESET" "$1"; FAILED=1; }
 
+# The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+early_grep_check pass fail "$SCRIPT_DIR/vendor-refresh.test.sh" || fail "tests/lib/early-grep.sh is there and runs"
+
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "This test needs Docker." >&2
   exit 2
@@ -131,7 +136,7 @@ installed() {
   printf '\n    ],\n    "dev": false,\n    "dev-package-names": []\n}\n'
 }
 UPSTREAM=(twig/twig:v3.11.3 phpoffice/phpspreadsheet:1.30.0 psr/log:1.1.4)
-IMAGE=(twig/twig:v3.30.0 phpoffice/phpspreadsheet:1.30.7 psr/log:1.1.4)
+IMAGE=(twig/twig:v3.31.1 phpoffice/phpspreadsheet:1.30.8 psr/log:1.1.4)
 
 # vendor_tree DIR TAG PACKAGES...: a vendor/ with a package list and a file that says which tree it is.
 vendor_tree() {
@@ -418,7 +423,7 @@ check "the site keeps its vendor/, and a FAILED line says why" \
   '[ "$RC" = 0 ] && [ "$(tree)" = upstream ] && grep -q "^\[clouve-vendor\] FAILED" "$LOG"'
 
 echo "log lines"
-check "each starts with [clouve-vendor]" '! grep -hv "^\[clouve-vendor\] " "$T"/*/log | grep -q .'
+check "each starts with [clouve-vendor]" '! grep -q . < <(grep -hv "^\[clouve-vendor\] " "$T"/*/log)'
 check "none names a path on the site" '! grep -q "/w/" "$T"/*/log'
 
 exit "$FAILED"

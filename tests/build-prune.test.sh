@@ -74,6 +74,12 @@ esac
 EOF
 chmod +x "$WORK/bin/docker"
 
+# devenv/rig stub beside the sandbox's magneto: a push with no REGISTRY goes to this machine's rig, so the sandbox is
+# rig 0's machine (tests/build-push-tag.test.sh covers the other machines).
+mkdir -p "$WORK/devenv"
+printf '#!/bin/bash\n[ "$1" = --env ] || exit 2\nprintf "RIG=rig0\\nRIG_REGISTRY_HOST=r0.clv.zone\\n"\n' > "$WORK/devenv/rig"
+chmod +x "$WORK/devenv/rig"
+
 # run ARGS... -> sets RC, CALLS_TXT, OUT_TXT. Call it directly (not in $(...)),
 # so the variables reach the assertions. NO_PUSH_BUILDER=1 / PRUNE_FAILS=1 tweak
 # the stub's state for one run.
