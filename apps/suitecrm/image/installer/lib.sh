@@ -28,6 +28,8 @@ SC_PACKAGE=/clouve/suitecrm/app
 SC_INSTALLER=/clouve/suitecrm/installer
 SC_RUN=/run/clouve
 SC_DB_CNF=$SC_RUN/db.cnf
+# The database password alone, beside SC_DB_CNF and removed with it (root's, mode 600): sc_db_password's last source.
+SC_DB_PW_FILE=$SC_RUN/db-password
 SC_STATE_DIR=$SC_ROOT/tmp/clouve-backup
 SC_STATE=$SC_STATE_DIR/state
 # What else the state folder holds, each a plain file of root's unless it says otherwise:
@@ -37,6 +39,9 @@ SC_STATE=$SC_STATE_DIR/state
 #   scheduler-held       while it exists the scheduler runs no job (the AI Assistant's restore writes it)
 #   restore-in-progress  the AI Assistant's restore is under way: a start waits and neither loop runs
 #   loops-paused         staff's own pause for both loops
+#   installing           a first install began and hasn't finished (the UTC time)
+#   installed            a first install finished here, or a start found the site installed (the UTC time)
+#   last-good            the last start that found the site installed (the UTC time)
 #   needs-attention      why the container waits and starts no SuiteCRM, for the AI Assistant, which can't read
 #                        the container's log (sc_attention_write). It is there only while the entrypoint waits.
 SC_ASIDE=$SC_STATE_DIR/aside
@@ -49,15 +54,54 @@ SC_INSTALL_STAMP=$SC_ROOT/.clouve-install-in-progress
 # Which page the stand-in shows (standin-router.php reads these two).
 SC_STANDIN_RESTORING=/run/clouve-suitecrm-restoring
 SC_STANDIN_ATTENTION=/run/clouve-suitecrm-attention
+SC_STANDIN_ASSISTANT=/run/clouve-suitecrm-assistant
 
-# sc_log MSG...: "[suitecrm] MSG" on stdout. sc_warn and sc_err write to stderr.
+# signal_line and signal_start come from installer/clouve-signal.sh, next to this file (D503-570). The entrypoint sources
+# it first and starts the writer; a script that sources only this file gets signal_line here.
+# shellcheck source=clouve-signal.sh
+declare -F signal_line > /dev/null || . "${BASH_SOURCE[0]%/*}/clouve-signal.sh"
+# The install gate (release 5.0.3), the file the other images share, byte for byte. "the install gate" below fits it to
+# this image's state folder.
+# shellcheck source=install-gate.sh
+. "${BASH_SOURCE[0]%/*}/install-gate.sh"
+
+# sc_log MSG...: "[suitecrm] MSG" on this shell's stdout, which is the container's stderr once signal_start has run.
+# sc_warn and sc_err write to stderr. sc_signal MSG...: "[suitecrm] MSG" as a signal line, on the container's stdout
+# (signal_line): the wait line that Clouve's site-stopped alert counts.
 sc_log() { local IFS=' '; printf '[suitecrm] %s\n' "$*"; }
+sc_signal() { local IFS=' '; signal_line "[suitecrm] $*"; }
 sc_warn() { local IFS=' '; printf '[suitecrm] WARNING: %s\n' "$*" >&2; }
 sc_err() { local IFS=' '; printf '[suitecrm] ERROR: %s\n' "$*" >&2; }
 
-# sc_as_www COMMAND...: runs a command as www-data, the owner of the install tree. setpriv becomes the command
-# itself, so there is no process in between: the exit status and any signal are the command's own.
-sc_as_www() { setpriv --reuid=www-data --regid=www-data --init-groups -- "$@"; }
+# sc_as_www COMMAND...: runs a command as www-data, the owner of the install tree. A subshell takes every exported
+# variable but PATH, HOME, LANG and SC_WWW_NAMES out of its environment and execs setpriv, which becomes the command
+# itself, so there is no process in between: the exit status and any signal are the command's own. No password
+# reaches a www-data step through its environment, whoever runs the script, and no value goes on a command line,
+# which every process can read (release 5.0.3, the design's section 1). A step that needs a password gets it on its
+# stdin.
+SC_WWW_NAMES=(DATABASE_HOST DATABASE_PORT DATABASE_NAME DATABASE_USER SUITECRM_URL SUITECRM_ADMIN_USER CLV_SC_DEMO_DATA)
+sc_as_www() (
+    _sc_keep=" PATH HOME LANG ${SC_WWW_NAMES[*]} "
+    while IFS= read -r _sc_name; do
+        case "$_sc_keep" in *" $_sc_name "*) ;; *) unset "$_sc_name" 2> /dev/null ;; esac
+    done < <(compgen -e)
+    exec setpriv --reuid=www-data --regid=www-data --init-groups -- "$@"
+)
+
+# sc_db_password: prints the database password, with no newline: the entrypoint's own copy (SC_DB_PW, a shell
+# variable it never exports), else DATABASE_PASSWORD (a script run by hand with docker exec has it), else
+# SC_DB_PW_FILE (a job the entrypoint started). Status 1 when none has it.
+sc_db_password() {
+    if [ -n "${SC_DB_PW+set}" ]; then
+        printf '%s' "$SC_DB_PW"
+    elif [ -n "${DATABASE_PASSWORD+set}" ]; then
+        printf '%s' "$DATABASE_PASSWORD"
+    elif [ -f "$SC_DB_PW_FILE" ] && [ ! -L "$SC_DB_PW_FILE" ]; then
+        cat -- "$SC_DB_PW_FILE"
+    else
+        return 1
+    fi
+}
 
 # sc_sleep SECONDS: sleeps as a background command and waits for it, so that a signal the script has a trap for
 # ends the wait at once. Bash runs a trap only between two commands.
@@ -199,16 +243,18 @@ sc_claim_new_volume() {
 # sc_db_cnf: writes the options file the database clients read (host, port, user, password), mode 600, in
 # /run/clouve, which only root can enter. The password is quoted the way an options file wants it.
 sc_db_cnf() {
-    local value
+    local value password
     install -d -m 700 "$SC_RUN" || return 1
+    password=$(sc_db_password) || return 1
     (
         umask 077
-        value=${DATABASE_PASSWORD//\\/\\\\}
+        value=${password//\\/\\\\}
         value=${value//\"/\\\"}
         printf '[client]\nhost=%s\nport=%s\nuser=%s\npassword="%s"\n' \
             "$DATABASE_HOST" "${DATABASE_PORT:-3306}" "$DATABASE_USER" "$value" > "$SC_DB_CNF"
+        printf '%s' "$password" > "$SC_DB_PW_FILE.new" && mv -f -- "$SC_DB_PW_FILE.new" "$SC_DB_PW_FILE"
     ) || return 1
-    chmod 600 "$SC_DB_CNF"
+    chmod 600 "$SC_DB_CNF" "$SC_DB_PW_FILE"
 }
 
 # sc_db_cnf_www: the options file for a database client that runs as www-data: SC_WWW_CNF, a copy of SC_DB_CNF
@@ -334,34 +380,55 @@ sc_state_inos() { sc_in_state sh -c 'echo $(stat -c %i . ..)'; }
 # can't remove a folder of root's, which it can't look into. What is left belongs to someone else, after a command
 # that ran as root: root gives it to www-data (sc_hand_over), never tmp/ or what of root's is in it, and www-data
 # removes it. Status 1, with root's folders untouched, when the state folder or tmp/ is not at its place before or
-# after, or when something is left.
+# after, or when something is left. A folder of root's with mode 700 in the volume's top folder is root's own, as the
+# state folder is: on a cluster disk lost+found is one, and www-data can rename it into the place of a folder this
+# empties. It can't move it anywhere else (moving a folder to another parent needs the right to write in it), so only
+# the top folder's own entries can be one. When DIR is one of those and such a folder, nothing is touched and the
+# status is 1; when DIR is the top folder, such an entry is never handed over (sc_hand_over), so it is left and the
+# status is 1 too. Deeper down, a folder of root's with mode 700 is what a command run as root left, and it goes.
 sc_clear() {
     local dir=$1 inos
     shift
     inos=$(sc_state_inos) || return 1
-    # shellcheck disable=SC2016  # the script is for the sh that sc_in_dir runs
-    sc_in_dir "$dir" sh -c '[ "$(stat -c %U .)" = www-data ] || chown -h www-data:www-data .; chmod u+rwx .' || return 1
-    sc_in_dir "$dir" sc_as_www find . -mindepth 1 -maxdepth 1 "$@" -exec rm -rf -- {} + 2> /dev/null
-    if [ -n "$(sc_in_dir "$dir" find . -mindepth 1 -maxdepth 1 "$@" -print -quit 2> /dev/null)" ]; then
-        sc_pause clear-handover
-        sc_in_dir "$dir" sc_hand_over "$inos" "$@"
-        sc_in_dir "$dir" sc_as_www find . -mindepth 1 -maxdepth 1 "$@" -exec rm -rf -- {} + 2> /dev/null
-    fi
-    [ -z "$(sc_in_dir "$dir" find . -mindepth 1 -maxdepth 1 "$@" -print -quit 2> /dev/null)" ] &&
-        [ "$(sc_state_inos)" = "$inos" ]
+    sc_in_dir "$dir" sc_clear_here "$inos" "$dir" "$@" && [ "$(sc_state_inos)" = "$inos" ]
 }
 
-# sc_hand_over "STATE TMP" [FIND TEST...]: inside an install folder (sc_in_dir). Gives the entries that the tests
-# select, and everything in them, to www-data, and opens their folders to their owner. It leaves alone the state
-# folder (inode STATE), tmp/ (inode TMP) and everything in them, wherever www-data has moved them, and any other
-# folder of root's named clouve-*. -xdev keeps the walk on the volume, where the inodes are those folders'. find
-# follows no link.
+# sc_clear_here "STATE TMP" DIR [FIND TEST...]: sc_clear's work on DIR, run inside it by one sc_in_dir. In one shell
+# "." is one folder for every step, so www-data renaming folders meanwhile can't make the check, the hand-over and the
+# removals act on two different folders (D503-602). Status 1 when DIR is a folder of root's with mode 700 in the top
+# folder, or when something is left.
+sc_clear_here() {
+    local inos=$1 dir=$2
+    shift 2
+    if [ -n "$dir" ] && [ "${dir%%/*}" = "$dir" ] && [ "$(stat -c %u:%a .)" = 0:700 ]; then
+        return 1
+    fi
+    sc_pause "clear-checked-${dir:-top}"
+    { [ "$(stat -c %U .)" = www-data ] || chown -h www-data:www-data .; chmod u+rwx .; } || return 1
+    sc_as_www find . -mindepth 1 -maxdepth 1 "$@" -exec rm -rf -- {} + 2> /dev/null
+    if [ -n "$(find . -mindepth 1 -maxdepth 1 "$@" -print -quit 2> /dev/null)" ]; then
+        sc_pause clear-handover
+        sc_hand_over "$inos ${dir:-top}" "$@"
+        sc_as_www find . -mindepth 1 -maxdepth 1 "$@" -exec rm -rf -- {} + 2> /dev/null
+    fi
+    [ -z "$(find . -mindepth 1 -maxdepth 1 "$@" -print -quit 2> /dev/null)" ]
+}
+
+# sc_hand_over "STATE TMP [WHERE]" [FIND TEST...]: inside an install folder (sc_in_dir). Gives the entries that the
+# tests select, and everything in them, to www-data, and opens their folders to their owner. It leaves alone the
+# state folder (inode STATE), tmp/ (inode TMP) and everything in them, wherever www-data has moved them, and any other
+# folder of root's named clouve-*. When WHERE is "top" (the volume's top folder), it also leaves alone an entry that is
+# a folder of root's with mode 700: lost+found, under whatever name www-data gave it (sc_clear). -xdev keeps the walk
+# on the volume, where the inodes are those folders'. find follows no link.
 sc_hand_over() {
-    local state tmp entry
-    read -r state tmp <<< "$1"
+    local state tmp where entry
+    read -r state tmp where <<< "$1"
     tmp=${tmp:-$state}
     shift
     find . -mindepth 1 -maxdepth 1 "$@" -print0 | while IFS= read -r -d '' entry; do
+        if [ "$where" = top ] && [ -n "$(find "$entry" -maxdepth 0 -type d -user root -perm 700 -print)" ]; then
+            continue
+        fi
         find "$entry" -xdev \( -inum "$state" -o -inum "$tmp" -o \( -type d -name 'clouve-*' -user root \) \) -prune -o \
             \( ! -user www-data -exec chown -h www-data:www-data -- {} + \)
         find "$entry" -xdev \( -inum "$state" -o -inum "$tmp" -o \( -type d -name 'clouve-*' -user root \) \) -prune -o \
@@ -452,14 +519,19 @@ sc_state_dir_vet() {
 }
 
 # sc_state_dir_make: makes tmp/ (www-data's) and the state folder (root's, mode 700, without the set-group-ID
-# bit that tmp/ hands down). Status 1 when something untrusted is in the way.
+# bit that tmp/ hands down). On a new disk the top folder is still root's, so root makes tmp/ there and gives it away:
+# nobody else can put anything into that folder. Status 1 when something untrusted is in the way.
 sc_state_dir_make() {
     case $(sc_state_dir_status) in
         trusted) return 0 ;;
         untrusted) return 1 ;;
     esac
     if [ ! -d "$SC_ROOT/tmp" ]; then
-        sc_as_www mkdir "$SC_ROOT/tmp" || return 1
+        if [ "$(stat -c %u -- "$SC_ROOT" 2> /dev/null)" = 0 ]; then
+            mkdir -- "$SC_ROOT/tmp" && chown -h www-data:www-data -- "$SC_ROOT/tmp" || return 1
+        else
+            sc_as_www mkdir "$SC_ROOT/tmp" || return 1
+        fi
     fi
     mkdir -- "$SC_STATE_DIR" && sc_in_state chmod 00700 . && sc_state_dir_trusted
 }
@@ -544,13 +616,15 @@ sc_state_clear() { sc_in_state sh -c 'rm -f -- state state.new; sync . 2> /dev/n
 
 # sc_attention_write KIND FROM TO REASON...: the note that says why the container waits and starts no SuiteCRM:
 # tmp/clouve-backup/needs-attention, root's, mode 600, with one key=value per line. The LimeSurvey image writes
-# the same five keys to its clouve/needs-attention:
+# the same six keys to its clouve/needs-attention:
 #   reason  what was found, in the words of the [clouve-upgrade] FAILED line (kind repair) or of the log line
 #           about the restore (kind restore). It never holds a password.
 #   since   when the wait began, in UTC
 #   from    the version on the volume, as the FAILED line names it
 #   to      this image's version
-#   kind    repair: a person has to repair the site. restore: the AI Assistant's restore is under way.
+#   kind    repair: a person has to repair the site. restore: the AI Assistant's restore is under way. password: the
+#           deployment's settings have no owner's password (the install gate's note, which has the same keys).
+#   last_good  the last start that found the site installed, in UTC, or nothing
 # The file is written next to the old one and renamed over it, so a reader never sees half of it. While a state
 # folder that was moved aside is on the volume and no state folder is there, none is made for the note, and the
 # note is left out: staff put that folder back with mv, and a new folder of its name would turn that step into a
@@ -562,8 +636,9 @@ sc_attention_write() {
         [ -z "$(sc_untrusted_dirs)" ] || return 1
         sc_state_dir_make || return 1
     fi
-    printf 'reason=%s\nsince=%s\nfrom=%s\nto=%s\nkind=%s\n' "${*//$'\n'/ }" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        "${from//$'\n'/ }" "${to//$'\n'/ }" "$kind" | sc_state_write needs-attention
+    printf 'reason=%s\nsince=%s\nfrom=%s\nto=%s\nkind=%s\nlast_good=%s\n' "${*//$'\n'/ }" \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${from//$'\n'/ }" "${to//$'\n'/ }" "$kind" "$(gate_time last-good)" |
+        sc_state_write needs-attention
 }
 
 # sc_attention_clear: the wait is over, or a new start looks at the site anew. The note goes. A state folder that
@@ -617,6 +692,113 @@ sc_install_stamp_database() {
     done < "$SC_INSTALL_STAMP"
 }
 
+# --- the install gate --------------------------------------------------------------------------------------------
+
+# Whether a start may install, from what only root can write (design-kit 14.2). www-data owns everything this image
+# used to decide from: the code, the database's tables (its login is in .env.local) and the top folder. So it could
+# take a site's facts away, leave a file that SuiteCRM's installer loads (.env.local.php) and have the next start run it
+# with the owner's password. The record is in the state folder: installing, installed and last-good (above).
+#   installed                        never installed again. Code and tables gone: the start stops
+#   installing, or 5.0.2's stamp     a first install was cut off: done again from the start
+#   neither                          installs only on a new volume (sc_volume_new) with an empty database; else stops
+# A stop logs one line, "[clouve-start] STOPPED suitecrm: <why>", on the container's stdout, leaves the note, and the
+# start waits with the stand-in and the sshd up. install-gate.sh has the shared parts: the record's files, that line and
+# note, and the set-up's time limit. What differs here: the state folder is this image's own, and install.sh, a job of
+# the entrypoint's, runs under the limit and ends with status SC_STOPPED, so the entrypoint, its stand-in and the sshd
+# stay as they are.
+# shellcheck disable=SC2034  # install-gate.sh reads them
+{
+    GATE_APP=suitecrm
+    GATE_TITLE=SuiteCRM
+    GATE_TOP=$SC_ROOT/tmp
+    GATE_STATE_NAME=${SC_STATE_DIR##*/}
+    GATE_REPAIR=no
+}
+# The exit status of install.sh and upgrade.sh when SuiteCRM must not start and the entrypoint waits. The line and the
+# note are written by then.
+SC_STOPPED=3
+# When the stop that an earlier start began was first seen: the entrypoint reads it before it clears that note.
+SC_STOP_SINCE=''
+
+# _gate_make: install-gate.sh's calls it before it writes in the state folder. None is made while one that was moved
+# aside waits for staff to put it back (sc_attention_write says why).
+_gate_make() {
+    if sc_state_dir_trusted; then return 0; fi
+    [ -z "$(sc_untrusted_dirs)" ] && sc_state_dir_make
+}
+
+_gate_stop_since() {
+    if _gate_is_time "$SC_STOP_SINCE"; then printf '%s\n' "$SC_STOP_SINCE"; else _gate_now; fi
+}
+
+# sc_stop_since: the time in the note that a stopped start left, or nothing. A restore's wait isn't a stop.
+sc_stop_since() { sc_in_state sc_stop_since_here 2> /dev/null; }
+sc_stop_since_here() {
+    sc_root_file needs-attention && ! grep -qx 'kind=restore' needs-attention && sed -n 's/^since=//p' needs-attention | head -n 1
+}
+
+# _gate_limit_over: the set-up ran past its limit (install-gate.sh's watchdog, in install.sh). Ends what install.sh
+# started, logs the stop, leaves the note, and ends install.sh. The record keeps installing.
+_gate_limit_over() {
+    local pid
+    trap '' USR1
+    _gate_limit_unwatch "${GATE_LIMIT_PID:-}"
+    for pid in $(_gate_below "$$"); do kill -KILL "$pid" 2> /dev/null; done
+    printf '\n'
+    _gate_limit_stop "${GATE_LIMIT:-0}"
+    rm -f -- "$GATE_LIMIT_DIR/limit" "$GATE_LIMIT_MARK"
+    trap - USR1 EXIT
+    exit "$SC_STOPPED"
+}
+
+# sc_volume_new: status 0 when the volume is as a cluster's new disk, or as an earlier stop left it: at the top nothing
+# but root's lost+found and tmp/, in tmp/ nothing but the state folder, and in that nothing but the note.
+sc_volume_new() {
+    local out
+    out=$(sc_in_dir '' find . -mindepth 1 -maxdepth 1 ! \( -name lost+found -type d -user root \) ! -name tmp -print -quit) || return 1
+    [ -z "$out" ] || return 1
+    if [ ! -e "$SC_ROOT/tmp" ] && [ ! -L "$SC_ROOT/tmp" ]; then return 0; fi
+    out=$(sc_in_dir tmp find . -mindepth 1 -maxdepth 1 ! -name "$GATE_STATE_NAME" -print -quit) || return 1
+    [ -z "$out" ] || return 1
+    case $(sc_state_dir_status) in
+        absent) return 0 ;;
+        untrusted) return 1 ;;
+    esac
+    out=$(sc_in_state find . -mindepth 1 -maxdepth 1 ! -name 'needs-attention*' -print -quit) && [ -z "$out" ]
+}
+
+# sc_record_installed: this start found the site installed: installed, when it is missing, and last-good. A site from
+# before 5.0.3 gets its record here. Without a record the site is still never installed again, because its volume isn't
+# new, so a record that can't be written (a full disk) is a warning and the site starts.
+sc_record_installed() {
+    local name
+    if ! sc_state_dir_trusted && [ -n "$(sc_untrusted_dirs)" ]; then return 0; fi
+    if ! gate_has installed; then
+        gate_set installed || return 1
+        sc_gate_log "Recorded that SuiteCRM is installed on this volume ($SC_STATE_DIR/installed)"
+        # A folder of root's with mode 700 in tmp/ is the state folder under another name (15.3), or the suitecrm
+        # skill's (clouve-*).
+        while IFS= read -r -d '' name; do
+            case $name in clouve-*) continue ;; esac
+            name=$(printf '%q' "$name")
+            sc_gate_log "$SC_ROOT/tmp/$name looks like SuiteCRM's state folder under another name. It isn't read; a new one was made at $SC_STATE_DIR. Support can remove the old one."
+        done < <(_gate_in "$GATE_TOP" _gate_renamed_here 2> /dev/null)
+    elif gate_has installing; then
+        sc_state_rm installing
+    fi
+    gate_set last-good
+}
+sc_gate_log() { printf '[clouve-start] %s\n' "$*"; }
+
+# sc_people_count: how many users the app's database holds that an install didn't make: SuiteCRM's demo users have ids
+# that start with seed_. A cut-off install has one at most, the admin. Status 1 when the database didn't answer.
+sc_people_count() {
+    local has
+    has=$(sc_sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$DATABASE_NAME' AND table_name = 'users'") || return 1
+    if [ "$has" != 1 ]; then echo 0; return 0; fi
+    sc_sql "SELECT COUNT(*) FROM \`$DATABASE_NAME\`.users WHERE id NOT LIKE 'seed\\_%'"
+}
+
 # --- the stand-in for the health check ----------------------------------------------------------------------------
 
 # The platform's probe asks GET / on port 80 and restarts a container that doesn't answer for about 105 seconds.
@@ -631,11 +813,13 @@ sc_install_stamp_database() {
 #
 # sc_standin_start: starts it unless it runs already. sc_standin_stop: stops it by PID and waits until port 80
 # is free, so that Apache can bind it. Both are called by entrypoint.sh, which is the stand-in's parent.
-# sc_standin_page starting|restoring|attention: which page GET / shows.
+# sc_standin_page starting|restoring|attention: which page GET / shows. The page names the AI Assistant only when
+# the entrypoint set sc_has_assistant=yes: the platform gave the start CLOUVE_OPS_PASSWORD (D503-1351, D503-1360).
 SC_STANDIN_PID=''
 
 sc_standin_page() {
-    rm -f -- "$SC_STANDIN_RESTORING" "$SC_STANDIN_ATTENTION"
+    rm -f -- "$SC_STANDIN_RESTORING" "$SC_STANDIN_ATTENTION" "$SC_STANDIN_ASSISTANT"
+    if [ "${sc_has_assistant:-no}" = yes ]; then : > "$SC_STANDIN_ASSISTANT"; fi
     case ${1:-} in
         restoring) : > "$SC_STANDIN_RESTORING" ;;
         attention) : > "$SC_STANDIN_ATTENTION" ;;

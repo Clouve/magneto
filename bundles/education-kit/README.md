@@ -139,7 +139,7 @@ When you start the bundle, integration happens automatically:
 
 1. **Multi-Part SQL Collection**: The entrypoint scripts automatically detect and concatenate all `*_INTEGRATION_SQL_*` environment variables in sequential order (1, 2, 3, ...).
 
-2. **Idempotency**: Integration setup runs only once. Marker files prevent re-execution on container restarts:
+2. **Idempotency**: Each app runs its integration setup at every start until it succeeds, so SQL that fails is tried again at the next start. Once it succeeds, a marker file keeps later starts from running it again:
    - Gibbon: `$INSTALLED_VERSIONS_PATH/.moodle-integration-setup`
    - Moodle: `$INSTALLED_VERSIONS_PATH/.gibbon-integration-setup`
 
@@ -776,7 +776,7 @@ The Education Kit provides a **complete, integrated educational platform** with:
 ✅ **Easy to use** - Simple commands for common tasks
 ✅ **Well documented** - Comprehensive guides with practical examples
 ✅ **Modular design** - Easy to customize and extend
-✅ **Idempotent** - Safe to restart - integration runs only once
+✅ **Idempotent** - Safe to restart - integration runs until it succeeds, then not again
 
 **Get started now**: `cd magneto && ./start.sh education-kit`
 

@@ -32,6 +32,7 @@ RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-reco
     procps \
     openssh-server \
     sudo \
+    tini \
     && echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen && locale-gen \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/ssh/ssh_host_*
@@ -161,6 +162,9 @@ RUN mkdir -p /clouve/suitecrm /clouve/suitecrm/standin \
 # Left as SuiteCRM ships them, with no fix in their line: zbateson/mail-mime-parser 2.4.1 (fixed in 3.0.6),
 # tinymce/tinymce 8.5.1 (fixed in 8.9.3, and also built into SuiteCRM's front end), and the advisories that only
 # guzzlehttp/guzzle 7.14 and 7.15 fix. A SuiteCRM version bump checks each line here against its new package.
+# The same step puts the image's fixed copies of SuiteCRM's own files (installer/legacy-fixes, listed with the SHA-256
+# of SuiteCRM's file in legacy-fixes/FIXES) in the package and the zip, after checking that SuiteCRM's file is the one
+# each fix was made from, so a SuiteCRM version bump fails here until each fix is made again from its new file.
 #   mtdowling/jmespath.php 2.8.0 -> 2.9.2     GHSA-pcw8-m77r-2528 (CVE-2026-54133)
 #   symfony/http-foundation 6.4.41 -> 6.4.49  GHSA-r925-mgvr-h9cc (CVE-2026-108082)
 #   symfony/yaml 6.4.40 -> 6.4.49             GHSA-2v3c-qxhr-7vpv (CVE-2026-109413)
@@ -169,7 +173,13 @@ RUN mkdir -p /clouve/suitecrm /clouve/suitecrm/standin \
 #   guzzlehttp/psr7 2.12.1 -> 2.12.5          GHSA-c2w2-prh8-qm98 (CVE-2026-59882)
 #   phpseclib/phpseclib 3.0.54 -> 3.0.58      GHSA-q97c-8qh3-fpc6 (CVE-2026-84308)
 COPY installer/patch-vendor.php /clouve/suitecrm/installer/patch-vendor.php
+COPY installer/legacy-fixes /clouve/suitecrm/installer/legacy-fixes
 RUN set -eu; mkdir /tmp/vendor-fix; cd /tmp/vendor-fix; specs=''; \
+    fix=/clouve/suitecrm/installer/legacy-fixes; \
+    while read -r sha rel; do \
+      case "$sha" in ''|'#'*) continue ;; esac; \
+      specs="$specs $rel@$sha=$fix/$rel"; \
+    done < "$fix/FIXES"; \
     for p in \
       "mtdowling/jmespath.php 2.9.2 jmespath/jmespath.php 2157c5e50e813ec6a96c1eed3be7f64a20fb32a8 b86091fecc7a19fa299692ce31ee3132c6c9abb265da4aa12b1b2d0e62fe6baa" \
       "symfony/http-foundation v6.4.49 symfony/http-foundation aed9ac2fe4eefa1d1b7fba04604db3a62a5f150b 9bebccf73424da68d3c5a5133d1d8e9393adca78065b9a67a80330fdc244ec8d" \
@@ -195,6 +205,9 @@ RUN set -eu; mkdir /tmp/vendor-fix; cd /tmp/vendor-fix; specs=''; \
 # stand-in for the health check, the clouve-ops sshd kit and the Apache drop-in. This Dockerfile goes in too:
 # the build id below covers it.
 COPY installer /clouve/suitecrm/installer
+# The signal lines (D503-570): this image ships installer/clouve-signal.sh, so it carries the label thermo's first-party
+# rule reads (D503-666; tests/install-gate-lib.test.sh checks it in every Dockerfile whose image ships the file).
+LABEL io.clouve.signal=1
 COPY Dockerfile /clouve/suitecrm/Dockerfile
 
 # COPY keeps the modes of the checkout, so set them here: files 644, and the scripts 755 (lib.sh is sourced, not

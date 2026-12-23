@@ -80,11 +80,11 @@ The start-up scripts also handle five bad states:
   fails, Nextcloud starts anyway, on purpose, so you can still SSH in and fix
   it (rule 4 has the recovery). The upgrade stays pending, and maintenance
   mode is on if `occ upgrade` itself failed.
-- A first install that was cut off halfway can't be resumed. The image
-  refuses to start rather than show Nextcloud's web installer, so the
-  container exits and restarts. Don't finish that install by hand: the
-  manual reset is an operator task, so tell the user it needs help from
-  Clouve.
+- A first install that was cut off halfway is done again from the
+  beginning: the start removes what the cut install left, then installs
+  Nextcloud. It never installs over a volume that already holds a site.
+  When it can't trust what it finds, it stops for Clouve support and
+  leaves a note (rule 12). Don't finish or reset an install by hand.
 - A first start can be cut off after the install but before its own
   settings (cron, retention, the starting apps) are all in place. The next
   start then runs them.
@@ -298,7 +298,22 @@ the skill's `SKILL.md`.
     `apache2ctl restart` or `kill -HUP 1`: an ungraceful restart cuts off
     every request in flight and sends SIGHUP to everything the start-up
     launched. If Apache has to reload, use `apache2ctl graceful`, and only
-    when PID 1 is `apache2`.
+    when Apache serves: PID 1 is `apache2`, or PID 1 is `tini` and a
+    process of root's named `apache2` has PID 1 for its parent (the
+    skill's reference/stack-and-runtime.md has the check).
+
+12. **A stopped site leaves a note: read it first, and never remove
+    it.** When Apache isn't serving and `sudo cat
+    /var/www/html/.clouve-state/needs-attention` (in the nextcloud
+    container, over `clouve-ops`) shows a note, the site is stopped, not
+    starting. Tell the owner the note's reason. Never remove the note or
+    `/var/www/html/.clouve-state/installed`, and never empty a volume:
+    Clouve support repairs the site, or restores it from a backup when
+    the repair can't. While Nextcloud is stopped or its first install
+    runs, a stand-in page answers on port 80 with the header
+    `X-Clouve-Standin: nextcloud`, titled "Nextcloud needs Clouve
+    support" or "Nextcloud is being set up", and
+    `~/.claude/skills/nextcloud/scripts/verify-health.sh` says which.
 
 If your confidence in the correct course of action is below **9 out of
 10**, pause and ask the user clarifying questions before proceeding.

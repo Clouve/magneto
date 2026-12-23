@@ -60,6 +60,21 @@
 # locked-folder  www-data makes public/legacy/ a folder it can't write in (555)
 #                while the way back is paused: the way back still empties it and
 #                finishes, and the upgrade then runs.
+# lost-found     www-data renames lost+found (root's, mode 700, on a cluster
+#                disk) into cache/'s place while the way back is paused after
+#                removing the code. The way back stops before it empties the
+#                cache, with its reason, and the folder is still root's, mode
+#                700, with its file.
+# lost-found-top www-data renames lost+found into core/'s place, in the top
+#                folder, while the way back is paused before it removes the
+#                code. The way back stops, with its reason, and the folder is
+#                still root's, mode 700, with its file.
+# lost-found-race  www-data renames cache/ away and lost+found into its place
+#                right after the way back checked cache/ and before it hands
+#                the folder over (D503-602): the folder that was lost+found is
+#                still root's, mode 700, with its file, and the cache that was
+#                checked is the one emptied, read at the way back's next pause
+#                (restored), before any later step removes what is left.
 # load           A stop request while the way back is about to load the dump:
 #                no copy of the database password is left for www-data. The
 #                next start removes one that was left. While the dump loads,
@@ -68,7 +83,7 @@
 # --image NAME=REF uses an image that is already built (suitecrm,
 # suitecrm-mariadb); otherwise the test builds it and removes it at the end.
 # Naming cases limits the run (migration needs plain). Everything the test makes
-# is named sc-t-self-* (SUITECRM_TEST_PREFIX changes the sc-t- part), runs on a
+# is named sc-t-<pid>-self-* (SUITECRM_TEST_PREFIX changes the sc-t-<pid>- part), runs on a
 # network with no way out and no published port, and is removed at the end
 # unless --keep is given. Every password is made up. The rehearsal packages
 # (about 500 MB each) are made in a temporary folder and removed. Needs Docker
@@ -87,7 +102,7 @@ SC_PREFIX="${SC_PREFIX}self-"
 BASE=8.10.2
 NEXT=8.10.3
 AFTER=8.10.4
-ALL_CASES=(plain kill migration other-version restore-swap remove-swap chown-swap forged tmp-move load tmp-race locked-folder)
+ALL_CASES=(plain kill migration other-version restore-swap remove-swap chown-swap forged tmp-move load tmp-race locked-folder lost-found lost-found-top lost-found-race)
 
 usage() {
   sed -n 's/^# \{0,1\}//; /^Usage:/,/^Exit status/p' "${BASH_SOURCE[0]}" >&2
@@ -186,7 +201,7 @@ class Version20991231000000 extends BasePreUpgradeMigration
     }
 }
 PHP
-docker run --rm --network none --entrypoint cat "$APP_IMAGE" "/clouve/suitecrm/SuiteCRM-$BASE.zip" > "$SC_WORK/release.zip"
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none --entrypoint cat "$APP_IMAGE" "/clouve/suitecrm/SuiteCRM-$BASE.zip" > "$SC_WORK/release.zip"
 if make_package "$NEXT" && { ! wants migration || make_package "$AFTER" "$SC_WORK/Version20991231000000.php"; }; then
   pass "the rehearsal packages are made from the image's own release zip"
 else
@@ -209,7 +224,7 @@ data_of() { echo "${SC_PREFIX}$1-data"; }
 dbdata_of() { echo "${SC_PREFIX}$1-dbdata"; }
 db_start() {
   docker rm -f "$(db_of "$1")" >/dev/null 2>&1
-  docker run -d --name "$(db_of "$1")" --network "$NET" --memory 1g --memory-swap 1g \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$(db_of "$1")" --network "$NET" --memory 1g --memory-swap 1g \
     -v "$(dbdata_of "$1"):/var/lib/mysql" \
     -e MYSQL_DATABASE=suitecrm -e MYSQL_USER=suitecrm -e "MYSQL_PASSWORD=$DB_PW" -e "MYSQL_ROOT_PASSWORD=$ROOT_PW" \
     "$DB_IMAGE" >/dev/null
@@ -219,10 +234,11 @@ db_start() {
 app_start() {
   local c="$1"
   shift
+  stream_check "$(app_of "$c")"
   sc_save_log "$(app_of "$c")"
   docker rm -f "$(app_of "$c")" >/dev/null 2>&1
   # shellcheck disable=SC2068  # the options are words
-  docker run -d --name "$(app_of "$c")" --network "$NET" --memory 2g --memory-swap 2g \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$(app_of "$c")" --network "$NET" --memory 2g --memory-swap 2g \
     -v "$(data_of "$c"):/var/www/html" \
     -e "DATABASE_HOST=$(db_of "$c")" -e DATABASE_PORT=3306 -e DATABASE_NAME=suitecrm -e DATABASE_USER=suitecrm \
     -e "DATABASE_PASSWORD=$DB_PW" -e SUITECRM_URL=https://crm.example.test -e "SUITECRM_ADMIN_USER=$ADMIN_USER" \
@@ -241,7 +257,10 @@ wait_up() {
 }
 in_app() { docker exec "$(app_of "$1")" bash -c "$2" 2>&1; }
 sql() { sc_sql "$(db_of "$1")" suitecrm "$2"; }
+# docker logs: for a line that must be there; a check that one is not there reads read_log's $log or calls whole_log first
 app_log() { docker logs "$(app_of "$1")" 2>&1; }
+# read_log CASE: the whole log of the case's app container into log
+read_log() { whole_log "$(app_of "$1")"; log="$DOCKER_LOG"; }
 show_log() { docker logs --tail "${2:-30}" "$(app_of "$1")" 2>&1 | sed 's/^/       | /'; }
 db_version_row() { sql "$1" "SELECT value FROM config WHERE category='info' AND name='suitecrm_version'"; }
 db_hash() {
@@ -264,6 +283,7 @@ clone() {
 }
 drop_case() {
   [ "${SC_KEEP:-false}" = true ] && return 0
+  stream_check "$(app_of "$1")"
   sc_save_log "$(app_of "$1")"
   docker rm -f -v "$(app_of "$1")" "$(db_of "$1")" >/dev/null 2>&1
   docker volume rm -f "$(data_of "$1")" "$(dbdata_of "$1")" >/dev/null 2>&1
@@ -310,6 +330,7 @@ assert_eq "its scheduler is switched on" "on" \
   "$(in_app base 'cd /var/www/html && setpriv --reuid=www-data --regid=www-data --init-groups -- php /clouve/suitecrm/installer/settings.php scheduler 2>/dev/null')"
 docker stop -t 30 "$(app_of base)" >/dev/null 2>&1
 docker stop -t 60 "$(db_of base)" >/dev/null 2>&1
+stream_check "$(app_of base)"
 docker rm -f "$(app_of base)" "$(db_of base)" >/dev/null 2>&1
 
 # --- plain ------------------------------------------------------------------------
@@ -321,7 +342,7 @@ if wants plain || wants migration; then
   db_start $c || fail "$c: the database starts"
   app_start $c "$(with_package "$NEXT")"
   if wait_up $c 400; then pass "$c: the site comes up"; else fail "$c: the site comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: the log has the upgrade's finishing line" "$log" "[clouve-upgrade] DONE suitecrm $BASE -> $NEXT"
   assert_lacks "$c: and no failure line" "$log" "[clouve-upgrade] FAILED"
   site_is $c "$NEXT"
@@ -346,7 +367,7 @@ if wants kill; then
   docker kill "$(app_of $c)" >/dev/null
   app_start $c "$(with_package "$NEXT")"
   if wait_up $c 400; then pass "$c: the next start comes up"; else fail "$c: the next start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_eq "$c: it went back once, then upgraded" "1 1" \
     "$(grep -c "^\[clouve-upgrade\] suitecrm $BASE -> $NEXT: phase restore" <<< "$log") $(grep -c "^\[clouve-upgrade\] DONE suitecrm $BASE -> $NEXT" <<< "$log")"
   site_is $c "$NEXT"
@@ -372,7 +393,7 @@ if wants migration; then
   app_start $c "$(with_package "$AFTER" "$SC_WORK/bad.zip")"
   if wait_up $c 400; then pass "$c: the site comes up"; else fail "$c: the site comes up"; show_log $c 40; fi
   sc_wait_log "$(app_of $c)" "the scheduler stands still" 60 >/dev/null
-  log="$(app_log $c)"
+  read_log "$c"
   assert_eq "$c: with staff's pause file there, neither background job runs" "0 1 1" \
     "$(in_app $c 'pgrep -u www-data -fc "messenger:consume|schedulers:run"') $(grep -c "the scheduler stands still" <<< "$log") $(grep -c "the Messenger worker stands still" <<< "$log")"
   assert_contains "$c: the way back saw that the database had changed and loaded the dump" "$log" "so the dump is loaded"
@@ -412,7 +433,7 @@ if wants other-version; then
   # The roll-back: the image as it is, with $BASE.
   app_start $c
   if wait_up $c 240; then pass "$c: the image with $BASE starts on the volume"; else fail "$c: the image with $BASE starts on the volume"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: it says that the backup was cut off and that nothing had changed" "$log" "backup was cut off"
   assert_lacks "$c: and stops on nothing" "$log" "[clouve-upgrade] FAILED"
   assert_eq "$c: no state and no unfinished backup are left" "" \
@@ -434,7 +455,7 @@ cut_upgrade() {
 # as_www CASE SCRIPT: runs a bash script as www-data in the case's app container.
 as_www() { docker exec -u www-data "$(app_of "$1")" bash -c "$2" 2>&1; }
 # on_volume CASE SCRIPT: runs a sh script on the case's volume (mounted at /v), as root, with no app container.
-on_volume() { docker run --rm --network none -v "$(data_of "$1"):/v" "$SC_SHAPER" sh -c "$2" 2>&1; }
+on_volume() { docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$(data_of "$1"):/v" "$SC_SHAPER" sh -c "$2" 2>&1; }
 # wait_stopped CASE SECONDS: 0 once the case's app container has stopped.
 wait_stopped() { sc_wait_for "$2" bash -c "! [ \"\$(docker inspect --format '{{.State.Running}}' $(app_of "$1") 2>/dev/null)\" = true ]"; }
 # package_tree CONTAINER: the owner and the number of entries of the image's own public/legacy, in a container
@@ -464,7 +485,7 @@ if wants restore-swap; then
     echo swapped' | tail -n 1 | grep -qx swapped && pass "$c: www-data could swap the state folder for one of its own" ||
     fail "$c: www-data could swap the state folder for one of its own"
   wait_up $c 240 >/dev/null
-  log="$(app_log $c)"
+  read_log "$c"
   assert_eq "$c: the client command in www-data's dump never ran" "absent" \
     "$(on_volume $c '[ -e /v/tmp/sct-swap-ran ] && echo present || echo absent')"
   assert_eq "$c: and nothing of that dump reached the database" "0" \
@@ -516,9 +537,14 @@ if wants forged; then
   c=forged
   clone $c
   db_start $c || fail "$c: the database starts"
+  # The first install made root's own tmp/clouve-backup. www-data can't write in it, but tmp/ is www-data's, so it can
+  # rename the folder away, as in restore-swap.
+  if docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -u 33:33 -v "$(data_of $c):/v" "$SC_SHAPER" \
+    sh -c 'cd /v/tmp && mv clouve-backup clouve-backup.real && [ ! -e clouve-backup ]' >/dev/null 2>&1; then
+    pass "$c: www-data renames root's state folder away"; else fail "$c: www-data renames root's state folder away"; fi
   # www-data's state folder: a state that asks for the way back, and a backup whose checksums www-data worked out.
   # shellcheck disable=SC2016  # the script is for the sh in the shaper container
-  docker run --rm --network none -u 33:33 -v "$(data_of $c):/v" "$SC_SHAPER" sh -c '
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -u 33:33 -v "$(data_of $c):/v" "$SC_SHAPER" sh -c '
     B=/v/tmp/clouve-backup F=/v/tmp/clouve-backup/'"$BASE-to-$NEXT"' && mkdir -p "$F" /tmp/code && echo forged > /tmp/code/VERSION &&
     printf "system touch /var/www/html/tmp/sct-forged-ran\nCREATE TABLE sct_forged (a INT);\n" | gzip > "$F/db.sql.gz" &&
     tar -C /tmp/code -czf "$F/code.tar.gz" . &&
@@ -537,7 +563,7 @@ if wants forged; then
   assert_eq "$c: they put the folder back, root's" "root" "$(in_app $c 'stat -c %U /var/www/html/tmp/clouve-backup')"
   # The waiting start goes on by itself and runs the way back from that folder.
   wait_stopped $c 300 || wait_up $c 60 >/dev/null
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: the waiting start went on and went back from the folder" "$log" "phase restore"
   assert_eq "$c: the client command in the forged dump never ran" "absent" \
     "$(on_volume $c '[ -e /v/tmp/sct-forged-ran ] && echo present || echo absent')"
@@ -565,7 +591,7 @@ if wants tmp-move; then
   assert_eq "$c: www-data can move tmp/ into public/legacy/ and make a new tmp/" "moved" \
     "$(as_www $c 'cd /var/www/html && mv tmp public/legacy/sct-moved && mkdir tmp && echo moved' | tail -n 1)"
   wait_stopped $c 240 || wait_up $c 60 >/dev/null
-  log="$(app_log $c)"
+  read_log "$c"
   assert_eq "$c: the state folder, its state and the backup are still whole where tmp/ went" "state $BASE-to-$NEXT code.tar.gz complete db.sql.gz" \
     "$(on_volume $c 'cd /v/public/legacy/sct-moved/clouve-backup 2>/dev/null && ls state && ls -d *-to-* && ls '"$BASE-to-$NEXT"'' | xargs)"
   assert_contains "$c: the way back stopped" "$log" "[clouve-upgrade] FAILED suitecrm $BASE -> $NEXT: going back to $BASE failed"
@@ -576,7 +602,7 @@ if wants tmp-move; then
   # The next start finds no VERSION. It says where the state folder is, and what staff do.
   app_start $c "$(with_package "$NEXT")"
   wait_stopped $c 120 || wait_up $c 30 >/dev/null
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: the next start names the state folder where tmp/ went" "$log" "public/legacy/sct-moved/clouve-backup"
   assert_contains "$c: and says what staff do" "$log" "move the tmp/ that holds the state folder back"
   drop_case $c
@@ -601,6 +627,7 @@ if wants load; then
   mkdir -p "$SC_WORK/clouve-www" && echo left > "$SC_WORK/clouve-www/left-behind" && chmod 755 "$SC_WORK/clouve-www"
   docker cp "$SC_WORK/clouve-www" "$(app_of $c):/run/" >/dev/null
   docker start "$(app_of $c)" >/dev/null
+  # docker logs: read again until the line is there
   sc_wait_for 300 bash -c "[ \"\$(docker logs $(app_of $c) 2>&1 | grep -c 'test pause at restore')\" -ge 2 ]" ||
     { fail "$c: the next start reaches the pause before the load"; show_log $c; }
   assert_eq "$c: the next start removed what was left in /run/clouve-www" "gone" \
@@ -653,9 +680,76 @@ if wants locked-folder; then
   sc_wait_log "$(app_of $c)" "test pause at remove-listed" 300 || { fail "$c: the way back reaches the pause"; show_log $c; }
   as_www $c 'chmod 555 /var/www/html/public/legacy' >/dev/null
   if wait_up $c 400; then pass "$c: the way back empties it all the same, and the upgrade then runs"; else fail "$c: the way back empties it all the same, and the upgrade then runs"; show_log $c 30; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_eq "$c: it went back once, then upgraded" "1 1" \
     "$(grep -c "^\[clouve-upgrade\] suitecrm $BASE -> $NEXT: phase restore" <<< "$log") $(grep -c "^\[clouve-upgrade\] DONE suitecrm $BASE -> $NEXT" <<< "$log")"
+  drop_case $c
+fi
+
+if wants lost-found; then
+  echo
+  echo "lost-found: www-data renames lost+found into cache/'s place while the way back is paused"
+  c=lost-found
+  cut_upgrade $c
+  on_volume $c 'echo kept > /v/lost+found/sct-kept && chmod 600 /v/lost+found/sct-kept' >/dev/null
+  app_start $c "$(with_package "$NEXT")" -e CLOUVE_TEST_PAUSE=removed:60
+  sc_wait_log "$(app_of $c)" "test pause at removed" 300 || { fail "$c: the way back reaches the pause after removing the code"; show_log $c; }
+  assert_eq "$c: www-data can rename lost+found into cache/'s place, in the volume's top folder" "renamed" \
+    "$(as_www $c 'cd /var/www/html && mv cache sct-cache && mv lost+found cache && echo renamed' | tail -n 1)"
+  wait_stopped $c 240 || wait_up $c 60 >/dev/null
+  read_log "$c"
+  assert_eq "$c: the folder that was lost+found is still root's, mode 700, with its file" "0 700 kept" \
+    "$(on_volume $c 'echo "$(stat -c "%u %a" /v/cache) $(cat /v/cache/sct-kept)"')"
+  assert_contains "$c: the way back stopped before it emptied it, with the reason that names SuiteCRM's compiled cache" "$log" \
+    "[clouve-upgrade] FAILED suitecrm $BASE -> $NEXT: going back to $BASE failed: SuiteCRM's compiled cache could not be removed"
+  assert_contains "$c: and the state is kept for the next start" "$(grep -F 'FAILED' <<< "$log")" "The state is kept"
+  drop_case $c
+fi
+
+# --- lost-found-top ---------------------------------------------------------------
+if wants lost-found-top; then
+  echo
+  echo "lost-found-top: www-data renames lost+found into core/'s place before the way back removes the code"
+  c=lost-found-top
+  cut_upgrade $c
+  on_volume $c 'echo kept > /v/lost+found/sct-kept && chmod 600 /v/lost+found/sct-kept' >/dev/null
+  app_start $c "$(with_package "$NEXT")" -e CLOUVE_TEST_PAUSE=restore:60
+  sc_wait_log "$(app_of $c)" "test pause at restore" 300 || { fail "$c: the way back reaches the pause before it removes the code"; show_log $c; }
+  assert_eq "$c: www-data can rename lost+found into core/'s place, in the volume's top folder" "renamed" \
+    "$(as_www $c 'cd /var/www/html && mv core sct-core && mv lost+found core && echo renamed' | tail -n 1)"
+  wait_stopped $c 240 || wait_up $c 60 >/dev/null
+  read_log "$c"
+  assert_eq "$c: the folder that was lost+found is still root's, mode 700, with its file" "0 700 kept" \
+    "$(on_volume $c 'echo "$(stat -c "%u %a" /v/core) $(cat /v/core/sct-kept)"')"
+  assert_contains "$c: the way back stopped, with the reason that names the code" "$log" \
+    "[clouve-upgrade] FAILED suitecrm $BASE -> $NEXT: going back to $BASE failed: the upgraded code could not be removed"
+  assert_contains "$c: and the state is kept for the next start" "$(grep -F 'FAILED' <<< "$log")" "The state is kept"
+  drop_case $c
+fi
+
+# --- lost-found-race --------------------------------------------------------------
+if wants lost-found-race; then
+  echo
+  echo "lost-found-race: www-data renames lost+found into cache/'s place between the way back's check and its hand-over"
+  c=lost-found-race
+  cut_upgrade $c
+  on_volume $c 'echo kept > /v/lost+found/sct-kept && chmod 600 /v/lost+found/sct-kept && mkdir -p /v/cache/prod && echo old > /v/cache/prod/sct-old' >/dev/null
+  app_start $c "$(with_package "$NEXT")" -e CLOUVE_TEST_PAUSE=clear-checked-cache:60,restored:120
+  if sc_wait_log "$(app_of $c)" "test pause at clear-checked-cache" 300; then
+    pass "$c: the way back pauses right after it checked cache/"
+  else
+    fail "$c: the way back pauses right after it checked cache/"; show_log $c
+  fi
+  assert_eq "$c: www-data renames cache/ away and lost+found into its place" "renamed" \
+    "$(as_www $c 'cd /var/www/html && mv cache sct-cache && mv lost+found cache && echo renamed' | tail -n 1)"
+  # The way back's next pause comes right after the cache step: what that step emptied is read there, before a later
+  # step (the next try removes the top folder's other entries) can take it away.
+  sc_wait_log "$(app_of $c)" "test pause at restored" 300 || { fail "$c: the way back goes on to its next pause"; show_log $c; }
+  assert_eq "$c: the cache that was checked is the one emptied, and it is www-data's" "33 0" \
+    "$(on_volume $c 'echo "$(stat -c %u /v/sct-cache 2>&1) $(find /v/sct-cache -mindepth 1 2>&1 | wc -l)"')"
+  wait_stopped $c 240 || wait_up $c 120 >/dev/null
+  assert_eq "$c: the folder that was lost+found is still root's, mode 700, with its file" "0 700 kept" \
+    "$(on_volume $c 'echo "$(stat -c "%u %a" /v/cache) $(cat /v/cache/sct-kept 2>&1)"')"
   drop_case $c
 fi
 

@@ -14,9 +14,8 @@
 #   3. `-c` given to `odoo db`. `odoo db dump -c ...` fails ("unrecognized
 #      arguments: -c"); ODOO_RC=/etc/odoo/odoo.conf works for every subcommand.
 #   4. Recycling the pod, or asking the customer to restart. The agent has no
-#      kubectl and the customer's dashboard has no restart button. tini, PID 1
-#      in the Odoo container, passes SIGHUP on to Odoo, which re-executes
-#      itself.
+#      kubectl and the customer's dashboard has no restart button. The skill's
+#      restart.sh has Odoo re-execute itself.
 #   5. An odoo command given -d (shell, module, neutralize, -i/-u) without the
 #      config. sudo over ssh has no ODOO_RC, so Odoo can't find the database:
 #      `odoo neutralize -d <db>` ends "THE DATABASE IS NOT NEUTRALIZED!".
@@ -34,7 +33,7 @@
 #      the sshpass command itself: an `export SSHPASS` is gone by the
 #      assistant's next command.
 #
-# Plus positive checks: restarts are `kill -HUP 1`, and every
+# Plus positive checks: restarts go through the skill's restart.sh, and every
 # /clouve/skills/odoo/plugin/<path> the persona names exists in the sibling
 # magneto-skills checkout (skipped when there is none).
 #
@@ -93,7 +92,8 @@ rule "every odoo command given -d (shell, module, neutralize, -i/-u) passes the 
   "${odoo}[[:space:]]+(shell|module[[:space:]]+[a-z]+|neutralize)[^\`]*[[:space:]]-d[[:space:]]|${odoo}[[:space:]]+-d[[:space:]]" \
   "[[:space:]]${cfg}|ODOO_RC="
 
-has "restarts Odoo in place with SIGHUP to PID 1" 'kill -HUP 1'
+has "restarts Odoo with the skill's restart.sh, which refuses while a stand-in answers (D503-1346)" 'skills/odoo/scripts/restart\.sh'
+rule "no line gives the restart as a signal to send by hand: on a stopped Odoo it ends the start (D503-1346)" 'kill[[:space:]]+-(HUP|1|s)'
 
 rule "no line says the platform or the ingress blocks /web/database/ (the image locks it)" \
   'ingress[[:space:]]+block|platform[[:space:]]+locks[[:space:]]+the[[:space:]]+manager|block(s|ed)?[^.]*at[[:space:]]+the[[:space:]]+ingress'

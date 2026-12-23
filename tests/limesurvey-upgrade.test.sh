@@ -98,10 +98,11 @@
 #   refusals       Code newer than the image ends the container. A database
 #                  newer than its code, the package's code on an older
 #                  database, a DBUpdateIncomplete row, a missing security.php,
-#                  tables without LimeSurvey's settings table and old code on
-#                  an empty database each wait for repair. Nothing is changed.
+#                  tables without LimeSurvey's settings table, old code on an
+#                  empty database and an install stamp over another install's
+#                  tables each wait for repair. Nothing is changed.
 #
-# Every container, volume, network and image is named ls-up-t-* (LS_TEST_PREFIX
+# Every container, volume, network and image is named ls-up-t-<pid>-* (LS_TEST_PREFIX
 # changes that) and is removed at the end unless --keep is given.
 #
 # Usage: bash tests/limesurvey-upgrade.test.sh [--image limesurvey=REF] [--image limesurvey-mariadb=REF]
@@ -117,7 +118,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PREFIX="${LS_TEST_PREFIX:-ls-up-t-}"
+PREFIX="${LS_TEST_PREFIX:-ls-up-t-$$-}"
 # shellcheck source=lib/limesurvey-test-lib.sh
 . "$SCRIPT_DIR/lib/limesurvey-test-lib.sh"
 
@@ -202,7 +203,7 @@ old_image() {
 }
 
 # vol_run VOLUME CMD: a shell command in a small container with VOLUME at /v, as root, with no network.
-vol_run() { docker run --rm --network none -v "$1:/v" "$SHAPER" sh -c "$2" 2>&1; }
+vol_run() { docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$1:/v" "$SHAPER" sh -c "$2" 2>&1; }
 # top_folder VOLUME: "<uid>:<gid> <mode>" of a volume's top folder.
 top_folder() { vol_run "$1" 'stat -c "%u:%g %a" /v'; }
 
@@ -218,7 +219,7 @@ seed_site() {
   local v="$1" db="${PREFIX}seed-db" app="${PREFIX}seed-app" i sgq out pid vars
   SEED_OK=false
   # A site that an earlier run saved with --snapshot.
-  if [ -n "${SNAPSHOT[$v]:-}" ] && vars="$(docker run --rm --network none -v "${SNAPSHOT[$v]}:/snap:ro" "$SHAPER" \
+  if [ -n "${SNAPSHOT[$v]:-}" ] && vars="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "${SNAPSHOT[$v]}:/snap:ro" "$SHAPER" \
     sh -c 'test -s /snap/html.tar && test -s /snap/db.tar && cat /snap/vars.sh' 2>/dev/null)" && [ -n "$vars" ]; then
     eval "$vars"
     SEED_OK=true
@@ -353,7 +354,7 @@ PHP
   # The values the checks compare with, for a later run that takes the site from the volume.
   declare -p RANK_BEFORE DEMO_BEFORE DEMO_QID OLD_DB_VERSION ADMIN_HASH SECURITY_SUM OLD_TABLES TOPS_BEFORE ENABLED_ROWS |
     sed 's/^declare --/declare -g --/' > "$WORK/vars-$v.sh"
-  if docker run --rm --network none -v "$(snap_volume "$v"):/snap" -v "${PREFIX}seed-html:/html:ro" \
+  if docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$(snap_volume "$v"):/snap" -v "${PREFIX}seed-html:/html:ro" \
     -v "${PREFIX}seed-upload:/upload:ro" -v "${PREFIX}seed-db-data:/db:ro" -v "$WORK/vars-$v.sh:/vars.sh:ro" "$SHAPER" sh -c \
     'tar -C /html -cpf /snap/html.tar . && tar -C /upload -cpf /snap/upload.tar . && tar -C /db -cpf /snap/db.tar . && cp /vars.sh /snap/vars.sh' \
     >/dev/null 2>&1; then
@@ -371,12 +372,12 @@ new_case() {
   local n="$1" v="$2"
   DB="${PREFIX}$n-db"
   APP="${PREFIX}$n-app"
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
   docker volume rm -f "${PREFIX}$n-html" "${PREFIX}$n-upload" "${PREFIX}$n-db-data" >/dev/null 2>&1
   docker volume create "${PREFIX}$n-html" >/dev/null
   docker volume create "${PREFIX}$n-upload" >/dev/null
   docker volume create "${PREFIX}$n-db-data" >/dev/null
-  docker run --rm --network none -v "$(snap_volume "$v"):/snap:ro" -v "${PREFIX}$n-html:/html" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$(snap_volume "$v"):/snap:ro" -v "${PREFIX}$n-html:/html" \
     -v "${PREFIX}$n-upload:/upload" -v "${PREFIX}$n-db-data:/db" "$SHAPER" sh -c \
     'tar -C /html -xpf /snap/html.tar && tar -C /upload -xpf /snap/upload.tar && tar -C /db -xpf /snap/db.tar' >/dev/null 2>&1
   ls_start_db "$DB" "${PREFIX}$n-db-data"
@@ -388,7 +389,7 @@ START_IMAGE=""
 start_new() {
   local n="$1"
   shift
-  docker rm -f -v "$APP" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" >/dev/null 2>&1
   ls_start_app "$APP" "$DB" "${PREFIX}$n-html" "${PREFIX}$n-upload" "${START_IMAGE:-$NEW_IMAGE}" \
     -e ENABLE_SUITECRM_INTEGRATION=true -e SUITECRM_URL=http://suitecrm.invalid -e SUITECRM_ADMIN_USER=crm_admin \
     -e "SUITECRM_ADMIN_PASSWORD=$CRM_PW" -e "SUITECRM_DB_PASSWORD=$CRM_DB_PW" -e "CLOUVE_OPS_PASSWORD=$LS_OPS_PW" "$@"
@@ -415,13 +416,13 @@ small_case() {
   DB="${PREFIX}$n-db"
   APP="${PREFIX}$n-app"
   HOLD="${PREFIX}$n-hold"
-  docker rm -f -v "$APP" "$DB" "$HOLD" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" "$HOLD" >/dev/null 2>&1
   docker volume rm -f "${PREFIX}$n-html" "${PREFIX}$n-upload" "${PREFIX}$n-db-data" >/dev/null 2>&1
   docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
     --opt o=size=1500m,nr_inodes=120000,uid=33,gid=33,mode=0755 "${PREFIX}$n-html" >/dev/null
   docker volume create "${PREFIX}$n-upload" >/dev/null
   docker volume create "${PREFIX}$n-db-data" >/dev/null
-  docker run -d --name "$HOLD" --network none --memory "$LS_MEMORY" -v "$(snap_volume "$v"):/snap:ro" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$HOLD" --network none --memory "$LS_MEMORY" -v "$(snap_volume "$v"):/snap:ro" \
     -v "${PREFIX}$n-html:/html" -v "${PREFIX}$n-upload:/upload" -v "${PREFIX}$n-db-data:/db" "$SHAPER" \
     sleep 86400 >/dev/null
   docker exec "$HOLD" sh -c \
@@ -505,7 +506,7 @@ check_new_site() {
 # check_old_site LABEL VERSION: the site of the current case runs LimeSurvey VERSION with the data it had.
 check_old_site() {
   local label="$1" v="$2"
-  assert_eq "$label: Apache serves the site" "apache2 200" "$(ls_pid1 "$APP") $(ls_http "$APP" /)"
+  assert_eq "$label: Apache serves the site" "apache2 200" "$(ls_serving "$APP") $(ls_http "$APP" /)"
   assert_eq "$label: the code is LimeSurvey $v" "$v $OLD_DB_VERSION" "$(ls_code_version "$APP")"
   assert_eq "$label: the database is at version $OLD_DB_VERSION" "$OLD_DB_VERSION" "$(ls_db_version "$DB")"
   assert_eq "$label: no DBUpdateIncomplete row" "0" \
@@ -547,9 +548,9 @@ if wants upgrade; then
   start_new up -e CLV_LS_TEST_PAUSE=upgrade-copy:110
   started=$SECONDS
   ls_watch_ps "$APP" "$WORK/ps-upgrade" &
-  # The health check, once a second, with what PID 1 is at that moment.
+  # The health check, once a second, with what serves at that moment (apache2, or PID 1's name).
   ( while [ ! -e "$WORK/health.stop" ]; do
-      printf '%s %s %s\n' "$(date +%s)" "$(ls_pid1 "$APP")" "$(ls_http "$APP" / -m 5)" >> "$WORK/health"
+      printf '%s %s %s\n' "$(date +%s)" "$(ls_serving "$APP")" "$(ls_http "$APP" / -m 5)" >> "$WORK/health"
       sleep 1
     done ) &
   rc=0; ls_wait_apache "$APP" 600 || rc=$?
@@ -563,6 +564,8 @@ if wants upgrade; then
     pass "the upgraded site comes up ($took s from the container's start, 110 s of it the pause)"
     if [ "$took" -gt 105 ]; then pass "the upgrade outlasted the health check's 105 s"; else fail "the upgrade outlasted the health check's 105 s"; fi
     # The moment the stand-in handed the port to Apache, from the log's own timestamps.
+    whole_log "$APP"
+    # docker logs: with its times, after whole_log's read
     handover="$(docker logs -t "$APP" 2>&1 | sed -n 's/^\([^ ]*\) \[limesurvey\] the site is ready: the stand-in hands.*/\1/p' | head -n 1)"
     handover="$(date -d "$handover" +%s 2>/dev/null || echo 0)"
     # Answers count from the first 200 on: before it the container was still starting, which the probe's 30 s
@@ -587,11 +590,11 @@ if wants upgrade; then
     if [ "$after_bad" -le 2 ]; then pass "the hand-over to Apache cost at most 2 answers ($after_bad failed)"; else
       fail "the hand-over to Apache cost at most 2 answers ($after_bad failed)"; fi
     echo "       health check: $during answers over $span s before the hand-over (longest gap $maxgap s), $during_bad not 200; $after answers from the hand-over on, $after_bad not 200"
-    awk '$3 != 200 {print "         not 200: answer " NR " (PID 1 " $2 ", status " $3 ")"}' "$WORK/health"
+    awk '$3 != 200 {print "         not 200: answer " NR " (serving " $2 ", status " $3 ")"}' "$WORK/health"
     check_new_site "after the upgrade"
     echo "       the ranking survey after the upgrade (id, rank 1, rank 2, question 13, question 2):"
     rank_after "$DB" | sed 's/^/         /'
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "no command line held a password during the upgrade" "0" "$(ls_secrets_in "$(cat "$WORK/ps-upgrade")")"
     echo "       command lines seen during the upgrade (php and the database client):"
     grep -E '^(php|mariadb|gzip|bash /clouve)' "$WORK/ps-upgrade" | sort -u | head -n 10 | cut -c1-150 | sed 's/^/         /'
@@ -648,15 +651,16 @@ if wants upgrade; then
     assert_eq "the backup is denied over HTTP" "403" "$(ls_http "$APP" "/clouve/upgrade-6.16.1-to-$NEW_VERSION/db.sql.gz")"
     assert_eq "both volumes' top folders keep their owner and mode" "$TOPS_BEFORE" \
       "$(top_folder "${PREFIX}up-html") $(top_folder "${PREFIX}up-upload")"
-    assert_eq "Apache is PID 1 and clouve-ops signs in" "apache2 clouve-ops" "$(ls_pid1 "$APP") $(ls_ssh_whoami "$APP" "$LS_OPS_PW")"
+    assert_eq "Apache serves and clouve-ops signs in" "apache2 clouve-ops" "$(ls_serving "$APP") $(ls_ssh_whoami "$APP" "$LS_OPS_PW")"
     # A restart must not upgrade again. docker restart keeps the pause variable, which then has nothing to pause.
     docker restart "$APP" >/dev/null
     rc=0; ls_wait_apache "$APP" 120 || rc=$?
     assert_eq "after a restart Apache answers" "0" "$rc"
-    assert_eq "and the upgrade ran once" "1" "$(docker logs "$APP" 2>&1 | grep -c '\[clouve-upgrade\] done: ')"
+    whole_log "$APP"
+    assert_eq "and the upgrade ran once" "1" "$(grep -c '\[clouve-upgrade\] done: ' <<< "$DOCKER_LOG")"
     check_new_site "after the restart"
   fi
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 3. updatedb fails ----------------------------------------------------------------------------------------------
@@ -669,7 +673,7 @@ if wants failure; then
   start_new fail
   rc=0; ls_wait_apache "$APP" 600 || rc=$?
   assert_eq "the container comes up all the same" "0" "$rc"
-  log="$(docker logs "$APP" 2>&1)"
+  whole_log "$APP"; log="$DOCKER_LOG"
   assert_eq "the upgrade was tried twice, and each failure has its FAILED line" "2" \
     "$(grep -c '\[clouve-upgrade\] FAILED limesurvey 6.16.1 -> 7.10.0: console.php updatedb ended with status 1' <<< "$log")"
   assert_eq "then it gave up" "1" "$(grep -c '\[clouve-upgrade\] FAILED limesurvey 6.16.1 -> 7.10.0: gave up after 2 attempts' <<< "$log")"
@@ -685,7 +689,7 @@ if wants failure; then
   assert_eq "the log holds no password" "0" "$(ls_secrets_in "$log")"
   start_new fail
   rc=0; ls_wait_apache "$APP" 300 || rc=$?
-  log="$(docker logs "$APP" 2>&1)"
+  whole_log "$APP"; log="$DOCKER_LOG"
   assert_eq "the next start comes up" "0" "$rc"
   assert_contains "without trying again" "$log" "[clouve-upgrade] not upgrading: "
   assert_eq "no upgrade phase ran" "0" "$(grep -c '\[clouve-upgrade\] backup: ' <<< "$log")"
@@ -696,7 +700,7 @@ if wants failure; then
     LS_BUILT+=("$other")
     START_IMAGE="$other" start_new fail
     rc=0; ls_wait_apache "$APP" 600 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "an image with another build comes up" "0" "$rc"
     assert_eq "it tried the upgrade again, twice" "2" "$(grep -c '\[clouve-upgrade\] upgrade: limesurvey 6.16.1 -> 7.10.0, attempt' <<< "$log")"
     assert_eq "clouve/upgrade-failed now names that image's build" "1" \
@@ -713,7 +717,7 @@ if wants failure; then
   assert_eq "with clouve/upgrade-failed removed, the next start comes up" "0" "$rc"
   check_new_site "after the retry"
   assert_eq "one backup folder is kept" "1" "$(docker exec "$APP" sh -c 'ls -d /var/www/html/clouve/upgrade-*/ | wc -l')"
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 4. a kill in every phase ---------------------------------------------------------------------------------------
@@ -755,7 +759,7 @@ if wants kills; then
     how=""
     case "$step" in upgrade-move | upgrade-copy) how=untouched ;; esac
     if kill_at "$step" "$how"; then
-      log="$(docker logs "$APP" 2>&1)"
+      whole_log "$APP"; log="$DOCKER_LOG"
       case "$step" in
         backup) assert_contains "the partial backup was removed and the upgrade started again" "$log" "the backup was cut off" ;;
         upgrade-updatedb) assert_contains "the finished update was kept, with no restore" "$log" "the database update had finished" ;;
@@ -767,19 +771,19 @@ if wants kills; then
         "$(ls_sql "$DB" "SELECT active FROM lime_plugins WHERE name = 'SuiteCRMIntegration'")"
       assert_eq "killed at $step: the state says done" "done" "$(state_of kill)"
     fi
-    docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+    stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
   done
   echo
   echo "The container is killed during a restore"
   new_case kill 6.16.1
   ls_sql "$DB" "CREATE TABLE lime_responses_777001 (id INT) ENGINE=MyISAM" >/dev/null
   if kill_at restore; then
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_contains "the restore ran again" "$log" "[clouve-upgrade] restore: "
     check_old_site "killed during a restore" 6.16.1
     assert_eq "killed during a restore: the state says failed" "failed" "$(state_of kill)"
   fi
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 5. a dump that is cut short ------------------------------------------------------------------------------------
@@ -798,7 +802,7 @@ if wants bad-dump; then
     before="$(ls_sql "$DB" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'limesurvey'") $(ls_db_version "$DB")"
     start_new dump
     rc=0; ls_wait_hold "$APP" 300 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "the start waits for repair" "0" "$rc"
     ls_assert_hold "a damaged dump" "$APP"
     ls_assert_note "a damaged dump" "$APP" repair
@@ -811,7 +815,7 @@ if wants bad-dump; then
   else
     fail "the upgrade reaches the pause after updatedb"
   fi
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
   echo
   echo "A dump that is cut short, when the database was never touched"
   new_case dump 6.16.1
@@ -821,7 +825,7 @@ if wants bad-dump; then
     cut_dump
     start_new dump
     rc=0; ls_wait_apache "$APP" 600 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "the next start comes up" "0" "$rc"
     assert_contains "the old code went back without the dump" "$log" "the database was not changed by the upgrade, so it stays as it is"
     assert_contains "the damaged backup was thrown away and a new one made" "$log" "no longer matches its stamp"
@@ -829,7 +833,7 @@ if wants bad-dump; then
   else
     fail "the upgrade reaches the pause after the copy"
   fi
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 6. too little free space ---------------------------------------------------------------------------------------
@@ -842,7 +846,7 @@ if wants no-space; then
   chmod 755 "$WORK/df"
   start_new space -v "$WORK/df:/usr/local/bin/df:ro"
   rc=0; ls_wait_apache "$APP" 300 || rc=$?
-  log="$(docker logs "$APP" 2>&1)"
+  whole_log "$APP"; log="$DOCKER_LOG"
   assert_eq "the container comes up" "0" "$rc"
   assert_contains "the log says how much is free and how much is needed" "$log" "[clouve-upgrade] FAILED limesurvey 6.16.1 -> 7.10.0: the code volume has 100 MB free"
   check_old_site "with too little space" 6.16.1
@@ -859,7 +863,7 @@ if wants no-space; then
   assert_eq "with space, the next start comes up" "0" "$rc"
   check_new_site "after the space came back"
   assert_eq "clouve/upgrade-skipped is gone" "0" "$(clouve_count space upgrade-skipped)"
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 7. newer code, and a database newer than its code --------------------------------------------------------------
@@ -870,24 +874,25 @@ if wants refusals; then
   vol_run "${PREFIX}refuse-html" "sed -i \"s/^\\(.config\\['versionnumber'\\] = \\)'6.16.1'/\\1'7.99.0'/; s/^\\(.config\\['dbversionnumber'\\] = \\)640/\\1999/\" /v/application/config/version.php" >/dev/null
   start_new refuse
   code="$(ls_wait_exit "$APP" 300)"
-  log="$(docker logs "$APP" 2>&1)"
+  whole_log "$APP"; log="$DOCKER_LOG"
   assert_eq "the start stops with status 1" "1" "$code"
   assert_contains "the log says the volume's code is newer" "$log" "the volume holds LimeSurvey 7.99.0 (database version 999), which is newer than this image's"
   assert_lacks "Apache never started" "$log" "starting Apache"
   assert_eq "no upgrade phase ran" "0" "$(grep -c '\[clouve-upgrade\]' <<< "$log")"
   # waits LABEL NEEDLE: the start waits for repair, says NEEDLE, and changed nothing in the database.
+  # waits LABEL WORDS [stopped]: the start waits for repair, or with "stopped" stops at the install gate
   waits() {
-    local label="$1" needle="$2" rc=0 log
+    local label="$1" needle="$2" stopped="${3:-}" rc=0 log
     start_new refuse
-    ls_wait_hold "$APP" 300 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    if [ -n "$stopped" ]; then ls_wait_stopped "$APP" 300 || rc=$?; else ls_wait_hold "$APP" 300 || rc=$?; fi
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "$label: the start waits for repair" "0" "$rc"
     [ "$rc" -eq 0 ] || printf '%s\n' "$log" | tail -n 12 | sed 's/^/       | /'
-    ls_assert_hold "$label" "$APP"
+    ls_assert_hold "$label" "$APP" $stopped
     assert_contains "$label: the log says what was found" "$log" "$needle"
     assert_eq "$label: no upgrade ran" "0" "$(grep -c -e '\[clouve-upgrade\] backup: ' -e '\[clouve-upgrade\] restore: ' <<< "$log")"
     assert_eq "$label: no table was dropped, made or changed" "$REFUSE_SUM" "$(ls_db_sum "$DB") / $(ls_db_made "$DB")"
-    docker rm -f -v "$APP" >/dev/null 2>&1
+    stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" >/dev/null 2>&1
   }
   version_file() { vol_run "${PREFIX}refuse-html" "sed -i \"s/^\\(.config\\['versionnumber'\\] = \\)'[0-9.]*'/\\1'$1'/; s/^\\(.config\\['dbversionnumber'\\] = \\)[0-9]*/\\1$2/\" /v/application/config/version.php" >/dev/null; }
   echo
@@ -930,22 +935,37 @@ if wants refusals; then
   ls_sql "$DB" "RENAME TABLE clv_hidden_settings TO lime_settings_global" >/dev/null
 
   echo
+  echo "An install stamp over tables that aren't that install's"
+  # A root's stamp with a token that the database doesn't hold: the tables are someone's site, and are never dropped
+  # on the stamp's word.
+  vol_run "${PREFIX}refuse-html" 'mkdir -p -m 700 /v/clouve && chown 0:0 /v/clouve && chmod 700 /v/clouve &&
+    printf "token=0123456789abcdef0123456789abcdef\nmode=full\n" > /v/clouve/install-in-progress &&
+    chmod 600 /v/clouve/install-in-progress' >/dev/null
+  REFUSE_SUM="$(ls_db_sum "$DB") / $(ls_db_made "$DB")"
+  waits "an install stamp over another install's tables" \
+    "are not that install's, so they are left alone and nothing is installed" stopped
+  assert_eq "the code on the volume is still 6.16.1, and the stamp is still there" "1 1" \
+    "$(vol_run "${PREFIX}refuse-html" "grep -c \"'6.16.1'\" /v/application/config/version.php; ls /v/clouve/install-in-progress | wc -l" | xargs)"
+  vol_run "${PREFIX}refuse-html" 'rm /v/clouve/install-in-progress' >/dev/null
+
+  echo
   echo "After all of these, the site is still the one from before"
   start_new refuse
   rc=0; ls_wait_apache "$APP" 600 || rc=$?
   assert_eq "put right again, the site upgrades" "0" "$rc"
   check_new_site "after the refusals"
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 
   echo
   echo "Old code on an empty database"
   new_case refuse 6.16.1
   docker exec -e "MYSQL_PWD=$LS_DB_ROOT_PW" "$DB" mariadb -u root -e 'DROP DATABASE limesurvey; CREATE DATABASE limesurvey' >/dev/null 2>&1
   REFUSE_SUM="$(ls_db_sum "$DB") / $(ls_db_made "$DB")"
-  waits "old code on an empty database" "the volume holds LimeSurvey 6.16.1 and the database limesurvey is empty. This image installs"
+  waits "old code on an empty database" \
+    "the volume holds LimeSurvey 6.16.1, but the database limesurvey is empty. An install would run the site's own files" stopped
   assert_eq "nothing was installed into the empty database" "0" \
     "$(ls_sql "$DB" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'limesurvey'")"
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 8. kills in one state of the upgrade after another, and two kills in a row -------------------------------------
@@ -958,7 +978,7 @@ if wants kills-random; then
   assert_eq "the upgraded site comes up" "0" "$rc"
   REF_SUM="$(upgraded_sum "$DB")"
   ls_db_sums "$DB" "$UPGRADED_SKIP" > "$WORK/ref-sums"
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 
   # Each kill aims at a state of the upgrade: it waits for the line the upgrade writes as it gets there, never for a
   # time, so a busy machine slows the upgrade down but can't bunch the kills into one state (D501-482). mid-update
@@ -986,6 +1006,7 @@ if wants kills-random; then
         *"[clouve-upgrade] done: "* | *"[clouve-upgrade] FAILED "* | *"[clouve-upgrade] skipped: "* | \
           *"The container stays up so that the site can be repaired"*) return 1 ;;
       esac
+    # docker logs: followed until the line comes
     done < <(timeout 900 docker logs -f "$APP" 2>&1)
     return 1
   }
@@ -1046,7 +1067,7 @@ if wants kills-random; then
   assert_eq "after kills aimed at named states: the state says done" "done" "$(state_of rnd)"
   assert_eq "after kills aimed at named states: the SuiteCRM plugin is on again" "1" \
     "$(ls_sql "$DB" "SELECT active FROM lime_plugins WHERE name = 'SuiteCRMIntegration'")"
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 
   echo
   echo "Two kills in a row: the image gives up, and the old version runs"
@@ -1058,7 +1079,7 @@ if wants kills-random; then
   assert_eq "each kill counted as an attempt" "count=2" "$(clouve_file two upgrade-attempts | grep '^count=')"
   start_new two
   rc=0; ls_wait_apache "$APP" 600 || rc=$?
-  log="$(docker logs "$APP" 2>&1)"
+  whole_log "$APP"; log="$DOCKER_LOG"
   assert_eq "the third start comes up" "0" "$rc"
   assert_contains "it gave up without a third attempt" "$log" "[clouve-upgrade] FAILED limesurvey 6.16.1 -> 7.10.0: gave up after 2 attempts"
   assert_eq "no attempt ran at the third start" "0" "$(grep -c '\[clouve-upgrade\] upgrade: limesurvey 6.16.1 -> 7.10.0, attempt' <<< "$log")"
@@ -1067,7 +1088,7 @@ if wants kills-random; then
   assert_eq "after two kills: the state says failed" "failed" "$(state_of two)"
   assert_eq "after two kills: no table was dropped and made again" "$made" "$(ls_db_made "$DB")"
   assert_eq "after two kills: the tables hold what they held before the upgrade" "$before" "$(site_sum "$DB")"
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 9. a code volume that fills up, on a real small filesystem -----------------------------------------------------
@@ -1076,7 +1097,7 @@ if wants full-volume; then
   after_full() {
     local label="$1" rc=0 log
     ls_wait_apache "$APP" 600 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "$label: the container comes up on the old version" "0" "$rc"
     [ "$rc" -eq 0 ] || printf '%s\n' "$log" | tail -n 20 | sed 's/^/       | /'
     check_old_site "$label" 6.16.1
@@ -1090,10 +1111,10 @@ if wants full-volume; then
   small_case full 6.16.1
   FULL_SUM="$(site_sum "$DB")"; FULL_MADE="$(ls_db_made "$DB")"
   eat_inodes 20000
-  echo "       the volume has $(free_inodes) free inodes and $(free_mb) MB free. The new code is $(docker run --rm --network none --entrypoint sh "$NEW_IMAGE" -c 'find /clouve/limesurvey/package | wc -l') files and folders"
+  echo "       the volume has $(free_inodes) free inodes and $(free_mb) MB free. The new code is $(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none --entrypoint sh "$NEW_IMAGE" -c 'find /clouve/limesurvey/package | wc -l') files and folders"
   start_new full
   after_full "too few inodes"
-  log="$(docker logs "$APP" 2>&1)"
+  whole_log "$APP"; log="$DOCKER_LOG"
   assert_contains "the log says how many inodes are free and how many are needed" "$log" "free inodes and the upgrade needs about"
   assert_contains "the upgrade was skipped at this start" "$log" "[clouve-upgrade] skipped: "
   assert_eq "no backup folder was made, and no upgrade-failed" "0 0" "$(clouve_count full 'upgrade-*-to-*') $(clouve_count full upgrade-failed)"
@@ -1108,7 +1129,7 @@ if wants full-volume; then
     echo "       filled during the pause: $(free_inodes) free inodes"
     end_pause
     after_full "inodes gone during the copy"
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_contains "the copy failed" "$log" "FAILED limesurvey 6.16.1 -> 7.10.0: the copy of the new code failed"
     assert_contains "the old code went back by renames" "$log" "[clouve-upgrade] restore: LimeSurvey 6.16.1 is back"
     assert_contains "and the database was left alone" "$log" "the database was not changed by the upgrade, so it stays as it is"
@@ -1124,7 +1145,7 @@ if wants full-volume; then
   assert_eq "the container comes up" "0" "$rc"
   check_new_site "after the inodes came back"
   assert_eq "clouve/upgrade-skipped is gone" "0" "$(clouve_count full upgrade-skipped)"
-  docker rm -f -v "$APP" "$DB" "$HOLD" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" "$HOLD" >/dev/null 2>&1
   docker volume rm -f "${PREFIX}full-html" >/dev/null 2>&1
 
   echo
@@ -1136,13 +1157,13 @@ if wants full-volume; then
     echo "       filled during the pause: $(free_mb) MB free"
     end_pause
     after_full "space gone during the copy"
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_contains "the copy failed" "$log" "FAILED limesurvey 6.16.1 -> 7.10.0: the copy of the new code failed"
     assert_contains "the old code went back by renames" "$log" "[clouve-upgrade] restore: LimeSurvey 6.16.1 is back"
     assert_eq "the web root holds LimeSurvey 6.16.1 only" "6.16.1 640" "$(ls_code_version "$APP")"
     assert_contains "the second try was skipped, with the reason in clouve/upgrade-skipped" "$(clouve_file full upgrade-skipped)" "MB free"
   fi
-  docker rm -f -v "$APP" "$DB" "$HOLD" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" "$HOLD" >/dev/null 2>&1
   docker volume rm -f "${PREFIX}full-html" >/dev/null 2>&1
 
   echo
@@ -1156,7 +1177,7 @@ if wants full-volume; then
     echo "       filled during the pause: $(hold "df -Pk /html | awk 'NR == 2 {print \$4}'") KB free"
     end_pause
     rc=0; ls_wait_apache "$APP" 600 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "the container comes up on the old version" "0" "$rc"
     [ "$rc" -eq 0 ] || printf '%s\n' "$log" | tail -n 20 | sed 's/^/       | /'
     assert_contains "the update failed" "$log" "console.php updatedb ended with status 1"
@@ -1177,7 +1198,7 @@ if wants full-volume; then
     rc=0; ls_wait_hold "$APP" 300 || rc=$?
     assert_eq "the start waits for repair" "0" "$rc"
     ls_assert_hold "no room for the restore's state" "$APP"
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_contains "the log says the restore was not started" "$log" "so the restore was not started"
     assert_eq "the database is exactly as the failed update left it: nothing was dropped, nothing loaded" "$at_pause" \
       "$(ls_db_sum "$DB") / $(ls_db_made "$DB") / version $(ls_db_version "$DB")"
@@ -1187,13 +1208,13 @@ if wants full-volume; then
     give_back
     start_new full
     rc=0; ls_wait_apache "$APP" 600 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "with space again, the next start comes up" "0" "$rc"
     assert_contains "it loaded the dump" "$log" "[clouve-upgrade] restore: the database is as it was before the upgrade (loaded from the dump)"
     check_old_site "after the space came back" 6.16.1
     assert_eq "after the space came back: the tables hold what they held before the upgrade" "$FULL_SUM" "$(site_sum "$DB")"
   fi
-  docker rm -f -v "$APP" "$DB" "$HOLD" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" "$HOLD" >/dev/null 2>&1
   docker volume rm -f "${PREFIX}full-html" >/dev/null 2>&1
 
   echo
@@ -1207,14 +1228,14 @@ if wants full-volume; then
     rc=0; ls_wait_hold "$APP" 300 || rc=$?
     assert_eq "the start waits for repair" "0" "$rc"
     ls_assert_hold "the upgrade is complete but can't be recorded" "$APP"
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_contains "the log says the upgrade is complete and only its state is missing" "$log" "The upgrade itself is complete"
     assert_lacks "it never said done" "$log" "[clouve-upgrade] done: "
     assert_eq "the state still says upgrade" "upgrade" "$(state_of full)"
     give_back
     start_new full
     rc=0; ls_wait_apache "$APP" 600 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "with space again, the next start comes up" "0" "$rc"
     assert_contains "it finished the upgrade off" "$log" "the database update had finished: finishing it off"
     assert_lacks "and restored nothing" "$log" "[clouve-upgrade] restore: "
@@ -1222,7 +1243,7 @@ if wants full-volume; then
     assert_eq "after the state could be written: no table was dropped and made again" "$made" "$(ls_db_made "$DB")"
     assert_eq "after the state could be written: the state says done" "done" "$(state_of full)"
   fi
-  docker rm -f -v "$APP" "$DB" "$HOLD" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" "$HOLD" >/dev/null 2>&1
   docker volume rm -f "${PREFIX}full-html" >/dev/null 2>&1
 fi
 
@@ -1248,7 +1269,7 @@ if wants stuck-state; then
     LS_BUILT+=("$next")
     START_IMAGE="$next" start_new stuck
     rc=0; ls_wait_apache "$APP" 600 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "the image with LimeSurvey 7.10.1 comes up" "0" "$rc"
     [ "$rc" -eq 0 ] || printf '%s\n' "$log" | tail -n 20 | sed 's/^/       | /'
     assert_contains "it found the earlier upgrade complete" "$log" "the database update had finished: finishing it off"
@@ -1262,7 +1283,7 @@ if wants stuck-state; then
   else
     fail "an image with LimeSurvey 7.10.1 could be made from the new image"
   fi
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 11. a stop request during the upgrade ---------------------------------------------------------------------------
@@ -1274,7 +1295,7 @@ if wants stop; then
     t0=$(date +%s)
     docker stop -t 60 "$APP" >/dev/null 2>&1
     took=$(( $(date +%s) - t0 ))
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     if [ "$took" -le 15 ]; then pass "docker stop ended the container in $took s (it may wait 60)"; else fail "docker stop ended the container in $took s (it may wait 60)"; fi
     assert_eq "the container ended with status 0, not with a kill's 137" "0" "$(docker inspect --format '{{.State.ExitCode}}' "$APP")"
     assert_contains "the upgrade said that it stopped" "$log" "[clouve-upgrade] stopped: the container was asked to stop"
@@ -1285,12 +1306,13 @@ if wants stop; then
   echo "The container is asked to stop while the database update runs"
   start_new stop -e CLV_LS_TEST_PAUSE=updatedb:20
   if ls_wait_log "$APP" "test pause at updatedb" 600; then
-    assert_contains "this start is attempt 1 again" "$(docker logs "$APP" 2>&1)" "attempt 1 of 2"
+    whole_log "$APP"
+    assert_contains "this start is attempt 1 again" "$DOCKER_LOG" "attempt 1 of 2"
     sleep 2
     t0=$(date +%s)
     docker stop -t 120 "$APP" >/dev/null 2>&1
     took=$(( $(date +%s) - t0 ))
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     if [ "$took" -ge 10 ] && [ "$took" -le 90 ]; then pass "docker stop waited for the database update ($took s; the update was made to last 20 s)"; else
       fail "docker stop waited for the database update ($took s; the update was made to last 20 s)"; fi
     assert_eq "the container ended with status 0" "0" "$(docker inspect --format '{{.State.ExitCode}}' "$APP")"
@@ -1300,7 +1322,7 @@ if wants stop; then
     assert_eq "the stopped attempt is not counted" "0" "$(clouve_count stop upgrade-attempts)"
     start_new stop
     rc=0; ls_wait_apache "$APP" 600 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "the next start comes up" "0" "$rc"
     assert_contains "it finished the upgrade off, with no restore" "$log" "the database update had finished: finishing it off"
     assert_lacks "it loaded nothing" "$log" "[clouve-upgrade] restore: "
@@ -1310,7 +1332,7 @@ if wants stop; then
     fail "the upgrade reaches the pause inside the database update"
     docker logs --tail 15 "$APP" 2>&1 | sed 's/^/       | /'
   fi
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 12. a state folder that is not root's ---------------------------------------------------------------------------
@@ -1320,7 +1342,7 @@ if wants untrusted-state; then
   # drops nothing by itself. Its first line is a client command that makes a file in the container's /tmp, and
   # then it makes one table, so a load would show either way.
   plant() {
-    docker run --rm --network none -u www-data -v "${PREFIX}$1-html:/v" --entrypoint bash "$NEW_IMAGE" -c '
+    docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -u www-data -v "${PREFIX}$1-html:/v" --entrypoint bash "$NEW_IMAGE" -c '
       cd /v && mv clouve clouve.real && mkdir clouve && d=clouve/upgrade-6.16.1-to-7.10.0 && mkdir "$d" &&
       printf "phase=restore\nrstep=removing-new\nfrom=6.16.1\nfrom_db=640\nto=7.10.0\nto_db=718\n" > "$d/state" &&
       echo "since=planted" > "$d/db-touched" &&
@@ -1343,7 +1365,7 @@ if wants untrusted-state; then
   out="$(plant plant)" || { fail "www-data could plant its folder (the web root is its own)"; echo "       $out"; }
   start_new plant
   rc=0; ls_wait_apache "$APP" 600 || rc=$?
-  log="$(docker logs "$APP" 2>&1)"
+  whole_log "$APP"; log="$DOCKER_LOG"
   assert_eq "the next start comes up: the code and the database agree" "0" "$rc"
   assert_contains "the log says the folder was not root's and where it went" "$log" "was not a folder of root's, so nothing in it was read or used. It is now /var/www/html/clouve.untrusted-"
   assert_lacks "the planted state was not acted on" "$log" "[clouve-upgrade] restore"
@@ -1358,7 +1380,7 @@ if wants untrusted-state; then
     "$(vol_run "${PREFIX}plant-html" 'd=$(ls -d /v/clouve.untrusted-*) && echo "$(stat -c %u "$d") $(head -n 1 "$d"/upgrade-*/state)"')"
   assert_eq "the real folder, which www-data had renamed, was left alone" "done" \
     "$(vol_run "${PREFIX}plant-html" "sed -n 's/^phase=//p' /v/clouve.real/upgrade-*/state")"
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 
   echo
   echo "The same while an upgrade is under way: the site is between two versions, and its backup is not trusted"
@@ -1372,7 +1394,7 @@ if wants untrusted-state; then
     rc=0; ls_wait_hold "$APP" 300 || rc=$?
     assert_eq "the start waits for repair instead of starting a site without its state" "0" "$rc"
     ls_assert_hold "between two versions" "$APP"
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_contains "the FAILED line names the folder that was moved aside, says to keep it, and that PHP code could have written it" "$log" \
       "If it holds an upgrade's backup, keep it: it may be the way back. PHP code could have written all of it, so trust it only as far as you trust the site."
     assert_lacks "the planted state was not acted on" "$log" "[clouve-upgrade] restore"
@@ -1395,7 +1417,7 @@ if wants untrusted-state; then
       chown -R 0:0 "$d" && chmod -R go= "$d" && mv -T "$d" clouve' >/dev/null
     start_new plant
     rc=0; ls_wait_hold "$APP" 300 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_contains "the next start runs the adopted folder's restore" "$log" "[clouve-upgrade] restore: putting LimeSurvey 6.16.1 back"
     assert_eq "the dump's client command ran nowhere: no file in /tmp" "absent" \
       "$(docker exec "$APP" sh -c '[ -e /tmp/clv-planted-ran ] && echo "made by $(stat -c %U /tmp/clv-planted-ran)" || echo absent')"
@@ -1404,7 +1426,7 @@ if wants untrusted-state; then
       "$(ls_db_sum "$DB") / $(ls_db_made "$DB") / $(ls_sql "$DB" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'limesurvey' AND table_name = 'planted_by_www_data'")"
     assert_eq "and the start waits for repair" "0" "$rc"
   fi
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 13. the README's runbook, as written ----------------------------------------------------------------------------
@@ -1416,7 +1438,7 @@ if wants runbook; then
     BOOK_SUM="$(site_sum "$DB")"
     pause_at book upgrade-updatedb || return 1
     docker kill "$APP" >/dev/null 2>&1
-    docker run --rm --network none -v "${PREFIX}book-html:/v" -v "$WORK:/out" "$SHAPER" sh -c \
+    docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "${PREFIX}book-html:/v" -v "$WORK:/out" "$SHAPER" sh -c \
       'f=$(ls /v/clouve/upgrade-*/db.sql.gz) && cp "$f" /out/before-upgrade.sql.gz && chmod 644 /out/before-upgrade.sql.gz &&
        head -c 2000 "$f" > "$f.cut" && cat "$f.cut" > "$f" && rm "$f.cut"' >/dev/null
     # The update is made to look cut off halfway.
@@ -1424,7 +1446,8 @@ if wants runbook; then
     start_new book
     rc=0; ls_wait_hold "$APP" 300 || rc=$?
     assert_eq "$1: the start waits for repair" "0" "$rc"
-    assert_contains "$1: because the dump is not the one that was stamped" "$(docker logs "$APP" 2>&1)" "is not the backup that was stamped complete"
+    whole_log "$APP"
+    assert_contains "$1: because the dump is not the one that was stamped" "$DOCKER_LOG" "is not the backup that was stamped complete"
     docker cp "$WORK/before-upgrade.sql.gz" "$APP:/root/before-upgrade.sql.gz" >/dev/null
   }
   block="$(readme_block '### A damaged dump')"
@@ -1440,7 +1463,7 @@ if wants runbook; then
     assert_eq "the README's block runs in the waiting container and prints the old database version" "640" "$(tail -n 1 <<< "$out")"
     docker restart -t 30 "$APP" >/dev/null
     rc=0; ls_wait_apache "$APP" 600 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "after the restart the container comes up" "0" "$rc"
     [ "$rc" -eq 0 ] || printf '%s\n' "$log" | tail -n 15 | sed 's/^/       | /'
     assert_contains "the image put the old code back itself" "$log" "[clouve-upgrade] restore: LimeSurvey 6.16.1 is back"
@@ -1457,7 +1480,7 @@ if wants runbook; then
     docker restart -t 30 "$APP" >/dev/null
     rc=0; ls_wait_log "$APP" "gave up after 2 attempts" 600 || rc=$?
     ls_wait_apache "$APP" 600 || rc=$?
-    log="$(docker logs "$APP" 2>&1)"
+    whole_log "$APP"; log="$DOCKER_LOG"
     assert_eq "after the restart the old version comes up" "0" "$rc"
     [ "$rc" -eq 0 ] || printf '%s\n' "$log" | tail -n 15 | sed 's/^/       | /'
     check_old_site "after the way back" 6.16.1
@@ -1469,10 +1492,11 @@ if wants runbook; then
     assert_eq "after the way back: the state says failed" "failed" "$(state_of book)"
     docker restart -t 30 "$APP" >/dev/null
     rc=0; ls_wait_apache "$APP" 300 || rc=$?
-    assert_eq "another restart stays on the old version" "0 1" "$rc $(docker logs "$APP" 2>&1 | grep -c '\[clouve-upgrade\] not upgrading: ')"
+    whole_log "$APP"
+    assert_eq "another restart stays on the old version" "0 1" "$rc $(grep -c '\[clouve-upgrade\] not upgrading: ' <<< "$DOCKER_LOG")"
     assert_eq "and the code is still LimeSurvey 6.16.1" "6.16.1 640" "$(ls_code_version "$APP")"
   fi
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 
   echo
   echo "The runbook's steps for a damaged dump, with the attempt counter filled: the old version stays"
@@ -1488,7 +1512,7 @@ if wants runbook; then
     assert_eq "kept on the old version: the tables hold what they held before the upgrade" "$BOOK_SUM" "$(site_sum "$DB")"
     assert_contains "clouve/upgrade-failed has the reason that was given" "$(clouve_file book upgrade-failed)" "reason=kept on the old version by hand"
   fi
-  docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+  stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
 fi
 
 # --- 2. the upgrade from 6.17.18, at full speed ---------------------------------------------------------------------
@@ -1506,7 +1530,7 @@ if wants upgrade-6.17; then
     start_new up17
     rc=0; ls_wait_apache "$APP" 600 || rc=$?
     if [ "$rc" -eq 0 ]; then
-      log="$(docker logs "$APP" 2>&1)"
+      whole_log "$APP"; log="$DOCKER_LOG"
       pass "the upgraded site comes up"
       echo "       $(grep -m1 '\[clouve-upgrade\] done: ' <<< "$log")"
       check_new_site "from 6.17.18"
@@ -1521,7 +1545,7 @@ if wants upgrade-6.17; then
       fail "the upgraded site comes up"
       docker logs --tail 30 "$APP" 2>&1 | sed 's/^/       | /'
     fi
-    docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
+    stream_check "$APP" "${OLD_IMAGE[@]}"; docker rm -f -v "$APP" "$DB" >/dev/null 2>&1
   fi
 fi
 

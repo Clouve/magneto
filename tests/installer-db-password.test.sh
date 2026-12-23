@@ -139,23 +139,38 @@ for app in gibbon moodle; do
 done
 
 echo "moodle: the first install passes no password on a command line"
-# install.sh runs upgrade.sh, then php with install.php's options. The fake php records its arguments; the image's
-# real php is exercised by tests/app-ops-password.test.sh.
+# install.sh runs upgrade.sh, then php with install.php's options. From 5.0.3 it reads the admin's password and the
+# database's on its stdin, as the entrypoint writes them (release 5.0.3, the design's section 1), and php gets them on
+# its stdin; its www-data helper passes php none of its environment's other names, so the fake php writes to paths
+# fixed in it. It records its arguments and its stdin, and the fake upgrade.sh records its stdin, which must be
+# empty: what install.sh doesn't read first goes to the first step that reads it. The image's real php is exercised by
+# tests/admin-password.test.sh and tests/app-ops-password.test.sh.
 mkdir -p "$WORK/moodle-pkg" "$WORK/moodle-install/admin/cli" "$WORK/moodledata"
-printf '#!/bin/sh\nexit 0\n' > "$WORK/moodle-pkg/upgrade.sh"
-printf '#!/bin/bash\nprintf "%%s\\n" "php $*" >> "$FAKE/tools"\nexit 0\n' > "$WORK/bin/php"
+printf '#!/bin/sh\ncat > %q\nexit 0\n' "$WORK/upgrade-stdin" > "$WORK/moodle-pkg/upgrade.sh"
+printf '#!/bin/bash\nprintf "%%s\\n" "php $*" >> %q\ncat > %q\nexit 0\n' "$WORK/tools" "$WORK/php-stdin" > "$WORK/bin/php"
 printf '#!/bin/sh\nexit 0\n' > "$WORK/bin/chown"
 chmod +x "$WORK/moodle-pkg/upgrade.sh" "$WORK/bin/php" "$WORK/bin/chown"
 : > "$WORK/tools"
 ADMIN_PW="admin-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
-out="$(env -i PATH="$WORK/bin:/usr/bin:/bin" FAKE="$WORK" MOODLE_PACKAGE_INSTALLER="$WORK/moodle-pkg" \
-  MOODLE_INSTALL_PATH="$WORK/moodle-install" MOODLEDATA_PATH="$WORK/moodledata" DB_HOST=db DB_NAME=moodle \
-  DB_USER=moodle DB_PASSWORD="$PW" MOODLE_PASSWORD="$ADMIN_PW" \
-  bash "$REPO_DIR/apps/moodle/image/installer/install.sh" 2>&1 < /dev/null)"
+moodle_install() {
+  env -i PATH="$WORK/bin:/usr/bin:/bin" MOODLE_PACKAGE_INSTALLER="$WORK/moodle-pkg" \
+    MOODLE_INSTALL_PATH="$WORK/moodle-install" MOODLEDATA_PATH="$WORK/moodledata" DB_HOST=db DB_NAME=moodle \
+    DB_USER=moodle bash "$REPO_DIR/apps/moodle/image/installer/install.sh" 2>&1
+}
+out="$(printf '%s\n%s\n' "$ADMIN_PW" "$PW" | moodle_install)"
 assert_eq "php ran once" "1" "$(grep -c '^php ' "$WORK/tools")"
 assert_eq "its command line holds neither the database password nor the admin's" "0" \
   "$(grep -cF -e "$PW" -e "$ADMIN_PW" "$WORK/tools")"
+assert_eq "it got both on its stdin, the admin's first" "$ADMIN_PW|$PW" \
+  "$(paste -sd '|' "$WORK/php-stdin" 2>/dev/null)"
+assert_eq "and upgrade.sh, before it, got nothing on its stdin" "0" "$(wc -c < "$WORK/upgrade-stdin")"
 assert_eq "nor does the output" "0" "$(grep -cF -e "$PW" -e "$ADMIN_PW" <<< "$out")"
+: > "$WORK/tools"
+out="$(moodle_install < /dev/null)"
+rc=$?
+assert_eq "with no admin's password on its stdin it stops, and runs no php (there is no default password)" "1 0" \
+  "$rc $(grep -c '^php ' "$WORK/tools")"
+assert_eq "with one line that names MOODLE_PASSWORD" "1" "$(grep -c 'MOODLE_PASSWORD is not set' <<< "$out")"
 
 echo "No image script passes a password as an argument"
 # Every shell script in the three apps' images, read as logical lines (a line ending in \ joined with the next, a line

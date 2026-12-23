@@ -77,6 +77,7 @@ RUN apt-get update && apt-get -y upgrade && apt-get install -y --no-install-reco
     wget \
     openssh-server \
     sudo \
+    tini \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/ssh/ssh_host_*
 
@@ -113,6 +114,9 @@ COPY --chown=root:root installer/SuiteCRMIntegration /clouve/limesurvey/package/
 # The installer: the entrypoint and its parts, the stand-in for the health check, the plugin and demo scripts, the
 # clouve-ops sshd files and the Apache drop-in.
 COPY installer /clouve/limesurvey/installer
+# The signal lines (D503-570): this image ships installer/clouve-signal.sh, so it carries the label thermo's first-party
+# rule reads (D503-666; tests/install-gate-lib.test.sh checks it in every Dockerfile whose image ships the file).
+LABEL io.clouve.signal=1
 
 # The persona that the Magneto Agent pulls over clouve-ops SSH. The folder name (context/limesurvey/) tells the agent
 # whose persona it is.

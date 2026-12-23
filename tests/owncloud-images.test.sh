@@ -22,7 +22,9 @@
 #   - exits 1, names the context and prints no list when a context's
 #     workloads or pods can't be read;
 #   - prints nothing but those references and digests;
-#   - exits 2 with no context.
+#   - exits 2 with no context, or with one that is empty or starts with -,
+#     and -h or --help, alone, prints the usage (0); neither calls kubectl
+#     or docker (D503-1306).
 #
 # Usage: bash tests/owncloud-images.test.sh
 # ============================================================================
@@ -207,6 +209,17 @@ assert_eq "... and nothing on stdout" "" "$OUT"
 echo "Usage"
 list
 assert_eq "no context: exit 2" 2 "$RC"
+for h in --help -h; do
+  list "$h"
+  assert_eq "$h: exit 0, no kubectl or docker call" "0|" "$RC|$CALLS_TXT"
+  has "$h: prints the usage line" "$OUT" "Usage: bash tests/owncloud-images.sh <kube context>..."
+done
+for a in --bogus -x ""; do
+  list prod "$a"
+  assert_eq "a context '$a' after prod: exit 2, no call, nothing listed" "2||" "$RC|$CALLS_TXT|$OUT"
+done
+list --help prod
+assert_eq "--help with a context: exit 2, no call" "2|" "$RC|$CALLS_TXT"
 
 echo
 if [ "$FAILED" -eq 0 ]; then

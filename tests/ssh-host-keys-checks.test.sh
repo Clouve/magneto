@@ -50,7 +50,8 @@ mkdir -p "$WORK/bin"
 
 # The fake docker. It answers from the files in $FAKE_DOCKER:
 #   ls-<image>   what `ls -A /etc/ssh` prints in the image (without the file, that run fails as docker does)
-#   keys-<name>  the `ssh-keygen -lf` lines of the container named <name>
+#   keys-<name>  the `ssh-keygen -lf` lines of the container named <name>, without the run's PID, which the test puts
+#                in every name (ssh-keys-t-<pid>-odoo-1 is keys-ssh-keys-t-odoo-1; D503-149)
 # and records each call in $FAKE_DOCKER/calls.
 cat > "$WORK/bin/docker" <<'EOF'
 #!/bin/bash
@@ -80,7 +81,7 @@ case "$1" in
     ;;
   exec)
     [ "$3" = bash ] && exit 0    # the port check: sshd listens
-    cat "$FAKE_DOCKER/keys-$2"
+    cat "$FAKE_DOCKER/keys-$(sed -E 's/^ssh-keys-t-[0-9]+-/ssh-keys-t-/' <<< "$2")"
     ;;
   *) echo "fake docker: unexpected call: $*" >&2; exit 1 ;;
 esac
@@ -212,7 +213,7 @@ OUT="$(PATH="$WORK/bin:$PATH" FAKE_DOCKER="$CASE" bash "$KEYS_TEST" --image ai-s
 RC=$?
 OUT="$(printf '%s\n' "$OUT" | sed 's/\x1b\[[0-9;]*m//g')"
 expect "it passes" 0 "  PASS a second container from the same image has different keys"
-starts="$(grep -E '^run -d .*ssh-keys-t-ai-studio-' "$CASE/calls")"
+starts="$(grep -E '^run -d .*ssh-keys-t-[0-9]+-ai-studio-' "$CASE/calls")"
 if [ "$(grep -c . <<< "$starts")" = 2 ] && ! grep -q -- '--entrypoint' <<< "$starts"; then
   pass "both containers start with no --entrypoint"
 else

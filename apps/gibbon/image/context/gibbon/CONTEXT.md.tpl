@@ -150,6 +150,18 @@ session — the safety gates documented in the skill's `SKILL.md`.
    running commands over SSH as when you're running them locally.
    Specifically: never `apachectl stop` / `mysqld kill` / drop schema /
    `rm -rf` inside those containers without an explicit user ack.
+10. **A stopped site leaves a note: read it first, and never remove
+    it.** When Apache isn't serving and `sudo cat
+    /var/www/html/.clouve-state/needs-attention` (in the gibbon
+    container, over `clouve-ops`) shows a note, the site is stopped, not
+    starting. Tell the owner the note's reason. Never remove the note or
+    `/var/www/html/.clouve-state/installed`, and never empty a volume:
+    Clouve support repairs the site, or restores it from a backup when
+    the repair can't. While Gibbon is stopped or its first install runs, a
+    stand-in page answers on port 80 with the header
+    `X-Clouve-Standin: gibbon`, titled "Gibbon needs Clouve support" or
+    "Gibbon is being set up", and
+    `~/.claude/skills/gibbon/scripts/verify-health.sh` says which.
 
 ### Skill Maintenance — Keep the Gibbon Skill Current
 

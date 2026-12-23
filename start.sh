@@ -8,6 +8,8 @@
 #   2. From parent directory with path: ./start.sh <relative-path> [--cleanup] [--docker-volumes]
 #   3. From app/bundle directory: ../start.sh [--cleanup] [--docker-volumes]
 #   4. From app/bundle directory: ../../start.sh [--cleanup] [--docker-volumes]
+#   -h or --help, alone, prints this. Any other argument it doesn't take, or a second app or bundle, is
+#   refused with status 2 before Compose runs (D503-1306).
 #
 # New volumes start the way a cluster gives them to a new install: an empty
 # disk with a top folder of root's and lost+found in it, and none of the
@@ -24,6 +26,27 @@
 #   cd bundles/education-kit && ../../start.sh --cleanup  # Clean start from bundle
 
 set -e
+
+refuse_argument() {
+    echo "✗ start.sh doesn't take $1 there. Nothing was changed." >&2
+    echo "Usage: $0 [app-or-bundle-name] [--cleanup] [--docker-volumes] ($0 --help says more)" >&2
+    exit 2
+}
+case "$#:${1:-}" in
+    1:-h | 1:--help)
+        awk 'NR > 1 && /^#/ { s = 1; sub(/^# ?/, ""); print; next } s { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+esac
+arg_at=0
+for arg in "$@"; do
+    arg_at=$((arg_at + 1))
+    case "$arg" in
+        --cleanup | --docker-volumes) ;;
+        -*) refuse_argument "$arg" ;;
+        *) [ "$arg_at" -eq 1 ] || refuse_argument "$arg" ;;
+    esac
+done
 
 # ============================================================================
 # Determine working directory
@@ -120,9 +143,7 @@ for arg in "$@"; do
             DOCKER_VOLUMES=true
             ;;
         *)
-            echo "Unknown argument: $arg"
-            echo "Usage: $0 [app-or-bundle-name] [--cleanup] [--docker-volumes]"
-            exit 1
+            refuse_argument "$arg"
             ;;
     esac
 done
@@ -212,8 +233,9 @@ if clv_compose up -d; then
     echo "Access Information"
     echo "=========================================="
     
-    # Check for common ports and display URLs
-    PORTS=$(clv_compose ps --format json 2>/dev/null | grep -o '"PublishedPort":[0-9]*' | cut -d: -f2 | sort -u || clv_compose port 2>/dev/null | grep -o '0.0.0.0:[0-9]*' | cut -d: -f2 | sort -u || echo "")
+    # Check for common ports and display URLs. Compose lists a port the app exposes but doesn't publish with
+    # "PublishedPort":0, which is no address.
+    PORTS=$(clv_compose ps --format json 2>/dev/null | grep -o '"PublishedPort":[0-9]*' | cut -d: -f2 | grep -vx '0' | sort -un)
     
     if [ -n "$PORTS" ]; then
         for port in $PORTS; do

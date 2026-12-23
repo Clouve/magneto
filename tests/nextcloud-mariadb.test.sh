@@ -35,7 +35,7 @@
 #
 # Needs Docker. The build pulls mariadb:12.3 and runs apt-get against the
 # Ubuntu mirrors, like the other apps' database images. Every container the
-# test starts is named nc-t1-*. The containers, their volumes and the image are
+# test starts is named nc-t1-<pid>-*. The containers, their volumes and the image are
 # removed when it exits.
 #
 # Usage: bash tests/nextcloud-mariadb.test.sh
@@ -46,8 +46,8 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 IMAGE_DIR="$REPO_DIR/apps/nextcloud/image/mariadb"
-IMAGE="clouve-test/nextcloud-mariadb:test"
-PREFIX="nc-t1-"    # every container this test starts begins with this
+IMAGE="clouve-test/nextcloud-mariadb:test-$$"
+PREFIX="nc-t1-$$-"    # every container this test starts begins with this
 MEMORY_CNF="/etc/mysql/conf.d/zz-clouve-memory.cnf"
 WAIT_SECONDS=120
 
@@ -82,7 +82,7 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   exit 2
 fi
 
-# Removes the containers named nc-t1-* (and their volumes), nothing else.
+# Removes the containers named nc-t1-<pid>-* (and their volumes), nothing else.
 remove_test_containers() {
   local name
   while IFS= read -r name; do
@@ -119,7 +119,7 @@ else
 fi
 
 # --- start the three databases ------------------------------------------------
-# start_db <name> [docker run options...]: starts nc-t1-<name>.
+# start_db <name> [docker run options...]: starts nc-t1-<pid>-<name>.
 start_db() {
   local name="$1"
   shift
@@ -225,7 +225,7 @@ for name in 512m 2g none; do
   fi
 done
 
-# sql <name> <statement>: runs it as root inside nc-t1-<name> and prints the value it returns.
+# sql <name> <statement>: runs it as root inside nc-t1-<pid>-<name> and prints the value it returns.
 sql() { docker exec "$PREFIX$1" mariadb -uroot -prootpw -N -e "$2" 2>&1; }
 
 # expect_var <variable> <value>: every container reports this value for the global variable.
@@ -278,6 +278,7 @@ expect_sshd_listening() {
 
 # expect_log_contains <name> <text>: the container's log (stdout and stderr) holds this text.
 expect_log_contains() {
+  # docker logs: for a line that must be there; a missing one fails
   assert_contains "$1: log says '$2'" "$(docker logs "$PREFIX$1" 2>&1)" "$2"
 }
 
@@ -290,7 +291,7 @@ expect_clouve_ops_sudoers() {
 }
 
 # ssh_as_clouve_ops <name> <password> <command>: runs the command as clouve-ops
-# over SSH to 127.0.0.1 inside nc-t1-<name> and prints what it prints, or
+# over SSH to 127.0.0.1 inside nc-t1-<pid>-<name> and prints what it prints, or
 # nothing when the login fails. The image has ssh but not sshpass, so an
 # askpass script hands ssh the password, which it reads from its environment.
 ssh_as_clouve_ops() {

@@ -1,0 +1,9 @@
+# SuiteCRM's own files that the image replaces with the fixed copy under legacy-fixes/, one per line: the SHA-256 of
+# SuiteCRM's file the fix was made from, two spaces, and the file's path in SuiteCRM's tree. The build checks each
+# against the package (patch-vendor.php), and every start of a site on the image's version puts the copy in place
+# of a file that has that SHA-256 (legacy-fixes.sh). A new SuiteCRM fails the build until each fix is made again.
+#   ModuleService.php: lists and their page counts get the row access clause, a list needs the list right
+#     (D503-167), and the LimeSurvey link's user creates leads and cases and nothing else (D503-6).
+#   RelationshipService.php: the LimeSurvey link's user reads, makes and removes no relationship (D503-6).
+78d10d3726f6d2a945a2c7ce7853ead4eb9efccdb4a4c01c49f3abaab17adc79  public/legacy/Api/V8/Service/ModuleService.php
+accfbbaf07a3743ca428de149c53f22ce1afabba86fc26cfa44768bf8b2c0919  public/legacy/Api/V8/Service/RelationshipService.php

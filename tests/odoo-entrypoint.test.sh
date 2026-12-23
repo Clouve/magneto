@@ -246,7 +246,9 @@ done
 
 missing=""
 while IFS= read -r file; do
-  grep -qE "^COPY installer/$file /clouve/odoo/installer/" "$DOCKERFILE" || missing="$missing $file"
+  # One COPY may name several installer files before the folder they go to.
+  grep -qE "^COPY( installer/[A-Za-z0-9_.-]+)* installer/${file//./\\.}( installer/[A-Za-z0-9_.-]+)* /clouve/odoo/installer/\$" \
+    "$DOCKERFILE" || missing="$missing $file"
 done < <(grep -hoE '^[[:space:]]*(\.|source)[[:space:]]+/clouve/odoo/installer/[A-Za-z0-9_.-]+' "$ENTRYPOINT" "$INSTALL" \
   | sed 's#.*/##' | sort -u)
 sourced="$(grep -hE '^[[:space:]]*(\.|source)[[:space:]]+/clouve/odoo/installer/' "$ENTRYPOINT" "$INSTALL" | grep -c . || true)"

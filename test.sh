@@ -20,6 +20,10 @@
 #   --docker-volumes  Optional, anywhere. New volumes get Docker's copy of the
 #               image's folder instead of starting like new cluster disks
 #               (lib/new-disk-volumes.sh), which a cluster never does.
+#   -h, --help  Anywhere: print the usage and stop (status 0). Any other option, more
+#               than four arguments, a domain that isn't a host name or a port that
+#               isn't a number from 1 to 65535 is refused with status 2 before Compose
+#               or docker runs (D503-1301).
 #
 # Examples:
 #   ./test.sh apps/limesurvey
@@ -46,6 +50,11 @@ NC='\033[0m' # No Color
 DEFAULT_DOMAIN_1="t1.test.clv"
 DEFAULT_DOMAIN_2="t2.test.clv"
 DEFAULT_PORT="8080"
+# The first start installs the app and must finish before the URL changes: stopped part way, an install leaves a site
+# whose next start has nothing to compare (Moodle then says "No previous URL found in database"). So that start may
+# take as long as the longest start any app's manifest allows (x-clouve-healthcheck: initialDelay + failureThreshold x
+# interval, 510 s for Moodle, Gibbon and Nextcloud), with some to spare, and the test stops when it never answers.
+FIRST_START_WAIT=600
 
 # Global variables (will be set from arguments or defaults)
 TEST_DOMAIN_1=""
@@ -201,22 +210,30 @@ get_main_container_name() {
         [ -z "$container_name" ] && continue
 
         # Check if container exists and get its port mappings
-        # Format: "0.0.0.0:8080->80/tcp" or ":::8080->80/tcp"
+        # Format: "127.0.0.1:8080->80/tcp", "0.0.0.0:8080->80/tcp", ":::8080->80/tcp" or "[::]:8080->80/tcp". A compose
+        # file may publish on 127.0.0.1 only: LimeSurvey's, SuiteCRM's and the Customer Kit's do.
         local ports=$(docker ps --filter "name=^${container_name}$" --format "{{.Ports}}" 2>/dev/null)
 
         if [ -n "$ports" ]; then
-            # Extract the lowest host port number from the port mappings
+            # Every host port the container is published on
             # Port format examples: "0.0.0.0:8080->80/tcp", "0.0.0.0:8080->80/tcp, 0.0.0.0:8443->443/tcp"
-            local host_port=$(echo "$ports" | grep -oE '0\.0\.0\.0:[0-9]+|:::[0-9]+' | grep -oE '[0-9]+' | sort -n | head -1)
-
-            if [ -n "$host_port" ]; then
+            local host_port
+            for host_port in $(echo "$ports" | grep -oE '(0\.0\.0\.0|127\.0\.0\.1|::|\[::\]):[0-9]+->' | grep -oE ':[0-9]+->' | grep -oE '[0-9]+' | sort -un); do
                 containers_with_ports+=("${host_port}:${container_name}")
-            fi
+            done
         fi
     done <<< "$all_containers"
 
-    # Step 3: If we found containers with ports, select the one with the lowest port number
+    # Step 3: If we found containers with ports, select the one published on the test's own port (the URL the test
+    # changes), else the one with the lowest port number
     if [ ${#containers_with_ports[@]} -gt 0 ]; then
+        local entry
+        for entry in "${containers_with_ports[@]}"; do
+            if [ -n "${TEST_PORT:-}" ] && [ "${entry%%:*}" = "$TEST_PORT" ]; then
+                echo "${entry#*:}"
+                return 0
+            fi
+        done
         # Sort by port number and get the container name with the lowest port
         local selected=$(printf '%s\n' "${containers_with_ports[@]}" | sort -n | head -1 | cut -d: -f2-)
         echo "$selected"
@@ -303,31 +320,39 @@ wait_for_container_ready() {
     return 1
 }
 
+# http_port_of: the host port of the app's web server, from `docker port` output on stdin ("80/tcp -> 0.0.0.0:8080",
+# "8069/tcp -> [::]:8080", "8080/tcp -> 127.0.0.1:8080"): the one 80/tcp is published on, else the one the compose file
+# publishes on the test's own port, $TEST_PORT (LimeSurvey's and ownCloud's 8080, Odoo's 8069). Status 1, and nothing
+# printed, when it has neither. Not the first port listed: for AI Studio that is SSH's (D503-208).
+# Use sed and awk instead of grep -P for macOS compatibility.
+http_port_of() {
+    local mappings host_port
+    mappings="$(sed -nE 's#^([0-9]+)/tcp -> .*:([0-9]+)$#\1 \2#p')"
+    host_port="$(awk '$1 == 80 { print $2; exit }' <<< "$mappings")"
+    [ -n "$host_port" ] || host_port="$(awk -v p="${TEST_PORT:-}" 'p != "" && $2 == p { print $2; exit }' <<< "$mappings")"
+    [ -n "$host_port" ] || return 1
+    echo "$host_port"
+}
+
 # Wait for application to be fully initialized by polling HTTP endpoint
 wait_for_app_ready() {
     local container_name="$1"
     local max_wait="${2:-180}"  # Default 3 minutes for apps like Moodle
     local wait_count=0
     local check_interval=5
+    local port=""
 
     print_step "Waiting for application to be fully initialized..."
 
-    # Get the port mapping for the container
-    # Use sed instead of grep -P for macOS compatibility
-    local port=$(docker port "$container_name" 2>/dev/null | grep '0.0.0.0:' | head -1 | sed -E 's/.*0.0.0.0:([0-9]+).*/\1/')
-
-    if [ -z "$port" ]; then
-        # Fallback: try to get port from docker-compose
-        port="8080"
-    fi
-
     while [ $wait_count -lt $max_wait ]; do
+        # The app's web port (http_port_of), looked up on every try: a container that restarts has none for a moment.
+        port="$(docker port "$container_name" 2>/dev/null | http_port_of)" || port=""
         # Try to make an HTTP request to the application. An image's stand-in, which answers while the app is being
         # set up or upgraded, says so in an X-Clouve-Standin header and doesn't count as the application.
-        if headers="$(curl -sf -D - -o /dev/null "http://localhost:${port}/" 2>/dev/null)" &&
+        if [ -n "$port" ] && headers="$(curl -sf -D - -o /dev/null "http://localhost:${port}/" 2>/dev/null)" &&
             ! grep -qi '^x-clouve-standin:' <<< "$headers"; then
             echo ""
-            print_success "Application is ready and responding to HTTP requests"
+            print_success "Application is ready and responding to HTTP requests on port $port"
             return 0
         fi
 
@@ -337,6 +362,9 @@ wait_for_app_ready() {
     done
 
     echo ""
+    if [ -z "$port" ]; then
+        print_error "$container_name publishes neither 80/tcp nor a port on the test's own port ($TEST_PORT), so no web port was asked"
+    fi
     print_error "Application failed to become ready after ${max_wait} seconds"
     return 1
 }
@@ -345,24 +373,48 @@ wait_for_app_ready() {
 # Log Verification
 # ============================================================================
 
+# takes_test_domain APP_PATH: the app's docker-compose.yml uses ${TEST_DOMAIN} outside a comment, so the URL test.sh
+# changes reaches the app. AI Studio's and the bundles' don't: they have no URL to change, and only their start is
+# tested (D503-208).
+takes_test_domain() {
+    grep -v '^[[:space:]]*#' "$1/docker-compose.yml" | grep -qF '${TEST_DOMAIN'
+}
+
+# url_change_line APP: the whole line APP's image logs when a start finds another URL in its environment than the one
+# the site had, as an extended regular expression, matched with the colours taken out. APP is the app's folder name.
+# Only the image's own line counts: a line every start prints, such as "Checking if MOODLE_URL has changed...", is
+# none (D503-207). Status 1 for an app that isn't here: an app that takes ${TEST_DOMAIN} needs its line here first.
+url_change_line() {
+    case "$1" in
+        gibbon | moodle | odoo) echo '^  ✓ URL has changed!$' ;;        # their installer/update-config.sh
+        owncloud) echo '^\[INFO\] URL has changed!$' ;;                   # installer/entrypoint.sh
+        wordpress) echo '^\[INFO\] WordPress URL has changed:$' ;;        # installer/entrypoint.sh
+        nextcloud) echo '^\[nextcloud\] Nextcloud URL has changed: .+ -> .+$' ;;   # installer/nextcloud-config.sh
+        limesurvey) echo '^\[limesurvey\] PUBLIC_URL has changed$' ;;    # installer/site.sh
+        suitecrm) echo "^\\[suitecrm\\] the site address in SuiteCRM's settings is now .+$" ;;   # installer/entrypoint.sh
+        *) return 1 ;;
+    esac
+}
+
 check_logs_for_url_change() {
     local container_name="$1"
     local old_url="$2"
     local new_url="$3"
+    local change_line="$4"   # url_change_line's line for this app
 
     print_step "Checking container logs for URL change detection..."
 
-    # Get recent logs (last 100 lines)
-    local logs=$(docker logs --tail 100 "$container_name" 2>&1)
+    # Get recent logs (last 100 lines), with the colours taken out
+    local logs
+    logs=$(docker logs --tail 100 "$container_name" 2>&1 | sed "s/$(printf '\033')\[[0-9;]*m//g")
 
     # Look for URL change indicators
     local found_change=false
 
-    # What each image logs when it finds another URL in its environment than the one it has: WordPress, LimeSurvey and
-    # Nextcloud say "... has changed", SuiteCRM says that the site address in its settings is now the new one.
-    if echo "$logs" | grep -q "URL has changed\|SITE_URL has changed\|PUBLIC_URL has changed\|the site address in SuiteCRM's settings is now"; then
+    # Only the image's own line for a change it found counts, matched whole (url_change_line).
+    if [ -n "$change_line" ] && grep -qE "$change_line" <<< "$logs"; then
         found_change=true
-        print_success "Found URL change detection in logs"
+        print_success "Found URL change detection in logs: $(grep -E "$change_line" <<< "$logs" | tail -n 1)"
     fi
 
     # Escape special characters in URLs for grep (use -F for fixed string matching)
@@ -432,6 +484,17 @@ run_url_update_test() {
     local container_name=$(get_main_container_name "$app_path")
     print_info "Main container: $container_name"
 
+    # The line this app's image logs when it finds a new URL, or none when the app takes no URL from test.sh: then
+    # only its start is tested (D503-207, D503-208).
+    local app_name change_line=""
+    app_name="$(basename "$app_path")"
+    if takes_test_domain "$app_path"; then
+        if ! change_line="$(url_change_line "$app_name")"; then
+            print_error "test.sh doesn't know the line $app_name logs when it finds a new URL: add it to url_change_line"
+            return 1
+        fi
+    fi
+
     # Step 3: Build test URLs
     local url_1=$(build_test_url "$TEST_DOMAIN_1" "$TEST_PORT")
     local url_2=$(build_test_url "$TEST_DOMAIN_2" "$TEST_PORT")
@@ -442,8 +505,32 @@ run_url_update_test() {
     print_header "Step 3: Start Application (Initial URL)"
     print_info "Starting with URL: $url_1"
     docker_compose_up "$app_path" "$TEST_DOMAIN_1" "$TEST_PORT"
-    wait_for_container_ready "$container_name" 90
-    wait_for_app_ready "$container_name" 180
+    local ready=true
+    wait_for_container_ready "$container_name" 90 || ready=false
+    [ "$ready" = false ] || wait_for_app_ready "$container_name" "$FIRST_START_WAIT" || ready=false
+
+    if [ "$ready" = false ] && [ -n "$change_line" ]; then
+        print_error "The first start never answered, so changing the URL now could stop an install part way: the test stops here"
+        docker_compose_down "$app_path"
+        cleanup "$app_path"
+        print_header "Test Summary"
+        print_error "✗ TEST FAILED: $app_path didn't answer on its web port at the first URL"
+        return 1
+    fi
+
+    if [ -z "$change_line" ]; then
+        print_header "Steps 4 to 7: skipped"
+        print_info "$app_path takes no URL from test.sh (its docker-compose.yml has no \${TEST_DOMAIN}), so there's no URL to change"
+        docker_compose_down "$app_path"
+        cleanup "$app_path"
+        print_header "Test Summary"
+        if [ "$ready" = true ]; then
+            print_success "✓ TEST PASSED (start only): $app_path started and answered on its web port; it has no URL to change"
+            return 0
+        fi
+        print_error "✗ TEST FAILED: $app_path didn't answer on its web port"
+        return 1
+    fi
 
     # Step 5: Stop the application
     print_header "Step 4: Stop Application"
@@ -459,7 +546,7 @@ run_url_update_test() {
     # Step 7: Check logs for URL change detection
     print_header "Step 6: Verify URL Change Detection"
     local test_passed=false
-    if check_logs_for_url_change "$container_name" "$url_1" "$url_2"; then
+    if check_logs_for_url_change "$container_name" "$url_1" "$url_2" "$change_line"; then
         test_passed=true
     fi
 
@@ -476,7 +563,7 @@ run_url_update_test() {
     wait_for_app_ready "$container_name" 180
 
     # Check logs again
-    if check_logs_for_url_change "$container_name" "$url_2" "$url_1"; then
+    if check_logs_for_url_change "$container_name" "$url_2" "$url_1" "$change_line"; then
         print_success "Reverse URL change also detected successfully"
     fi
 
@@ -532,16 +619,44 @@ main() {
     fi
 }
 
-# --docker-volumes may come anywhere; the other arguments keep their positions.
+# The arguments, read before anything runs (D503-1301). -h or --help anywhere prints the usage, status 0.
+# --docker-volumes may come anywhere; the other arguments keep their positions. Any other word that starts with -,
+# more than four other arguments, a domain that isn't a host name or a port that isn't a number from 1 to 65535 is
+# refused with status 2, before Compose or docker runs.
+refuse_argument() {
+    print_error "$1. Nothing was changed." >&2
+    show_usage >&2
+    exit 2
+}
+for arg in "$@"; do
+    case "$arg" in
+        -h | --help)
+            show_usage
+            exit 0
+            ;;
+    esac
+done
 DOCKER_VOLUMES=false
 ARGS=()
 for arg in "$@"; do
-    if [ "$arg" = "--docker-volumes" ]; then
-        DOCKER_VOLUMES=true
-    else
-        ARGS+=("$arg")
+    case "$arg" in
+        --docker-volumes) DOCKER_VOLUMES=true ;;
+        -*) refuse_argument "test.sh takes no option $arg (only --docker-volumes, and -h or --help)" ;;
+        *) ARGS+=("$arg") ;;
+    esac
+done
+if [ ${#ARGS[@]} -gt 4 ]; then
+    refuse_argument "test.sh takes at most four arguments besides --docker-volumes; it was given ${#ARGS[@]}"
+fi
+HOST_NAME_RE='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$'
+for i in 1 2; do
+    if [ ${#ARGS[@]} -gt "$i" ] && { [ ${#ARGS[$i]} -gt 253 ] || ! [[ "${ARGS[$i]}" =~ $HOST_NAME_RE ]]; }; then
+        refuse_argument "domain$i must be a host name, such as t$i.test.clv"
     fi
 done
+if [ ${#ARGS[@]} -gt 3 ] && { ! [[ "${ARGS[3]}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${ARGS[3]}" -gt 65535 ]; }; then
+    refuse_argument "port must be a number from 1 to 65535"
+fi
 
 # Run main function
 main ${ARGS[@]+"${ARGS[@]}"}

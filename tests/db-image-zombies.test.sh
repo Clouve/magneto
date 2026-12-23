@@ -54,7 +54,7 @@
 #
 # Needs Docker. The builds pull mysql:8.0, mysql:8.4, mariadb:11.8,
 # mariadb:12.3 and postgres:18 and install packages. Every container the test starts is named
-# db-zombies-t-*. The containers, their volumes and the images the test built
+# db-zombies-t-<pid>-*. The containers, their volumes and the images the test built
 # are removed when it exits.
 #
 # Usage: bash tests/db-image-zombies.test.sh [--image NAME=REF]... [NAME...]
@@ -67,7 +67,9 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PREFIX="db-zombies-t-"    # every container this test starts begins with this
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
+PREFIX="db-zombies-t-$$-"    # every container this test starts begins with this
 READY_SECONDS=240
 SSH_SESSIONS=40
 # The SSH client runs in a container of this image (it has ssh), in the database container's network namespace.
@@ -139,7 +141,7 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
 fi
 
 BUILT=()
-# Removes the containers named db-zombies-t-* (and their volumes), nothing else.
+# Removes the containers named db-zombies-t-<pid>-* (and their volumes), nothing else.
 remove_test_containers() {
   local name
   while IFS= read -r name; do
@@ -171,7 +173,7 @@ image_for() {
     echo "       No image $image on this machine."
     return 1
   fi
-  image="clouve-test/$name:zombies-test"
+  image="clouve-test/$name:zombies-test-$$"
   if log="$(docker build -t "$image" "${CONTEXT[$name]}" 2>&1)"; then
     BUILT+=("$image")
     IMAGE[$name]="$image"
@@ -286,6 +288,7 @@ EOF
 }
 
 # restarts <container>: how many times PostgreSQL has ended its connections to restart after a crash, from its log.
+# docker logs: whole_log's read comes before the count that must not have grown
 restarts() { docker logs "$1" 2>&1 | grep -c 'terminating any other active server processes'; }
 
 # is_known <name>
@@ -382,11 +385,12 @@ for name in "${SELECTED[@]}"; do
     fail "an SSH session starts a background job and prints its pid"
     job_result="not run"
   fi
+  whole_log "$c"
   if [ "$(restarts "$c")" -gt "$restarts_before" ]; then
     job_result="$job_result; server restarted"
     findings+=("PostgreSQL ended its connections and restarted (its log: terminating any other active server processes)")
   fi
-  untracked="$(docker logs "$c" 2>&1 | grep -c 'untracked child process')"
+  untracked="$(grep -c 'untracked child process' <<< "$DOCKER_LOG")"
   if [ "$untracked" -gt 0 ]; then
     echo "       PostgreSQL logged $untracked 'untracked child process' line(s): processes it didn't start ended as its children"
   fi
@@ -409,17 +413,22 @@ for name in "${SELECTED[@]}"; do
 
   # 4. A clean stop. 5. A sign-in after a restart.
   # The first start's temporary server already logged the line once, so only a line the stop added counts.
-  lines_before="$(docker logs "$c" 2>&1 | grep -c "${SHUTDOWN_LINE[$name]}")"
+  whole_log "$c"
+  lines_before="$(grep -c "${SHUTDOWN_LINE[$name]}" <<< "$DOCKER_LOG")"
+  # Its status says whether it ended before the grace period was up (137: Docker's SIGKILL at the period's end), not
+  # how long docker stop took, which a busy machine can stretch past 30 s (D503-717)
   started=$SECONDS
   docker stop -t 30 "$c" >/dev/null 2>&1
   took=$((SECONDS - started))
-  lines_after="$(docker logs "$c" 2>&1 | grep -c "${SHUTDOWN_LINE[$name]}")"
-  if [ "$took" -lt 30 ] && [ "$lines_after" -gt "$lines_before" ]; then
-    pass "docker stop ends it cleanly in ${took} s"
+  stop_code="$(docker inspect -f '{{.State.ExitCode}}' "$c" 2>/dev/null)"
+  whole_log "$c"
+  lines_after="$(grep -c "${SHUTDOWN_LINE[$name]}" <<< "$DOCKER_LOG")"
+  if [ -n "$stop_code" ] && [ "$stop_code" != 137 ] && [ "$lines_after" -gt "$lines_before" ]; then
+    pass "docker stop ends it cleanly (status $stop_code, ${took} s)"
     stop_result="clean, ${took} s"
   else
-    findings+=("docker stop took ${took} s or left no clean shutdown line ('${SHUTDOWN_LINE[$name]}')")
-    stop_result="not clean, ${took} s"
+    findings+=("docker stop ended it with status ${stop_code:-unknown} (137 is Docker's SIGKILL) or left no clean shutdown line ('${SHUTDOWN_LINE[$name]}')")
+    stop_result="not clean, status ${stop_code:-unknown}, ${took} s"
   fi
   restart_result="no sign-in"
   if docker start "$c" >/dev/null 2>&1; then

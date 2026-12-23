@@ -18,6 +18,10 @@ GIBBON_PATH="/var/www/html"
 LOG_FILE="/var/log/gibbon-cron.log"
 STATE_DIR="/var/log/gibbon-cron.state"
 
+# as_site_user: runs a command as www-data with none of the start's passwords (site-user.sh, beside this script).
+# shellcheck source-path=SCRIPTDIR source=site-user.sh
+. "$(dirname -- "${BASH_SOURCE[0]}")/site-user.sh"
+
 touch "$LOG_FILE"
 mkdir -p "$STATE_DIR"
 
@@ -81,11 +85,9 @@ for script in "${!SCHEDULE_MIN[@]}"; do
   # crash with "Unable to create the cache directory" → HTTP 500 → kubelet
   # kills the pod on liveness failure. The wrapper itself stays root so
   # /var/log/gibbon-cron.state (under root-owned /var/log) keeps working.
-  # Absolute path: cron's default PATH (/usr/bin:/bin) does not include /usr/sbin,
-  # so a bare `runuser` fails with exit 127 and no task ever runs. Without
-  # CLOUVE_OPS_PASSWORD (cron's environment has none, and no process of
-  # www-data's may ever get it).
-  if env -u CLOUVE_OPS_PASSWORD /usr/sbin/runuser -u www-data -- /usr/local/bin/php "$script_file" >> "$LOG_FILE" 2>&1; then
+  # as_site_user's setpriv is in /usr/bin, on cron's default PATH
+  # (/usr/bin:/bin); php is not, so it goes by its full path.
+  if as_site_user /usr/local/bin/php "$script_file" >> "$LOG_FILE" 2>&1; then
     log "Gibbon Cron Completed: $script"
   else
     log "Gibbon Cron Failed: $script (exit $?)"

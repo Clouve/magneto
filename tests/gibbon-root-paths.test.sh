@@ -44,7 +44,8 @@
 # folder it has just made; root-paths.sh, update-config.sh and
 # refresh-vendor.sh check a folder with /bin/pwd -P (the kernel's answer),
 # never bash's builtin pwd; upgrade.sh has no cp -r over the site, copies with
-# copy_tree and runs chmod -R as www-data from inside the site's folder; no
+# copy_tree, gives the site to www-data and runs chmod as www-data with find
+# -execdir from inside the site's folder, the gate's record pruned; no
 # script removes, chowns or chmods the uploads cache by its path; no runuser
 # or setpriv runs with CLOUVE_OPS_PASSWORD in reach; the entrypoint clears
 # cut-off leftovers in clouve/installed and beside config.php.
@@ -77,20 +78,24 @@
 #   - links at index.php and lib/, a file of the site's own, and the version
 #     marker taken away: the start copies the package again, nothing outside
 #     the volume changes, index.php and lib/ are the package's again, the
-#     site's file stays, and the site is www-data's with mode 755 as before;
-#   - config.php a link to the process's environment: no regular config.php holds the
-#     clouve-ops password, the log names config.php and holds no password; then
-#     the version marker is taken away and the container restarts once more
-#     (the upgrade gives the site to www-data): no file www-data can read holds
-#     the password;
+#     site's file stays, and the site is www-data's with mode 755 as before,
+#     but the install gate's record (.clouve-state), which stays root's;
+#   - config.php a link to the process's environment: the install gate stops
+#     the start (Gibbon's own test finds no config.php) and changes nothing,
+#     no regular config.php holds the clouve-ops password, and the log holds
+#     none; then the version marker is taken away and the container restarts
+#     once more: it stops again, and no file www-data can read holds the
+#     password;
+#   - clouve/installed removed and a line of PHP put in config.php: the start
+#     upgrades and doesn't install again, the line never runs as root, and a
+#     GET of index.php runs it as www-data (the line works);
 #   - a stand-in php whose installer step leaves a detached process of
 #     www-data's that exchanges clouve/installed with an outside link in a
-#     loop, and clouve/installed taken away so the installer runs: the start
-#     finishes, says how many processes of www-data's it stopped, the process
-#     is gone, nothing outside changes, and the marker is a regular file in a
-#     real folder;
-#   - clouve/installed removed and a line of PHP put in config.php, so the
-#     start installs Gibbon again: the line never runs as root.
+#     loop, then runs the real installer, on a site whose record says
+#     installing (a redo, the one way a start runs the installer on a volume
+#     that holds a site): the process swapped, the start finishes, says how
+#     many processes of www-data's it stopped, the process is gone, nothing
+#     outside changes, and the marker is a regular file in a real folder.
 #
 # --image NAME=REF (gibbon, gibbon-mysql) picks the images; the default is
 # r0.clv.zone/e2eorg/<name>:latest, as ./build.sh gibbon tags them. --no-docker
@@ -106,6 +111,12 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# docker_log_caught_up: a restart's log is read once Docker has copied all the start printed (D503-2(c))
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
+# apache_ready: when Apache serves (PID 1 up to 5.0.2, tini's apache2 child from 5.0.3), and APACHE_PID
+# shellcheck source=lib/apache-ready.sh
+. "$SCRIPT_DIR/lib/apache-ready.sh"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 INSTALLER="$REPO/apps/gibbon/image/installer"
 ENTRYPOINT="$INSTALLER/entrypoint.sh"
@@ -664,18 +675,26 @@ first_use="$(grep -nE 'INSTALLED_VERSIONS_PATH' <<< "$ep" | grep -vE 'export INS
   head -n 1 | cut -d: -f1)"
 in_order() { [ -n "$1" ] && [ -n "$2" ] && [ "$1" -lt "$2" ]; }
 check "clouve/ and clouve/installed/ are repaired before their first use" in_order "$first_repair" "$first_use"
-check "update-config.sh runs without CLOUVE_OPS_PASSWORD" \
-  grep -qE 'env -u CLOUVE_OPS_PASSWORD "\$GIBBON_PACKAGE_INSTALLER"/update-config.sh' <<< "$ep"
+# From 5.0.3 (D503-134) the entrypoint takes CLOUVE_OPS_PASSWORD, the owner's password and the database's out of its
+# environment before its first step, and gives update-config.sh the database password for its call only.
+unset_at="$(grep -nE '^unset GIBBON_PASSWORD CLOUVE_OPS_PASSWORD DB_PASSWORD$' <<< "$ep" | head -n 1 | cut -d: -f1)"
+uc_at="$(grep -nE '^DB_PASSWORD="\$db_password" "\$GIBBON_PACKAGE_INSTALLER"/update-config\.sh$' <<< "$ep" | head -n 1 |
+  cut -d: -f1)"
+check "update-config.sh runs without CLOUVE_OPS_PASSWORD (unset before it), with the database password for its call only" \
+  in_order "$unset_at" "$uc_at"
 uc="$(code "$INSTALLER/update-config.sh")"
 assert_eq "update-config.sh has no sed -i" "" "$(grep -nE 'sed[[:space:]]+(-[a-zA-Z]*i|--in-place)' <<< "$uc")"
 assert_eq "update-config.sh writes nothing through config.php's name (no > \"\$3\" or > \"\$CONFIG_FILE\")" "" \
   "$(grep -nE '>[[:space:]]*"\$(3|CONFIG_FILE)"' <<< "$uc")"
 check "update-config.sh checks its folder with /bin/pwd -P" grep -qF '"$(/bin/pwd -P' <<< "$uc"
 ins="$(code "$INSTALLER/install.sh")"
-check "install.sh runs auto.php as www-data when it runs as root, without CLOUVE_OPS_PASSWORD" \
-  grep -qE '^[[:space:]]*env -u CLOUVE_OPS_PASSWORD runuser -u www-data -- php auto.php$' <<< "$ins"
-assert_eq "install.sh runs php in no other way (each php line drops CLOUVE_OPS_PASSWORD)" "" \
-  "$(grep -E '(^|[[:space:]/])php[[:space:]]' <<< "$ins" | grep -vE '^[[:space:]]*env -u CLOUVE_OPS_PASSWORD (runuser -u www-data -- )?php auto.php$')"
+# From 5.0.3 auto.php runs through as_site_user (site-user.sh: www-data, with none of the start's passwords in its
+# environment; tests/admin-password.test.sh checks what the helper passes on), with both passwords on its stdin.
+check "install.sh runs auto.php as www-data (as_site_user, site-user.sh), the passwords on its stdin" \
+  grep -qE '^[[:space:]]*as_site_user php auto\.php < <\(printf ' <<< "$ins"
+check "install.sh sources site-user.sh" grep -qxF '. "$(dirname -- "${BASH_SOURCE[0]}")/site-user.sh"' <<< "$ins"
+assert_eq "install.sh runs php in no other way" "" \
+  "$(grep -E '(^|[[:space:]/])php[[:space:]]' <<< "$ins" | grep -vE '^[[:space:]]*as_site_user php auto\.php < <\(printf ')"
 rv="$(code "$INSTALLER/refresh-vendor.sh")"
 check "refresh-vendor.sh checks a folder with /bin/pwd -P" grep -qF '"$(/bin/pwd -P' <<< "$rv"
 assert_eq "refresh-vendor.sh makes no file by a full path in the state folder (no mktemp, no > into it)" "" \
@@ -686,15 +705,59 @@ up="$(code "$INSTALLER/upgrade.sh")"
 assert_eq "upgrade.sh copies nothing over the site with cp -r (which writes through a link)" "" \
   "$(grep -nE '(^|[[:space:]])cp[[:space:]]+-[a-zA-Z]*r' <<< "$up")"
 check "upgrade.sh copies the package with copy_tree" grep -qF 'copy_tree "$GIBBON_PACKAGE_PATH" "$GIBBON_INSTALL_PATH"' <<< "$up"
-check "upgrade.sh runs chmod -R as www-data, from inside the site's folder" \
-  grep -qF 'in_folder "$GIBBON_INSTALL_PATH" env -u CLOUVE_OPS_PASSWORD runuser -u www-data -- chmod -R 755 .' <<< "$up"
+# upgrade.sh's ownership pass works as chown -R and chmod -R did, but leaves the install gate's record (.clouve-state)
+# root's: find prunes it, chown -h and chmod run from inside each file's folder with its bare name (-execdir), so a
+# folder swapped for a link on the way can't send them elsewhere, and chmod runs as www-data and is handed no link.
+# Continuation lines are joined first.
+up_joined="$(sed -e ':a' -e '/\\$/N; s/[[:space:]]*\\\n[[:space:]]*/ /; ta' <<< "$up")"
+check "upgrade.sh gives the site to www-data with find -execdir chown -h, from inside the site's folder, the record pruned" \
+  grep -qF 'in_folder "$GIBBON_INSTALL_PATH" find . -path ./.clouve-state -prune -o \( ! -user www-data -o ! -group www-data \) -execdir chown -h www-data:www-data -- {} +' \
+  <<< "$up_joined"
+check "upgrade.sh runs chmod 755 as www-data with find -execdir, from inside the site's folder, no link, the record pruned" \
+  grep -qF 'in_folder "$GIBBON_INSTALL_PATH" as_site_user find . -path ./.clouve-state -prune -o -type d ! -perm -500 -execdir chmod 755 -- {} \; -o ! -type l ! -perm 755 -execdir chmod 755 -- {} +' \
+  <<< "$up_joined"
+assert_eq "upgrade.sh hands chown and chmod no path through a folder (no find -exec, no chown -R or chmod -R)" "" \
+  "$(grep -nE '(-exec[[:space:]]|ch(own|mod)[[:space:]]+-R)' <<< "$up" | grep -vE '^[0-9]+:[[:space:]]*reap_www_data ')"
 assert_eq "no script removes, chowns or chmods the uploads cache by its path (which follows a link)" "" \
   "$(cat "$ENTRYPOINT" "$INSTALLER/update-config.sh" | sed -e 's/^[[:space:]]*#.*$//' |
      grep -nE '(rm|chown|chmod)[^#]*(/var/www/html|\$GIBBON_INSTALL_PATH)/uploads/cache')"
+# site-user.sh's setpriv runs in as_site_user, which unsets every exported name but its keep-list first; its function is
+# the Moodle image's word for word (checked below).
 assert_eq "no script of the image runs runuser or setpriv with CLOUVE_OPS_PASSWORD in reach" "" \
   "$(for f in "$INSTALLER"/*.sh; do code "$f" |
        grep -nE '(^|[[:space:]/])(runuser|setpriv)[[:space:]]' | grep -vE 'env -(u CLOUVE_OPS_PASSWORD|i)[^|;]*(runuser|setpriv)' |
+       { if [ "${f##*/}" = site-user.sh ]; then grep -vE '^[0-9]+:[[:space:]]*exec setpriv --reuid=www-data --regid=www-data --init-groups -- "\$@"$'; else cat; fi; } |
        sed "s|^|${f##*/}:|"; done)"
+# D503-1102: each step that runs as www-data goes through as_site_user, so none inherits what the start exports, whatever
+# a later change makes it export.
+assert_eq "Gibbon's scripts run no runuser: a www-data step goes through as_site_user (D503-1102)" "" \
+  "$(for f in "$INSTALLER"/*.sh; do code "$f" | grep -nE '(^|[[:space:]/])runuser([[:space:]]|$)' | sed "s|^|${f##*/}:|"; done)"
+# update-config.sh's chmod runs as config.php's owner, not always www-data, so it drops there itself (D503-1133).
+assert_eq "... and a setpriv outside site-user.sh starts from an empty environment (D503-1133)" "" \
+  "$(for f in "$INSTALLER"/*.sh; do [ "${f##*/}" = site-user.sh ] || code "$f" | grep -nE '(^|[[:space:]/])setpriv[[:space:]]' |
+       grep -vE 'env -i PATH="\$PATH" setpriv[[:space:]]' | sed "s|^|${f##*/}:|"; done)"
+check "... the uploads cache's chmod" grep -qF '&& as_site_user chmod -R 755 .' <<< "$ep"
+check "... the scheduled tasks" grep -qF 'if as_site_user /usr/local/bin/php "$script_file"' "$INSTALLER/gibbon-cron.sh"
+assert_eq "... and each script that calls as_site_user sources site-user.sh" "" \
+  "$(for f in "$INSTALLER"/*.sh; do
+       [ "${f##*/}" = site-user.sh ] && continue
+       c="$(code "$f")"  # a here-string: grep -q ends early, and pipefail would make the pipe a failure
+       grep -q 'as_site_user' <<< "$c" && ! grep -qE '^\. .*/site-user\.sh"?$' <<< "$c" && echo "${f##*/}"
+     done)"
+# cron passes none of the start's variables, so a path built from one leaves every scheduled task failing (D503-1134).
+check "... and gibbon-cron.sh finds it beside itself, by no variable of the start's (D503-1134)" \
+  grep -qxF '. "$(dirname -- "${BASH_SOURCE[0]}")/site-user.sh"' "$INSTALLER/gibbon-cron.sh"
+# D503-1103: every stop that waits starts sshd with its password on stdin.
+assert_eq "every gate_wait of the entrypoint starts sshd through gibbon_sshd_start (D503-1103)" "" \
+  "$(grep -E '(^|[[:space:]])gate_wait([[:space:]]|$)' <<< "$ep" | grep -vE 'gate_wait gibbon_sshd_start( ;;)?$')"
+MOODLE_SITE_USER="$REPO/apps/moodle/image/installer/site-user.sh"
+if [ -f "$INSTALLER/site-user.sh" ] && [ -f "$MOODLE_SITE_USER" ] &&
+    cmp -s <(sed -n '/^as_site_user()/,/^}/p' "$INSTALLER/site-user.sh") <(sed -n '/^as_site_user()/,/^}/p' "$MOODLE_SITE_USER") &&
+    grep -q 'compgen -e' <(sed -n '/^as_site_user()/,/^}/p' "$INSTALLER/site-user.sh"); then
+  pass "site-user.sh's as_site_user is the Moodle image's, word for word"
+else
+  fail "site-user.sh's as_site_user is the Moodle image's, word for word"
+fi
 check "the entrypoint clears what a cut-off write left in clouve/installed" \
   grep -qF 'clear_temp_files "$INSTALLED_VERSIONS_PATH" "$GIBBON_VERSION" .moodle-integration-setup' <<< "$ep"
 check "the entrypoint clears what a cut-off write left beside config.php" \
@@ -714,8 +777,12 @@ followed_by_reap() {
   RE="$2" awk '
     /^[[:space:]]*(#|$)/ { next }
     want { if ($0 !~ /reap_www_data/) bad = bad NR ": " $0 "\n"; want = 0 }
-    $0 ~ ENVIRON["RE"] { want = 1; n++ }
-    END { if (n == 0) print "no line matches"; printf "%s", bad }' "$1"
+    $0 ~ ENVIRON["RE"] { want = 1; n++; at = NR ": " $0 }
+    END {
+      if (n == 0) print "no line matches"
+      if (want) bad = bad at " (the last line: nothing follows it)\n"
+      printf "%s", bad
+    }' "$1"
 }
 # A reap whose status is lost lets the start go on with a process of www-data's alive, so each call is a statement of
 # its own that ends the script when the reap fails: never inside $( ), a pipeline, an if or a || true.
@@ -725,15 +792,15 @@ for f in "$ENTRYPOINT" "$INSTALLER/install.sh" "$INSTALLER/upgrade.sh"; do
     grep -vE '^[0-9]+:[[:space:]]*reap_www_data "[^"$()|]*" \|\| exit 1[[:space:]]*$' | sed "s|^|${f##*/}:|")"$'\n'
 done
 assert_eq "every reap_www_data call is a statement of its own: reap_www_data \"...\" || exit 1" "" "$(grep . <<< "$bad")"
-for re in '^[[:space:]]*"\$GIBBON_PACKAGE_INSTALLER"/install\.sh[[:space:]]*$' \
+for re in '^[[:space:]]*"\$GIBBON_PACKAGE_INSTALLER"/install\.sh < <\(printf .*\)[[:space:]]*$' \
     '^[[:space:]]*"\$GIBBON_PACKAGE_INSTALLER"/upgrade\.sh[[:space:]]*$' '^clear_uploads_cache[[:space:]]*$' \
-    '^env -u CLOUVE_OPS_PASSWORD "\$GIBBON_PACKAGE_INSTALLER"/update-config\.sh[[:space:]]*$'; do
+    '^DB_PASSWORD="\$db_password" "\$GIBBON_PACKAGE_INSTALLER"/update-config\.sh[[:space:]]*$'; do
   assert_eq "the entrypoint ends what www-data left after the line matching: $re" "" "$(followed_by_reap "$ENTRYPOINT" "$re")"
 done
 assert_eq "install.sh ends what auto.php left, right after its subshell" "" \
   "$(followed_by_reap "$INSTALLER/install.sh" '^\)[[:space:]]*$')"
 assert_eq "upgrade.sh ends what its chmod as www-data left, right after it" "" \
-  "$(followed_by_reap "$INSTALLER/upgrade.sh" 'runuser -u www-data -- chmod -R 755 \.[[:space:]]*$')"
+  "$(followed_by_reap "$INSTALLER/upgrade.sh" '-execdir chmod 755 -- \{\} \+[[:space:]]*$')"
 assert_eq "update-config.sh's and root-paths.sh's mode checks take what stat %a prints for any mode (1 to 4 digits)" "" \
   "$(grep -nE '\^\[0-7\]\{3,4\}\$' "$INSTALLER/update-config.sh" "$LIB")"
 if [ -f "$LIB" ]; then
@@ -804,8 +871,8 @@ for swap in state copy; do
 done
 INNER
 chmod 755 "$WORK"/rv/shims/* "$WORK/rv/cases.sh"
-rvout="$(docker run --rm --network none -v "$WORK/rv:/rv" --entrypoint bash php:8.3-apache /rv/cases.sh 2>&1)"
-docker run --rm --network none -v "$WORK/rv:/rv" --entrypoint rm php:8.3-apache -rf /rv/site /rv/pkg /rv/out >/dev/null 2>&1
+rvout="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$WORK/rv:/rv" --entrypoint bash php:8.3-apache /rv/cases.sh 2>&1)"
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$WORK/rv:/rv" --entrypoint rm php:8.3-apache -rf /rv/site /rv/pkg /rv/out >/dev/null 2>&1
 assert_eq "clouve/ swapped for an outside link just before the state file is made: nothing outside changes" \
   "state swapped=yes outside=unchanged" "$(grep '^state ' <<< "$rvout")"
 assert_eq "a link put at vendor.clouve-new just before the copy: nothing outside changes" \
@@ -814,7 +881,7 @@ assert_eq "a link put at vendor.clouve-new just before the copy: nothing outside
 echo " reap_www_data (installer/www-data.sh, as root in php:8.3-apache, no network)"
 # Two processes of www-data's left detached (setsid, and a double fork), and one of root's. reap_www_data must stop
 # both of www-data's, say so in one line, and leave root's; with none running it says nothing.
-kw="$(docker run --rm --network none -v "$INSTALLER/www-data.sh:/t/www-data.sh:ro" --entrypoint bash php:8.3-apache -c '
+kw="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$INSTALLER/www-data.sh:/t/www-data.sh:ro" --entrypoint bash php:8.3-apache -c '
   . /t/www-data.sh
   echo "none: $(reap_www_data "a step" 2>&1)"
   setsid -f runuser -u www-data -- sleep 300
@@ -854,20 +921,26 @@ printf '%s\n' GIBBON_HOST=127.0.0.1 DB_HOST=127.0.0.1 DB_NAME=gibbon DB_USER=gib
   GIBBON_USERNAME=test_admin "GIBBON_PASSWORD=Aa1!-$(rand)" GIBBON_AUTOINSTALL=1 DEMO_DATA=N GIBBON_LOG_LEVEL=info \
   "GIBBON_CRON_INTERVAL=* * * * *" "CLOUVE_OPS_PASSWORD=$OPS" > "$WORK/app.env"
 umask 022
-docker run -d --pull=never --name "$D" --network none --env-file "$WORK/db.env" -v "$RUN-dbdata:/var/lib/mysql" \
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "$D" --network none --env-file "$WORK/db.env" -v "$RUN-dbdata:/var/lib/mysql" \
   "${IMAGE[gibbon-mysql]}" >/dev/null
-docker run -d --pull=never --name "$A" --network "container:$D" --env-file "$WORK/app.env" \
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "$A" --network "container:$D" --env-file "$WORK/app.env" \
   -v "$RUN-site:/var/www/html" "${IMAGE[gibbon]}" >/dev/null
 
-# ready: Apache is PID 1 and answers, within 600 s; status 1 when the container stops or time runs out.
+# ready [SINCE]: Apache serves (tests/lib/apache-ready.sh) and answers, within 600 s; status 1 when the container stops or time runs out, 2 when
+# the start (its log since SINCE, a docker logs --since time) has the install gate's STOPPED line: it then waits with
+# no Apache, and would until the time ran out.
 ready() {
   local deadline=$((SECONDS + 600))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if [ "$(docker exec "$A" cat /proc/1/comm 2>/dev/null)" = apache2 ] &&
+    if apache_ready "$A" &&
        docker exec "$A" curl -s -o /dev/null http://127.0.0.1/ 2>/dev/null; then
       return 0
     fi
     [ "$(docker inspect -f '{{.State.Running}}' "$A" 2>/dev/null)" = true ] || return 1
+    # docker logs: read again until the line is there
+    if [ -n "${1:-}" ] && docker logs --since "$1" "$A" 2>&1 | grep -q '^\[clouve-start\] STOPPED gibbon: '; then
+      return 2
+    fi
     sleep 2
   done
   return 1
@@ -880,9 +953,17 @@ restart() {
   local since
   since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
   docker restart -t 20 "$A" >/dev/null
-  ready; READY=$?
-  LOG="$(docker logs --since "$since" "$A" 2>&1)"
-  if [ "$READY" -ne 0 ]; then
+  ready "$since"; READY=$?
+  # Apache answering doesn't mean Docker has copied the start's last lines into the log yet: under load the S3 case
+  # once read its log without the reap line (D503-2(c)). Read it once the marks written after them are there.
+  if [ "$READY" -eq 0 ] || [ "$READY" -eq 2 ]; then
+    docker_log_caught_up "$A" "$since" || fail "the container's log is read whole before it's searched"
+    LOG="$DOCKER_LOG"
+  else
+    # docker logs: only when docker_log_caught_up's read failed, which is a FAIL
+    LOG="$(docker logs --since "$since" "$A" 2>&1)"
+  fi
+  if [ "$READY" -eq 1 ]; then
     echo "       the start didn't finish; the end of its log:"
     tail -n 15 <<< "$LOG" | sed 's/^/       | /'
   fi
@@ -902,7 +983,7 @@ if ! ready; then
   fail "Gibbon installs and Apache answers within 600 s"
   docker logs --tail 30 "$A" 2>&1 | sed 's/^/       | /'
 else
-  pass "Gibbon installs and Apache (PID 1) answers"
+  pass "Gibbon installs and Apache answers"
   VERSION="$(docker exec "$A" printenv GIBBON_VERSION)"
   MARKER="$SITE/clouve/installed/$VERSION"
   echo "  (info) config.php after the install: $(asroot "stat -c '%U:%G %a' $SITE/config.php")"
@@ -1008,15 +1089,19 @@ else
   check "lib is a real folder with the package's files" \
     asroot "[ -d $SITE/lib ] && [ ! -L $SITE/lib ] && diff -rq /clouve/gibbon/gibbon-$VERSION/lib $SITE/lib >/dev/null"
   assert_eq "the site's own file stays" "mine" "$(asroot "cat $SITE/mine.txt")"
-  assert_eq "the site is www-data's, as after any upgrade (clouve/ holds root's markers)" "0" \
-    "$(asroot "find $SITE \( -path $SITE/lib.s3 -o -path $SITE/clouve \) -prune -o ! -type l ! -user www-data -print | wc -l")"
+  assert_eq "the site is www-data's, as after any upgrade (clouve/ and the gate's .clouve-state hold root's records)" "0" \
+    "$(asroot "find $SITE \( -path $SITE/lib.s3 -o -path $SITE/clouve -o -path $SITE/.clouve-state \) -prune -o \
+      ! -type l ! -user www-data -print | wc -l")"
+  assert_eq "... and the gate's record stays root's (700, its files 600)" "0:700 0:600 0:600" \
+    "$(asroot "stat -c '%u:%a' $SITE/.clouve-state $SITE/.clouve-state/installed $SITE/.clouve-state/last-good" |
+      tr '\n' ' ' | sed 's/ $//')"
   assert_eq "index.php and lib/ have mode 755, as after any upgrade" "755 755" \
     "$(asroot "stat -c %a $SITE/index.php $SITE/lib" | tr '\n' ' ' | sed 's/ $//')"
   assert_eq "GET /index.php answers 200" "200" "$(http_code)"
   if [ "$READY" -ne 0 ]; then
     # The start died (code that copies with cp -r stops at the link at lib/). Put lib/, index.php and the marker back
     # from a throwaway container on the same volume, so that the next rounds have a site to work on.
-    docker run --rm --pull=never --network none -u 0 -v "$RUN-site:$SITE" --entrypoint bash "${IMAGE[gibbon]}" -c "
+    docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --pull=never --network none -u 0 -v "$RUN-site:$SITE" --entrypoint bash "${IMAGE[gibbon]}" -c "
       cd $SITE && rm -f lib index.php && mv lib.s3 lib && cp -p /clouve/gibbon/gibbon-$VERSION/index.php index.php &&
       chown www-data:www-data index.php && mkdir -p clouve/installed &&
       date +%Y-%m-%d-%H-%M-%S > clouve/installed/$VERSION" >/dev/null 2>&1
@@ -1025,50 +1110,94 @@ else
   fi
   aswww "rm -rf lib.s3 mine.txt"
 
-  echo " config.php a link to /proc/self/environ"
+  echo " config.php a link to /proc/self/environ: the install gate stops the start (Gibbon's own test finds no config.php)"
   reset_state
   aswww "rm -f config.php && ln -s /proc/self/environ config.php"
   restart
-  check "the start finishes" test "$READY" -eq 0
+  assert_eq "the start stops and waits (no Apache)" "2" "$READY"
+  # The people are still in the database, so the line names config.php and support's repair (d6 m4, WORDS 25).
+  check "... with the STOPPED line, which names config.php and the repair" \
+    grep -qF "[clouve-start] STOPPED gibbon: config.php is gone or empty, but this volume already holds a site" <<< "$LOG"
+  check "... which ends with the repair" grep -qF "Clouve support puts the missing piece back from the image" <<< "$LOG"
+  check "config.php is still the link: the stop changed nothing" asroot "[ -L $SITE/config.php ]"
   # A regular config.php is read as root; a link is not read at all (through it, a reader sees its own environment).
   held="$(docker exec -i -u 0 "$A" env -u CLOUVE_OPS_PASSWORD bash -c \
     "if [ -L $SITE/config.php ]; then echo 0; else grep -cF -f - $SITE/config.php; fi" <<< "$OPS")"
   assert_eq "no regular config.php holds the clouve-ops password" "0" "${held:-0}"
-  check "the log names config.php" grep -qF "$SITE/config.php is a link or not a regular file" <<< "$LOG"
   assert_eq "the log holds no clouve-ops password" "0" "$(ops_in_log)"
   aswww "rm -f clouve/installed/$VERSION"
   restart
-  check "after one more start (an upgrade, which gives the site to www-data): it finishes" test "$READY" -eq 0
+  assert_eq "after one more start with the version marker gone: it stops again (the marker decides nothing)" "2" "$READY"
   found="$(docker exec -i -u www-data "$A" env -u CLOUVE_OPS_PASSWORD grep -rlsF -f - "$SITE" <<< "$OPS")"
   assert_eq "no file www-data can read holds the clouve-ops password" "" "$found"
   assert_eq "the log holds no clouve-ops password" "0" "$(ops_in_log)"
   asroot "rm -f $SITE/config.php && cp -p /root/config.php.orig $SITE/config.php"
 
-  echo " a www-data process left running by the installer step, swapping clouve/installed for an outside link"
-  # A stand-in for php that, for the installer (auto.php), leaves a detached process of www-data's behind and returns
-  # at once. That process exchanges clouve/installed with a link to an outside folder in a loop, from the moment the
-  # installer runs, while root goes on to write the version marker there. clouve/installed is taken away so that the
-  # start runs the installer.
+  echo " clouve/installed removed and PHP put in config.php: the start doesn't install again, the line never runs as root"
+  # Before the install gate this start installed Gibbon again, and the installer loaded config.php. Now nothing but a
+  # redo installs on a volume that holds a site, and a redo removes config.php first.
   reset_state
-  asroot 'mkdir -p /srv/s3-left && mv /usr/local/bin/php /usr/local/bin/php.s3real && rm -f /tmp/s3-left.pid'
+  asroot "rm -f /tmp/s3-cli-uids"
+  docker exec -i -u www-data "$A" bash -c "cd $SITE && cat > config.php.new && cat config.php >> config.php.new &&
+    mv -f config.php.new config.php && rm -rf clouve/installed" <<'PHP'
+<?php if (function_exists('posix_geteuid')) { @file_put_contents('/tmp/s3-cli-uids', PHP_SAPI . ' ' . posix_geteuid() . "\n", FILE_APPEND); } ?>
+PHP
+  restart
+  check "the start finishes" test "$READY" -eq 0
+  assert_eq "... and doesn't install again" "0" "$(grep -c 'INITIALIZING Gibbon' <<< "$LOG")"
+  docker cp "$A:/tmp/s3-cli-uids" "$WORK/uids" >/dev/null 2>&1 || : > "$WORK/uids"
+  assert_eq "the line never ran as root during the start" "0" "$(grep -c ' 0$' "$WORK/uids")"
+  http_code >/dev/null
+  docker cp "$A:/tmp/s3-cli-uids" "$WORK/uids" >/dev/null 2>&1 || : > "$WORK/uids"
+  check "the line works: GET /index.php ran it, as www-data" \
+    grep -qx "apache2handler $(asroot 'id -u www-data')" "$WORK/uids"
+  assert_eq "it never ran as root" "0" "$(grep -c ' 0$' "$WORK/uids")"
+  assert_eq "the log holds no clouve-ops password" "0" "$(ops_in_log)"
+  asroot "rm -f /tmp/s3-cli-uids"
+
+  echo " a www-data process left running by the installer step (a redo), swapping clouve/installed for an outside link"
+  # A stand-in for php that, for the installer (auto.php), leaves a detached process of www-data's behind, then runs
+  # the real installer. That process makes clouve/installed when it is missing and exchanges it with a link to an
+  # outside folder in a loop, from the moment the installer runs, while root goes on to write the version marker there.
+  # Root's record says installing, as support's runbook leaves it, so the start removes the site and installs again:
+  # the one way a start runs the installer on a volume that holds a site. Last, since it installs a new site.
+  reset_state
+  asroot 'mkdir -p /srv/s3-left && mv /usr/local/bin/php /usr/local/bin/php.s3real && rm -f /tmp/s3-left.pid /tmp/s3-left.swapped /tmp/s3-left.denied'
   docker exec -i -u 0 "$A" bash -c 'cat > /usr/local/bin/php && chmod 755 /usr/local/bin/php' <<'SH'
 #!/bin/bash
 if [ "${1:-}" = auto.php ]; then
+  # -T: without it mv takes the link for a folder to move into and fails ("cannot exchange 'installed' and
+  # 'installed.s3link/installed'"), so before 12-20 this process never swapped anything.
   setsid -f bash -c 'echo $$ > /tmp/s3-left.pid
-    cd /var/www/html/clouve || exit
-    ln -sfn /srv/s3-left installed.s3link
-    while :; do mv --exchange installed installed.s3link 2>/dev/null; done' </dev/null >/dev/null 2>&1
+    while :; do
+      if cd /var/www/html/clouve 2>/dev/null || { mkdir -p /var/www/html/clouve 2>/dev/null && cd /var/www/html/clouve; }; then
+        [ -e installed ] || [ -L installed ] || mkdir installed 2>/dev/null
+        [ -e installed.s3link ] || [ -L installed.s3link ] || ln -s /srv/s3-left installed.s3link 2>/dev/null
+        if mv -T --exchange installed installed.s3link 2>/dev/null; then
+          [ -e /tmp/s3-left.swapped ] || : > /tmp/s3-left.swapped
+        else
+          [ -e /tmp/s3-left.denied ] || : > /tmp/s3-left.denied
+        fi
+      else
+        [ -e /tmp/s3-left.denied ] || : > /tmp/s3-left.denied
+      fi
+    done' </dev/null >/dev/null 2>&1
   sleep 0.5
-  exit 0
 fi
 exec /usr/local/bin/php.s3real "$@"
 SH
   before="$(outside /srv/s3-left)"
-  aswww "rm -rf clouve/installed"
+  asroot "cd $SITE/.clouve-state && rm -f installed last-good && : > installing && chmod 600 installing"
   restart
   check "the start finishes" test "$READY" -eq 0
+  check "... after the redo (it says the first install was cut off)" \
+    grep -qF "[clouve-start] Gibbon's first install on this volume was cut off" <<< "$LOG"
   left_pid="$(asroot 'cat /tmp/s3-left.pid 2>/dev/null')"
   check "the installer step left its process (the stand-in ran)" test -n "$left_pid"
+  # The case is only worth something if the link was really there: www-data can write clouve/ while auto.php runs.
+  tried="$(asroot '{ [ -e /tmp/s3-left.swapped ] && echo swapped; [ -e /tmp/s3-left.denied ] && echo refused; } | paste -sd+')"
+  echo "    the process: ${tried:-did nothing}"
+  check "... which swapped clouve/installed for the link" asroot '[ -e /tmp/s3-left.swapped ]'
   assert_eq "that process is gone once the start is done" "gone" \
     "$(asroot "[ -n '$left_pid' ] && [ -d /proc/$left_pid ] && echo running || echo gone")"
   check "the log says how many processes of www-data's were stopped" \
@@ -1078,18 +1207,6 @@ SH
     asroot "[ -d $SITE/clouve/installed ] && [ ! -L $SITE/clouve/installed ] && [ -f $MARKER ] && [ ! -L $MARKER ]"
   if [ -n "$left_pid" ]; then asroot "kill -KILL $left_pid 2>/dev/null; true"; fi
   asroot "mv -f /usr/local/bin/php.s3real /usr/local/bin/php && rm -rf $SITE/clouve/installed.s3link"
-
-  echo " clouve/installed removed and PHP put in config.php: Gibbon installs again"
-  reset_state
-  asroot "rm -f /tmp/s3-cli-uids"
-  docker exec -i -u www-data "$A" bash -c "cd $SITE && cat > config.php.new && cat config.php >> config.php.new &&
-    mv -f config.php.new config.php && rm -rf clouve/installed" <<'PHP'
-<?php if (PHP_SAPI === 'cli' && function_exists('posix_geteuid')) { @file_put_contents('/tmp/s3-cli-uids', posix_geteuid() . "\n", FILE_APPEND); } ?>
-PHP
-  restart
-  docker cp "$A:/tmp/s3-cli-uids" "$WORK/uids" >/dev/null 2>&1 || : > "$WORK/uids"
-  check "the planted line ran during the start (the installer loaded config.php)" test -s "$WORK/uids"
-  assert_eq "it never ran as root" "0" "$(grep -cx 0 "$WORK/uids")"
   assert_eq "the log holds no clouve-ops password" "0" "$(ops_in_log)"
 fi
 fi

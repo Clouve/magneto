@@ -212,7 +212,7 @@ The `update-config.sh` script runs automatically on every startup:
 
 **Check container logs**:
 ```bash
-docker logs gibbon_app | grep -A 20 "UPDATING CONFIGURATION"
+docker logs gibbon_app 2>&1 | grep -A 20 "UPDATING CONFIGURATION"
 ```
 
 You should see:
@@ -278,6 +278,7 @@ Gibbon's seed data marks 2025-2026 as the Current school year whatever the date.
 summer gap between two years, the coming year is), earlier years are Past and later ones Upcoming. If the date is past
 every seeded year, the missing years are added, and one Upcoming year always follows Current, because Gibbon's rollover
 needs one. Added years have no terms. The step runs only on a fresh volume, so existing installs keep their years.
+When it can't set them, the install ends there, before it is recorded, and the next start installs again (D503-938).
 
 ### Scheduled Tasks Configuration
 - `GIBBON_CRON_INTERVAL` - Crontab schedule for the Gibbon scheduled-tasks runner (default: `* * * * *`). See [Scheduled Tasks](#scheduled-tasks).
@@ -432,7 +433,7 @@ The Gibbon image supports integration with Moodle through multi-part environment
 
 1. **Multi-Part SQL Collection**: The entrypoint script automatically detects and concatenates all `GIBBON_INTEGRATION_SQL_*` environment variables in sequential order (1, 2, 3, ...).
 
-2. **Idempotency**: Integration setup runs only once. A marker file is created at `$INSTALLED_VERSIONS_PATH/.moodle-integration-setup` to prevent re-execution on container restarts.
+2. **Idempotency**: Integration setup runs at every start until it succeeds, as Moodle's half does, so a site recorded without the views gets them and SQL that fails is tried again at the next start (D503-921). Once it succeeds, a marker file at `$INSTALLED_VERSIONS_PATH/.moodle-integration-setup` keeps later starts from running it again.
 
 3. **Database Views Created**:
    - `moodleUser` - Exposes Gibbon users (students and staff) for Moodle SSO authentication
@@ -535,7 +536,7 @@ Verifying integration views...
 
 Gibbon copies its code, `vendor/` included, onto the site's volume at install, and again only when its version
 changes. An image can carry newer PHP libraries than the ones a site of the same Gibbon version was installed with:
-Clouve's images carry twig/twig 3.31.1 and phpoffice/phpspreadsheet 1.30.8 (4.5.6's images had 3.30.0 and 1.30.7),
+Clouve's images carry twig/twig 3.32.1 and phpoffice/phpspreadsheet 1.30.8 (4.5.6's images had 3.30.0 and 1.30.7),
 for critical advisories in the bundle's 3.11.3 and 1.30.0. So at every start, before Apache,
 `installer/refresh-vendor.sh` puts the image's `vendor/` on a site that runs the image's Gibbon version, when the
 site's `vendor/` is still the one a Clouve image put there:
@@ -576,12 +577,19 @@ never reads or writes through such a link (`installer/root-paths.sh`, `tests/gib
   and write bits). A link, a folder or a pipe at `config.php` is left as it is, and the log says `⚠ Warning:
   /var/www/html/config.php is a link or not a regular file, so its database settings were not updated`. The URL update
   still runs. Such a site can't reach its database after a password rotation until `config.php` is a plain file again.
-- Gibbon's installer (`auto.php`) runs as www-data, without `CLOUVE_OPS_PASSWORD`, because it loads `config.php`, and
-  a site that is installed again (its `clouve/installed/` removed) still has its own. After a new install,
-  `config.php` belongs to www-data, as after any upgrade (an upgrade also gives it mode 755).
-- Nothing the start runs as www-data gets `CLOUVE_OPS_PASSWORD`: the installer, the `chmod` of an upgrade's copy and
-  of the cache cleanup, and cron's PHP all run under `env -u CLOUVE_OPS_PASSWORD`, and so does `update-config.sh`.
-  Any process of www-data's can read another one's environment in `/proc`.
+- Gibbon's installer (`auto.php`) runs as www-data, through `as_site_user` (`installer/site-user.sh`, the Moodle
+  image's function: every exported name but a keep-list of Gibbon's settings is unset first), because it loads
+  `config.php`, and a site that is installed again (its `clouve/installed/` removed) still has its own. It reads the
+  database's password and the admin's on its stdin. After a new install, `config.php` belongs to www-data, as after
+  any upgrade (an upgrade also gives it mode 755).
+- Nothing the start runs gets `CLOUVE_OPS_PASSWORD`, the owner's password (`GIBBON_PASSWORD`) or the database's
+  (`DB_PASSWORD`) in its environment, from 5.0.3 (D503-134): tini is PID 1 and keeps the container's environment for
+  the AI Assistant, and the start, its child, copies the three into shell variables it never exports and unsets them
+  before its first step. The install gets both passwords on its stdin; the database wait, `update-config.sh`,
+  `school-year.sh` and the Education Kit's checks get the database password for their call only; the clouve-ops sshd
+  gets its password on its stdin (or, after the set-up's limit stops the start, from PID 1's environment:
+  `start-clouve-ops-sshd.sh --from-pid1`). Apache is tini's child and holds none of them, nor does cron. Any process of
+  www-data's can read another one's environment in `/proc`. `tests/admin-password.test.sh gibbon` checks all of this.
 - After each step that runs something as www-data (the installer, an upgrade's copy, the cache cleanup,
   `update-config.sh`), the start ends every process of www-data's that is still running (`installer/www-data.sh`, the
   Moodle image's functions: one SIGKILL to all of them, sent by a process that www-data's processes can't signal, then
@@ -640,7 +648,7 @@ docker-compose ps
 docker-compose logs -f gibbon
 
 # Configuration update logs
-docker logs gibbon_app | grep -A 20 "UPDATING CONFIGURATION"
+docker logs gibbon_app 2>&1 | grep -A 20 "UPDATING CONFIGURATION"
 ```
 
 ### Test Gibbon
@@ -760,7 +768,7 @@ docker-compose restart gibbon
 docker exec gibbon_app ls -la /clouve/gibbon/installer/update-config.sh
 
 # 3. Check container logs for errors
-docker logs gibbon_app | grep "UPDATING CONFIGURATION"
+docker logs gibbon_app 2>&1 | grep "UPDATING CONFIGURATION"
 
 # 4. Verify database connectivity
 docker exec gibbon_app mysqladmin ping -h"$DB_HOST" -u"$DB_USER" -p"$DB_PASSWORD"
@@ -900,7 +908,8 @@ The `clv-docker-compose.yml` file contains Clouve-specific extensions for market
 - `image/installer/update-config.sh` - Configuration update script.
 - `image/installer/root-paths.sh` - The checks the entrypoint uses for its reads and writes on the site's volume
   (see "What the start does on the site's volume"). The ownCloud image has the same file.
-- `image/installer/start-clouve-ops-sshd.sh` - Applies the per-pod `CLOUVE_OPS_PASSWORD` to the `clouve-ops` user via `chpasswd`, then `exec`s `sshd -D`.
+- `image/installer/start-clouve-ops-sshd.sh` - Applies the per-pod clouve-ops password, read on its stdin (or with `--from-pid1` from PID 1's environment, where tini keeps `CLOUVE_OPS_PASSWORD`), to the `clouve-ops` user via `chpasswd`, then `exec`s `sshd -D`.
+- `image/installer/site-user.sh` - `as_site_user`: runs a command as www-data with a keep-list environment (the Moodle image's function).
 - `image/installer/clouve-ops-sshd.conf` - sshd_config drop-in (password-only auth, no root login, only `clouve-ops` allowed).
 
 **`gibbon-mysql` image (Oracle Linux 9 + MySQL 8.0)**

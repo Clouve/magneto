@@ -15,10 +15,12 @@
 # network (--network none) and the app image in the database's network
 # namespace, with the settings of its clv-docker-compose.yml (placeholders
 # filled in with test values, each secret a random value, hosts 127.0.0.1)
-# and CLOUVE_OPS_PASSWORD set on the app. Once Apache is PID 1 and answers:
+# and CLOUVE_OPS_PASSWORD set on the app. Once Apache serves (tests/lib/apache-ready.sh) and answers:
 #   - a PHP file served by Apache (run by www-data) finds no
 #     CLOUVE_OPS_PASSWORD through getenv(), $_SERVER or $_ENV;
-#   - PID 1's environment (Apache, read as root) holds no such name;
+#   - Apache's own environment (PID 1 up to 5.0.2, tini's apache2 child from 5.0.3; read as root) holds no such
+#     name (tini, PID 1 from 5.0.3, keeps the container's whole environment for the AI Assistant);
+#   - from 5.0.3, PID 1 (tini) still holds CLOUVE_OPS_PASSWORD, which the AI Assistant reads there;
 #   - clouve-ops still signs in over SSH with the password;
 #   - the container's log holds none of the passwords (M4);
 #   - Moodle only: the admin's password, which the install passes to
@@ -28,7 +30,8 @@
 # wordpress-mariadb, gibbon, gibbon-mysql, moodle, moodle-mysql, limesurvey,
 # limesurvey-mariadb, suitecrm or suitecrm-mariadb); otherwise
 # the test builds it and removes it at the end. Naming apps limits the run.
-# Every container is named appops-t-*. Needs Docker and python3 with PyYAML.
+# Every container is named appops-t-<its PID>-* and every image it builds is tagged appops-test-<its PID>, so two
+# runs at once on one machine keep apart; each removes its own when it exits. Needs Docker and python3 with PyYAML.
 #
 # Usage: bash tests/app-ops-password.test.sh [--image NAME=REF]... [APP...]
 #   APP  wordpress, gibbon, moodle, limesurvey or suitecrm (default: all)
@@ -37,8 +40,15 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# docker_log_caught_up, docker_log_lines and docker_log_after: a log read once Docker has copied everything the
+# container printed so far (D503-146)
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
+# apache_ready: when Apache serves (PID 1 up to 5.0.2, tini's apache2 child from 5.0.3), and APACHE_PID
+# shellcheck source=lib/apache-ready.sh
+. "$SCRIPT_DIR/lib/apache-ready.sh"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PREFIX="appops-t-"
+PREFIX="appops-t-$$-"   # this run's containers only (D503-149)
 READY_SECONDS=600
 
 ALL=(wordpress gibbon moodle limesurvey suitecrm)
@@ -115,7 +125,7 @@ remove_test_containers
 image_for() {
   local name="$1" log
   if [ -z "${IMAGE[$name]:-}" ]; then
-    IMAGE[$name]="clouve-test/$name:appops-test"
+    IMAGE[$name]="clouve-test/$name:appops-test-$$"
     if log="$(docker build -t "${IMAGE[$name]}" "${CONTEXT[$name]}" 2>&1)"; then
       BUILT+=("${IMAGE[$name]}")
     else
@@ -192,7 +202,7 @@ for app in "${APPS[@]}"; do
   ready=false
   deadline=$((SECONDS + READY_SECONDS))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if [ "$(docker exec "$A" cat /proc/1/comm 2>/dev/null)" = apache2 ] &&
+    if apache_ready "$A" &&
        docker exec "$A" curl -s -o /dev/null "http://127.0.0.1:${PORT[$app]:-80}/" 2>/dev/null; then
       ready=true
       break
@@ -205,7 +215,7 @@ for app in "${APPS[@]}"; do
     docker rm -f -v "$A" "$D" >/dev/null 2>&1
     continue
   fi
-  pass "$app installs and Apache (PID 1) answers"
+  pass "$app installs and Apache answers"
 
   # A PHP file in Apache's document root, run by an Apache worker.
   docroot="$(docker exec "$A" sh -c "grep -h -m1 '^[[:space:]]*DocumentRoot' /etc/apache2/sites-enabled/*.conf | awk '{print \$2}'")"
@@ -221,13 +231,25 @@ PHP
   probe="$(docker exec "$A" curl -s "http://127.0.0.1:${PORT[$app]:-80}/clv-ops-probe.php")"
   docker exec "$A" rm -f "$docroot/clv-ops-probe.php"
   assert_eq "PHP under Apache finds no CLOUVE_OPS_PASSWORD" "user=www-data getenv=absent server=absent env=absent" "$probe"
-  names="$(docker exec "$A" sh -c 'tr "\0" "\n" < /proc/1/environ | cut -d= -f1')"
+  names="$(docker exec "$A" sh -c 'tr "\0" "\n" < "/proc/$1/environ" | cut -d= -f1' _ "$APACHE_PID")"
   if [ -z "$names" ]; then
-    fail "PID 1's environment can be read"
+    fail "Apache's environment can be read"
   elif grep -qx CLOUVE_OPS_PASSWORD <<< "$names"; then
-    fail "PID 1 (Apache) has no CLOUVE_OPS_PASSWORD"
+    fail "Apache has no CLOUVE_OPS_PASSWORD in its environment"
   else
-    pass "PID 1 (Apache) has no CLOUVE_OPS_PASSWORD"
+    pass "Apache has no CLOUVE_OPS_PASSWORD in its environment"
+  fi
+  # From 5.0.3 tini is PID 1 and keeps the password for the AI Assistant, which reads PID 1's environment (ANSWER-21).
+  # Up to 5.0.2 Apache is PID 1 and the check above is the only one.
+  if [ "$APACHE_PID" != 1 ]; then
+    pid1="$(docker exec "$A" sh -c 'tr "\0" "\n" < /proc/1/environ | cut -d= -f1')"
+    if grep -qx CLOUVE_OPS_PASSWORD <<< "$pid1"; then
+      pass "PID 1 ($(docker exec "$A" cat /proc/1/comm 2>/dev/null)) still holds CLOUVE_OPS_PASSWORD for the AI Assistant"
+    else
+      fail "PID 1 ($(docker exec "$A" cat /proc/1/comm 2>/dev/null)) still holds CLOUVE_OPS_PASSWORD for the AI Assistant"
+    fi
+  else
+    echo "       PID 1 is Apache (an image before 5.0.3): no separate check of PID 1's environment"
   fi
   # shellcheck disable=SC2016  # the script is for the bash in the container
   who="$(docker exec -e "T_PW=$ops_pw" "$A" bash -c '
@@ -237,7 +259,9 @@ PHP
       clouve-ops@127.0.0.1 id -un </dev/null 2>/dev/null; rm -rf "$d"')"
   assert_eq "clouve-ops still signs in over SSH" "clouve-ops" "$who"
   leaked=0
-  log="$(docker logs "$A" 2>&1)"
+  # Read once Docker has copied everything the container printed: a password in its last lines would pass unseen.
+  docker_log_caught_up "$A" "" || fail "the container's log is read whole before it's searched"
+  log="$DOCKER_LOG"
   while IFS= read -r s; do [ -n "$s" ] && grep -qF -- "$s" <<< "$log" && leaked=$((leaked + 1)); done < "$WORK/$app.secrets"
   assert_eq "the container's log holds none of the passwords" "0" "$leaked"
   if [ "$app" = moodle ] && [ -n "$admin_var" ]; then

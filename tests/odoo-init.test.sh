@@ -37,7 +37,7 @@
 # from an older commit, to see what the test finds there.
 #
 # Needs Docker. The build pulls odoo:19.0 and postgres:18 and runs apt-get.
-# Every container the test starts is named odoo-init-t-*. The containers,
+# Every container the test starts is named odoo-init-t-<pid>-*. The containers,
 # their volumes and the images the test built are removed when it exits.
 #
 # Usage: bash tests/odoo-init.test.sh [--image odoo=REF] [--image odoo-postgres=REF]
@@ -48,7 +48,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 IMAGE_DIR="$REPO_DIR/apps/odoo/image"
-PREFIX="odoo-init-t-"    # every container this test starts begins with this
+PREFIX="odoo-init-t-$$-"    # every container this test starts begins with this
 DB="${PREFIX}db"
 APP="${PREFIX}app"
 READY_SECONDS=600        # the first start installs Odoo's base module
@@ -104,7 +104,7 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
 fi
 
 BUILT=()
-# Removes the containers named odoo-init-t-* (and their volumes), Odoo's first: it uses the database's network.
+# Removes the containers named odoo-init-t-<pid>-* (and their volumes), Odoo's first: it uses the database's network.
 remove_test_containers() {
   local name
   docker rm -f -v "$APP" >/dev/null 2>&1
@@ -161,11 +161,11 @@ remove_test_containers    # leftovers of a run that was killed
 
 echo "Odoo image: tini as PID 1"
 if [ -z "$PG_IMAGE" ]; then
-  PG_IMAGE="clouve-test/odoo-postgres:init-test"
+  PG_IMAGE="clouve-test/odoo-postgres:init-test-$$"
   build "$PG_IMAGE" "$IMAGE_DIR/postgres" || finish
 fi
 if [ -z "$ODOO_IMAGE" ]; then
-  ODOO_IMAGE="clouve-test/odoo:init-test"
+  ODOO_IMAGE="clouve-test/odoo:init-test-$$"
   build "$ODOO_IMAGE" "$IMAGE_DIR" || finish
 fi
 for image in "$PG_IMAGE" "$ODOO_IMAGE"; do
@@ -206,9 +206,13 @@ if ! docker run -d --pull=never --name "$APP" --network "container:$DB" \
   finish
 fi
 
-# healthy: Odoo answers on /web/health.
+# healthy: Odoo itself answers on /web/health. The image's stand-in answers there too, with 200, while a first install
+# runs and while a stopped start waits, and says so in its X-Clouve-Standin header: its answer doesn't count.
 healthy() {
-  docker exec "$APP" curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:8069/web/health >/dev/null 2>&1
+  local h
+  h="$(docker exec "$APP" curl -fsS -o /dev/null -D - --max-time 5 http://127.0.0.1:8069/web/health 2>/dev/null)" ||
+    return 1
+  ! grep -qi '^x-clouve-standin:' <<< "$h"
 }
 
 # running: the Odoo container is still running.
@@ -302,6 +306,7 @@ EOF
 }
 
 # started_count: how many start lines Odoo has logged since the container started.
+# docker logs: the count before a restart comes long after the start it counts; the one after it is read again
 started_count() { docker logs "$APP" 2>&1 | grep -cE "$STARTED"; }
 
 # --- PID 1 -------------------------------------------------------------------
@@ -361,28 +366,23 @@ assert_eq "clouve-ops still logs in over SSH" clouve-ops "$(ssh_ops 1 'id -un')"
 expect_no_zombies "no zombie after the restart"
 
 # --- docker stop ----------------------------------------------------------------
-# stop_in_time <container> <what>: docker stop -t STOP_GRACE has to end the container before the grace period is up,
-# or Docker sends SIGKILL. SECONDS counts whole seconds, which is enough against 30 (date +%s%N is GNU-only).
+# stop_in_time <container>: docker stop -t STOP_GRACE. Whether the container ended on its stop signal before the grace
+# period was up is its exit status, checked after each stop: 137 is Docker's SIGKILL at the period's end. How long
+# docker stop took isn't checked: on a busy machine docker stop itself can take longer than the period (D503-717).
 stop_in_time() {
-  local start=$SECONDS took
   docker stop -t "$STOP_GRACE" "$1" >/dev/null 2>&1
-  took=$((SECONDS - start))
-  if [ "$took" -lt "$STOP_GRACE" ]; then
-    pass "docker stop -t $STOP_GRACE ends $2 in about $took s"
-  else
-    fail "docker stop -t $STOP_GRACE ends $2 before the grace period is up (took $took s)"
-  fi
 }
 
 # exit_code <container>: the exit code of a stopped container.
 exit_code() { docker inspect -f '{{.State.ExitCode}}' "$1" 2>/dev/null; }
 
 # shutdowns: how many clean shutdowns PostgreSQL has logged. The first start's temporary server logs one too.
+# docker logs: read before a stop and once it has stopped; a line that is missing after it fails
 shutdowns() { docker logs "$DB" 2>&1 | grep -c 'database system is shut down'; }
 
 echo
 echo "Stop"
-stop_in_time "$APP" "the Odoo container"
+stop_in_time "$APP"
 code="$(exit_code "$APP")"
 if [ -n "$code" ] && [ "$code" != 137 ]; then
   pass "Odoo stops on the forwarded SIGTERM (exit code $code, not 137)"
@@ -394,7 +394,7 @@ fi
 # passes on: PostgreSQL makes a fast shutdown and exits 0. Killed instead, it would run crash recovery at its next
 # start.
 shutdowns_before="$(shutdowns)"
-stop_in_time "$DB" "the PostgreSQL container"
+stop_in_time "$DB"
 assert_eq "PostgreSQL exits 0 on the forwarded SIGINT (137 would be a SIGKILL)" 0 "$(exit_code "$DB")"
 if [ "$(shutdowns)" -gt "$shutdowns_before" ]; then
   pass "PostgreSQL logs a clean shutdown (\"database system is shut down\")"

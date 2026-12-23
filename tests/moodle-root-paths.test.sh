@@ -81,6 +81,10 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# docker_log_caught_up, docker_log_lines and docker_log_after: a log read once Docker has copied everything the
+# container printed so far (D503-146)
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 INSTALLER="$REPO/apps/moodle/image/installer"
 BASE_IMAGE="${TEST_PHP_IMAGE:-php:8.3-apache}"
@@ -117,6 +121,13 @@ assert_eq() { if [[ "$2" == "$3" ]]; then pass "$1"; else
   fail "$1"; printf '       expected: %q\n       actual:   %q\n' "$2" "$3"; fi; }
 # check LABEL COMMAND...: passes when the command succeeds.
 check() { local label="$1"; shift; if "$@"; then pass "$label"; else fail "$label"; fi; }
+# The check for pipes into a grep that stops early (tests/lib/early-grep.sh says why; D503-146).
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+# apache_ready: when Apache serves (PID 1 up to 5.0.2, tini's apache2 child from 5.0.3), and APACHE_PID
+# shellcheck source=lib/apache-ready.sh
+. "$SCRIPT_DIR/lib/apache-ready.sh"
+early_grep_check pass fail "$SCRIPT_DIR/moodle-root-paths.test.sh" || fail "tests/lib/early-grep.sh is there and runs"
 # show TEXT: up to 5 lines of TEXT, indented, under the last FAIL.
 show() { [ -n "$1" ] && head -n 5 <<< "$1" | sed 's/^/       | /'; return 0; }
 
@@ -186,8 +197,12 @@ followed_by_reap() {
   TEXT="$2" awk '
     /^[[:space:]]*(#|$)/ { next }
     want { if ($0 !~ /reap_www_data/) bad = bad NR ": " $0 "\n"; want = 0 }
-    index($0, ENVIRON["TEXT"]) { want = 1; n++ }
-    END { if (n == 0) print "no line holds it"; printf "%s", bad }' "$1"
+    index($0, ENVIRON["TEXT"]) { want = 1; n++; at = NR ": " $0 }
+    END {
+      if (n == 0) print "no line holds it"
+      if (want) bad = bad at " (the last line: nothing follows it)\n"
+      printf "%s", bad
+    }' "$1"
 }
 # A reap whose status is lost lets the start go on with a process of www-data's alive, so each call is a statement of
 # its own that ends the script when the reap fails: never inside $( ), a pipeline, an if or a || true.
@@ -234,12 +249,55 @@ if awk '/^_www_data_live\(\)/ { inside = 1 } inside && /^}/ { exit } inside { la
 else
   fail "_www_data_live ends with return 0"
 fi
-install_php="$(code_lines "$INSTALLER/install.sh" | grep -E 'runuser|php -r|reap_www_data')"
-if grep -q 'runuser -u www-data' <<< "$install_php" && grep -q 'env -u CLOUVE_OPS_PASSWORD' "$INSTALLER/install.sh" &&
+# From 5.0.3 install.sh runs install.php through as_site_user (site-user.sh: www-data, with none of the start's
+# passwords in its environment; tests/admin-password.test.sh checks what the helper passes on).
+install_php="$(code_lines "$INSTALLER/install.sh" | grep -E 'as_site_user|php -r|reap_www_data')"
+if grep -q 'as_site_user php -r' <<< "$install_php" && grep -q 'site-user.sh' "$INSTALLER/install.sh" &&
     grep -q 'reap_www_data' <<< "$install_php"; then
-  pass "install.sh runs install.php as www-data without CLOUVE_OPS_PASSWORD, then ends what it left"
+  pass "install.sh runs install.php as www-data without CLOUVE_OPS_PASSWORD (as_site_user), then ends what it left"
 else
-  fail "install.sh runs install.php as www-data without CLOUVE_OPS_PASSWORD, then ends what it left"; show "$install_php"
+  fail "install.sh runs install.php as www-data without CLOUVE_OPS_PASSWORD (as_site_user), then ends what it left"
+  show "$install_php"
+fi
+
+# The ownership passes over the site's folder (RV-APPS1's B1): find hands chown and chmod bare names from inside each
+# folder (-execdir), never a path through a folder of www-data's (-exec), and no script runs chown -R or chmod -R on
+# the site's folder. moodledata keeps 5.0.2's chown -R and chmod -R, which never follow a link. Continuation lines are
+# joined first.
+join_lines() { sed -e ':a' -e '/\\$/N; s/[[:space:]]*\\\n[[:space:]]*/ /; ta' "$1"; }
+RECORD="$INSTALLER/install-record.sh"
+rec_joined="$(join_lines "$RECORD")"
+if grep -qF 'in_folder "$MOODLE_INSTALL_PATH" find . -path "./$INSTALL_STATE_NAME" -prune -o \( ! -user www-data -o ! -group www-data \) -execdir chown -h www-data:www-data -- {} +' <<< "$rec_joined"; then
+  pass "site_tree_chown gives the site to www-data with find -execdir chown -h, from inside the site's folder, the record pruned"
+else
+  fail "site_tree_chown gives the site to www-data with find -execdir chown -h, from inside the site's folder, the record pruned"
+fi
+if grep -qF 'in_folder "$MOODLE_INSTALL_PATH" env -u CLOUVE_OPS_PASSWORD runuser -u www-data -- find . -path "./$INSTALL_STATE_NAME" -prune -o -type d ! -perm -500 -execdir chmod 755 -- {} \; -o ! -type l ! -perm 755 -execdir chmod 755 -- {} +' <<< "$rec_joined"; then
+  pass "site_tree_to_www_data runs chmod 755 as www-data with find -execdir, from inside the site's folder, no link, the record pruned"
+else
+  fail "site_tree_to_www_data runs chmod 755 as www-data with find -execdir, from inside the site's folder, no link, the record pruned"
+fi
+bad="$(awk '/^site_tree_to_www_data\(\)/ { inside = 1 } inside && /^}/ { exit }
+  inside && want { if ($0 !~ /^[[:space:]]*reap_www_data "[^"]*" \|\| return 1[[:space:]]*$/) print NR ": " $0; want = 0 }
+  inside && /runuser -u www-data/ { want = 1 }' <(join_lines "$RECORD"))"
+if [ -z "$bad" ] && grep -q 'runuser -u www-data' <<< "$(sed -n '/^site_tree_to_www_data()/,/^}/p' <<< "$rec_joined")"; then
+  pass "site_tree_to_www_data reaps right after the chmod, and returns 1 when the reap fails"
+else
+  fail "site_tree_to_www_data reaps right after the chmod, and returns 1 when the reap fails"; show "${bad:-no runuser line}"
+fi
+bad=""
+for f in "$INSTALLER"/*.sh; do
+  bad+="$(join_lines "$f" | grep -nE '^[^#]*-exec[[:space:]]+(chown|chmod)([[:space:]]|$)' | sed "s|^|${f##*/}:|")"$'\n'
+  bad+="$(join_lines "$f" | grep -nE '^[^#]*ch(own|mod)[[:space:]]+-R[^#]*(MOODLE_INSTALL_PATH|/var/www/html)' | sed "s|^|${f##*/}:|")"$'\n'
+done
+bad="$(grep . <<< "$bad")"
+if [ -z "$bad" ]; then pass "no script hands chown or chmod a path through the site's folders (no find -exec chown/chmod, no chown -R or chmod -R on it)"
+else fail "no script hands chown or chmod a path through the site's folders (no find -exec chown/chmod, no chown -R or chmod -R on it)"; show "$bad"; fi
+readme_step="$(grep -E '^docker-compose exec moodle find /var/www/html ' "$REPO/apps/moodle/README.md")"
+if grep -qF -- '-execdir chown -h www-data:www-data -- {} +' <<< "$readme_step" && ! grep -qE -- '-exec[[:space:]]' <<< "$readme_step"; then
+  pass "the README's Permission Issues step uses find -execdir chown -h, never -exec"
+else
+  fail "the README's Permission Issues step uses find -execdir chown -h, never -exec"; show "${readme_step:-no such line}"
 fi
 
 # config.php edits: no sed -i, cp -p, redirection onto it or copy beside it, in the three scripts that change it.
@@ -572,6 +630,7 @@ mkdir -p "$WORK/rv/installer"
 cp "$INSTALLER/install.sh" "$WORK/rv/installer/install.sh"
 cp "$INSTALLER/moodle-cron.sh" "$WORK/rv/installer/moodle-cron.sh"
 if [ -f "$INSTALLER/www-data.sh" ]; then cp "$INSTALLER/www-data.sh" "$WORK/rv/installer/www-data.sh"; fi
+if [ -f "$INSTALLER/site-user.sh" ]; then cp "$INSTALLER/site-user.sh" "$WORK/rv/installer/site-user.sh"; fi
 cat > "$WORK/rv/units.sh" <<'INNER'
 #!/bin/bash
 set -uo pipefail
@@ -659,7 +718,7 @@ if gcc -O2 -pthread -o /tmp/zl/zl /tmp/zl/zl.c 2>/dev/null; then
   a1="$(cat /tmp/zl/alive 2>/dev/null)"; sleep 0.3; a2="$(cat /tmp/zl/alive 2>/dev/null)"
   check "after reap_www_data its thread runs no more" '[ "$a1" = "$a2" ]'
   check "and no task of it is left that isn't a zombie" \
-    '! grep -hs "^State:" /proc/"$zl"/task/*/status | grep -qv "Z"'
+    '! grep -qv "Z" < <(grep -hs "^State:" /proc/"$zl"/task/*/status)'
   check "the log counts it" '[[ "$out" =~ zombie\ leader:\ stopped\ [1-9] ]]'
 else
   fail "gcc builds the program with a zombie leader"
@@ -828,7 +887,9 @@ check "a listed pid already gone: under set -e the reap goes on and finishes" \
 echo "install.sh"
 # upgrade.sh is a stand-in here (it leaves the code tree www-data's, as the real one does), and install.php records
 # who ran it, whether CLOUVE_OPS_PASSWORD was in its environment, whether both passwords arrived as given, whether it
-# could write moodledata (a new disk: root's top folder), and leaves a detached process behind.
+# could write moodledata (a new disk: root's top folder), and leaves a detached process behind. From 5.0.3 the two
+# passwords come on install.sh's stdin, as the entrypoint writes them, and are in no environment; install.php
+# compares them with copies in files of root's that www-data can read.
 mkdir -p /pkg /site/admin/cli /data
 printf '#!/bin/sh\nexit 0\n' > /pkg/upgrade.sh
 chmod 755 /pkg/upgrade.sh
@@ -841,20 +902,22 @@ foreach ($_SERVER['argv'] as $a) {
     }
 }
 $line = posix_geteuid() . ' ' . (getenv('CLOUVE_OPS_PASSWORD') === false ? 'no-ops' : 'ops')
-    . ' ' . (($o['dbpass'] ?? null) === getenv('T_DB') ? 'db-ok' : 'db-bad')
-    . ' ' . (($o['adminpass'] ?? null) === getenv('T_ADMIN') ? 'admin-ok' : 'admin-bad')
+    . ' ' . (($o['dbpass'] ?? null) === file_get_contents('/tmp/t-db') ? 'db-ok' : 'db-bad')
+    . ' ' . (($o['adminpass'] ?? null) === file_get_contents('/tmp/t-admin') ? 'admin-ok' : 'admin-bad')
     . ' ' . (@mkdir('/data/made-by-install') ? 'data-ok' : 'data-bad');
 file_put_contents('/tmp/install-result', $line . "\n");
 exec('setsid -f sh -c \'echo $$ > /tmp/install-left; exec sleep 300\' > /dev/null 2>&1 < /dev/null');
 PHP
 chown -R www-data:www-data /site
 export CLOUVE_OPS_PASSWORD="ops-unit-only"
-export DB_PASSWORD="db-'q'\\x-unit" MOODLE_PASSWORD="admin-'q'\\x-unit"
-export T_DB="$DB_PASSWORD" T_ADMIN="$MOODLE_PASSWORD"
+DB_PASSWORD="db-'q'\\x-unit" MOODLE_PASSWORD="admin-'q'\\x-unit"
+printf '%s' "$DB_PASSWORD" > /tmp/t-db
+printf '%s' "$MOODLE_PASSWORD" > /tmp/t-admin
+chmod 644 /tmp/t-db /tmp/t-admin
 export DB_HOST=db DB_NAME=moodle DB_USER=moodle MOODLE_INSTALL_PATH=/site MOODLEDATA_PATH=/data MOODLE_PACKAGE_INSTALLER=/pkg
 rm -f /tmp/leak/found-*
 pollers 3
-out="$(bash /w/rv/installer/install.sh 2>&1)"
+out="$(printf '%s\n%s\n' "$MOODLE_PASSWORD" "$DB_PASSWORD" | bash /w/rv/installer/install.sh 2>&1)"
 rc=$?
 check "install.sh exits 0" '[ "$rc" = 0 ]'
 found="$(leaks)"
@@ -903,6 +966,94 @@ for ref in "${IMAGE[@]}"; do
     exit 2
   fi
 done
+
+# ----------------------------------------------------------------------------
+echo "the ownership passes with a folder swapped for a link mid-run (as root in ${IMAGE[moodle]}, no network)"
+# ----------------------------------------------------------------------------
+# The image's site_tree_chown and site_tree_to_www_data (install-record.sh), and the README's Permission Issues step,
+# on a small tree of their own. A stand-in chown or chmod on PATH swaps lib/ for a link to an outside folder on its
+# first call for something in lib/, as gibbon-cut-install's race case does. With find -exec the tool got ./lib/a.php
+# and followed the link to the outside file (RV-APPS1's B1); with -execdir it works inside the real lib/ on a bare
+# name, and chmod runs as www-data, so the outside file keeps root's owner and mode. Each race first checks that the
+# swap happened, so a stand-in that never ran can't pass.
+cp "$REPO/apps/moodle/README.md" "$WORK/rv/README.md"
+cat > "$WORK/rv/race.sh" <<'INNER'
+#!/bin/bash
+set -u
+I=/clouve/moodle/installer
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1"; }
+. "$I/www-data.sh"; . "$I/stamp.sh"; . "$I/install-gate.sh"; . "$I/install-record.sh"
+export MOODLE_INSTALL_PATH=/t/html
+setup() {
+  rm -rf /t; mkdir -p /t/html/lib /t/shim /t/outside; chmod 1777 /t
+  echo x > /t/html/lib/a.php; echo '<?php' > /t/html/index.php; mkdir -m 700 /t/html/.clouve-state
+  echo y > /t/outside/a.php; chmod 600 /t/outside/a.php
+}
+shim() {
+  cat > "/t/shim/$1" <<SHIM
+#!/bin/bash
+if [ ! -e /t/swapped ]; then
+  case " \$* \$(/bin/pwd -P) " in
+    *" ./lib/"* | *" /t/html/lib "*) : > /t/swapped; mv /t/html/lib /t/html/lib.real && ln -s /t/outside /t/html/lib ;;
+  esac
+fi
+exec /bin/$1 "\$@"
+SHIM
+  chmod 755 "/t/shim/$1"
+}
+judge() {   # judge NAME: the swap happened, and the outside file is still root's with mode 600
+  if [ -e /t/swapped ]; then pass "$1: the stand-in swapped lib/ for the link"; else fail "$1: the stand-in swapped lib/ for the link"; fi
+  if [ "$(stat -c %U:%a /t/outside/a.php)" = root:600 ]; then pass "$1: the outside file keeps root's owner and mode 600"
+  else fail "$1: the outside file keeps root's owner and mode 600 (it is $(stat -c %U:%a /t/outside/a.php))"; fi
+}
+setup; shim chown; PATH="/t/shim:$PATH" site_tree_chown > /dev/null 2>&1
+judge "site_tree_chown"
+if [ "$(stat -c %U /t/html/lib.real/a.php 2>/dev/null)" = www-data ]; then pass "site_tree_chown: the real lib/a.php is www-data's"
+else fail "site_tree_chown: the real lib/a.php is www-data's"; fi
+setup; shim chmod; PATH="/t/shim:$PATH" site_tree_to_www_data > /dev/null 2>&1
+judge "site_tree_to_www_data"
+if [ "$(stat -c %U:%a /t/html/lib.real/a.php 2>/dev/null)" = www-data:755 ]; then pass "site_tree_to_www_data: the real lib/a.php is www-data's, mode 755"
+else fail "site_tree_to_www_data: the real lib/a.php is www-data's, mode 755"; fi
+if [ "$(stat -c %u:%a /t/html/.clouve-state)" = 0:700 ]; then pass "site_tree_to_www_data: .clouve-state stays root's, mode 700"
+else fail "site_tree_to_www_data: .clouve-state stays root's, mode 700"; fi
+# A restart on a site in place starts no chown and no chmod: -execdir starts one for each folder, and Moodle has 13,000
+# (D503-1350). Then one file, one folder and one group are wrong, and only those are put right.
+count() {
+  printf '#!/bin/bash\necho "$(/bin/pwd -P) $*" >> /t/%s.calls\nexec /bin/%s "$@"\n' "$1" "$1" > "/t/shim/$1"
+  chmod 755 "/t/shim/$1"; : > "/t/$1.calls"; chmod 666 "/t/$1.calls"
+}
+setup; mkdir -p /t/html/a/b /t/html/c; echo x > /t/html/a/b/f; echo x > /t/html/c/g; ln -s /t/outside/a.php /t/html/c/link
+site_tree_to_www_data > /dev/null 2>&1; rc=$?
+count chown; count chmod
+PATH="/t/shim:$PATH" site_tree_to_www_data > /dev/null 2>&1; rc="$rc $?"
+if [ "$rc $(cat /t/chown.calls /t/chmod.calls | wc -l)" = "0 0 0" ]; then pass "a restart on a site in place starts no chown and no chmod (D503-1350)"
+else fail "a restart on a site in place starts no chown and no chmod (D503-1350): exits and calls $rc $(cat /t/chown.calls /t/chmod.calls | wc -l)"; fi
+chown root:root /t/html/a/b/f; chgrp root /t/html/c/g; chmod 700 /t/html/a/b
+PATH="/t/shim:$PATH" site_tree_to_www_data > /dev/null 2>&1
+got="$(stat -c %U:%G:%a /t/html/a/b/f /t/html/c/g /t/html/a/b | tr '\n' ' ')$(wc -l < /t/chown.calls) $(wc -l < /t/chmod.calls)"
+if [ "$got" = "www-data:www-data:755 www-data:www-data:755 www-data:www-data:755 2 1" ]; then
+  pass "... and puts right a file of root's, a file of root's group and a folder with another mode, with one call for each folder"
+else fail "... and puts right a file of root's, a file of root's group and a folder with another mode, with one call for each folder ($got)"; fi
+line="$(grep -m1 -E '^docker-compose exec moodle find /var/www/html ' /w/rv/README.md)"
+if [ -z "$line" ]; then
+  fail "the README's Permission Issues step: its find line is there"
+else
+  cmd="${line#docker-compose exec moodle }"
+  cmd="${cmd//\/var\/www\/html//t/html}"
+  setup; shim chown; PATH="/t/shim:$PATH" bash -c "$cmd" > /dev/null 2>&1
+  judge "the README's Permission Issues step"
+fi
+INNER
+out="$(docker run --rm --network none -v "$WORK:/w" --entrypoint bash "${IMAGE[moodle]}" /w/rv/race.sh 2>&1)"
+while IFS= read -r line; do
+  case "$line" in
+    "PASS "*) pass "${line#PASS }" ;;
+    "FAIL "*) fail "${line#FAIL }" ;;
+    "") ;;
+    *) printf '    %s\n' "$line" ;;
+  esac
+done <<< "$out"
 
 # ----------------------------------------------------------------------------
 echo "upgrade.sh with links in its plan, clouve/, the new code and moodledata (as root in ${IMAGE[moodle]}, no network)"
@@ -1102,13 +1253,15 @@ APP_ENV=(-e DB_HOST=127.0.0.1 -e DB_NAME=moodle -e DB_USER=moodle -e DB_PASSWORD
   -e MOODLE_USERNAME=admin -e MOODLE_PASSWORD=Sample-Admin-1 -e CLOUVE_OPS_PASSWORD="$OPS_PW"
   -e "MOODLE_CRON_INTERVAL=* * * * *" -e S2_CANARY="$CANARY")
 
+# docker logs: its loop reads again until the line is there
 log_since() { docker logs "$APP" 2>&1 | tail -n +"$(($1 + 1))"; }
-# wait_started SKIP SECONDS: waits until the log after SKIP lines says DONE! and Apache (PID 1) answers; status 1 if the
+# wait_started SKIP SECONDS: waits until the log after SKIP lines says DONE! and Apache serves
+# (tests/lib/apache-ready.sh) and answers; status 1 if the
 # container stops or the time runs out.
 wait_started() {
   local end=$((SECONDS + $2))
   while (( SECONDS < end )); do
-    if grep -qx 'DONE!' <<< "$(log_since "$1")" && [ "$(docker exec "$APP" cat /proc/1/comm 2>/dev/null)" = apache2 ] &&
+    if grep -qx 'DONE!' <<< "$(log_since "$1")" && apache_ready "$APP" &&
        docker exec "$APP" curl -s -o /dev/null http://localhost/ 2>/dev/null; then
       return 0
     fi
@@ -1121,7 +1274,7 @@ wait_started() {
 # before the restart, so the checks can read only this start's log.
 restart_app() {
   local skip
-  skip="$(docker logs "$APP" 2>&1 | wc -l)"
+  skip="$(docker_log_lines "$APP")"
   docker restart -t 30 "$APP" >/dev/null || return 1
   echo "$skip"
   if ! wait_started "$skip" 900; then
@@ -1159,7 +1312,7 @@ docker run -d --pull=never --name "$DB" --network none "${DB_ENV[@]}" -v "$RUN-d
 docker run -d --pull=never --name "$APP" --network "container:$DB" "${APP_ENV[@]}" \
   -v "$RUN-moodle_data:$SITE" -v "$RUN-moodledata:/var/moodledata" "${IMAGE[moodle]}" >/dev/null || exit 2
 if ! wait_started 0 900; then
-  docker logs "$APP" 2>&1 | tail -n 20 | sed 's/^/       | /'
+  docker logs --tail 20 "$APP" 2>&1 | sed 's/^/       | /'
   fail "the site installs and Apache answers"
   exit 1
 fi
@@ -1205,7 +1358,7 @@ as_www sh -c 'mv "$1" "$1.s2-real" && ln -s /proc/self/environ "$1"' _ "$CONFIG"
 if ! skip="$(restart_app)"; then
   fail "the site starts again with config.php a link to /proc/self/environ"
 else
-  log="$(log_since "$skip")"
+  log="$(docker_log_after "$APP" "$skip")" || fail "the container's log is read whole before it's searched"
   # Read as root, but never through a link: a link's target isn't on the volume (and the environment file would be grep's own).
   config_holds="$(docker exec -i "$APP" sh -c '[ -L "$1" ] && echo 0 || grep -cF -f /dev/stdin "$1"' _ "$CONFIG" <<< "$OPS_PW")"
   assert_eq "config.php holds no clouve-ops password" "0" "${config_holds:-0}"
@@ -1218,14 +1371,15 @@ else
   assert_eq "config.php is left a link to /proc/self/environ" "/proc/self/environ" \
     "$(docker exec "$APP" readlink "$CONFIG")"
   check "the log names config.php" grep -qF "$CONFIG is a link or not a regular file" <<< "$log"
-  if grep -qF -e "$OPS_PW" -e "$CANARY" <<< "$(docker logs "$APP" 2>&1)"; then
+  whole="$(docker_log_after "$APP" 0)" || fail "the container's log is read whole before it's searched"
+  if grep -qF -e "$OPS_PW" -e "$CANARY" <<< "$whole"; then
     fail "the log shows nothing of the environment"; else pass "the log shows nothing of the environment"; fi
 fi
 as_www sh -c 'rm -f "$1" && mv "$1.s2-real" "$1"' _ "$CONFIG"
 if ! skip="$(restart_app)"; then
   fail "the site starts again with its config.php back"
 else
-  check "a normal config.php is updated again" grep -qF "Updated \$CFG->wwwroot to: http://localhost" <<< "$(log_since "$skip")"
+  check "a normal config.php is updated again" grep -qF "Updated \$CFG->wwwroot to: http://localhost" <<< "$(docker_log_after "$APP" "$skip")"
   assert_eq "a normal config.php keeps its owner and mode" "www-data 755 regular file" \
     "$(docker exec "$APP" stat -c '%U %a %F' "$CONFIG")"
   assert_get_root "a normal config.php: GET / answers 200"
@@ -1247,7 +1401,7 @@ clear_markers
 if ! skip="$(restart_app)"; then
   fail "the site upgrades and starts"
 else
-  log="$(log_since "$skip")"
+  log="$(docker_log_after "$APP" "$skip")" || fail "the container's log is read whole before it's searched"
   check "the upgrade ran" grep -qF "Moodle upgrade completed successfully." <<< "$log"
   check "the added plugin is kept" grep -qF "Kept local_s2probe" <<< "$log"
   m="$(markers)"
@@ -1272,7 +1426,7 @@ if ! skip="$(restart_app)"; then
   if grep -q '^0-' <<< "$m"; then fail "no PHP code during the start ran as root"; show "$(grep '^0-' <<< "$m")"; else
     pass "no PHP code during the start ran as root"; fi
 else
-  log="$(log_since "$skip")"
+  log="$(docker_log_after "$APP" "$skip")" || fail "the container's log is read whole before it's searched"
   m="$(markers)"
   if grep -q '^0-' <<< "$m"; then fail "no PHP code during the start ran as root"; show "$(grep '^0-' <<< "$m")"; else
     pass "no PHP code during the start ran as root"; fi
@@ -1288,6 +1442,7 @@ echo " an upgrade where each step's PHP leaves a process of www-data's behind th
 # (clouve/upgrade-previous.partial) and swaps clouve/ for a link to a folder outside the volume, where root would then
 # move the site's code. Cron and Apache start none.
 if [ "$(docker inspect -f '{{.State.Running}}' "$APP" 2>/dev/null)" != true ]; then
+  # docker logs: the container has stopped, so its log is whole
   skip="$(docker logs "$APP" 2>&1 | wc -l)"
   if ! docker start "$APP" >/dev/null || ! wait_started "$skip" 900; then fail "the site starts again for the last case"; fi
 fi
@@ -1354,7 +1509,7 @@ if ! skip="$(restart_app)"; then
   if grep -qx -e swapped -e moved-out <<< "$files"; then fail "no process left behind swapped clouve/ while root moved the code"
     show "$(grep -x -e swapped -e moved-out <<< "$files")"; fi
 else
-  log="$(log_since "$skip")"
+  log="$(docker_log_after "$APP" "$skip")" || fail "the container's log is read whole before it's searched"
   files="$(s2c_files)"
   check "the upgrade ran" grep -qF "Moodle upgrade completed successfully." <<< "$log"
   check "steps did leave processes behind" grep -q '^pid-' <<< "$files"

@@ -7,6 +7,9 @@
 # Compose the way this machine has it: the plugin (`docker compose`) when
 # Docker has it, else the standalone `docker-compose`, and that each stops
 # with one plain message, running nothing, when the machine has neither.
+# And the argument rule (D503-1301, D503-1306): -h or --help prints each
+# script's help with status 0 (alone; test.sh's anywhere), and an argument
+# a script doesn't take is refused with status 2; neither makes any call.
 # lib/compose.sh makes that choice (as lib/new-disk-volumes.sh's nd_compose
 # does); the scripts' hints name the command they ran.
 #
@@ -40,18 +43,20 @@ assert_lacks() { if ! grep -qF -- "$3" <<< "$2"; then pass "$1"; else
 
 # ============================================================================
 # Sandbox: copies of the scripts and lib/, one fake app, and the stubs
+# (the app is named moodle and logs its line, since test.sh starts only an app
+# whose URL-change line it knows)
 # ============================================================================
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 M="$WORK/magneto"
-mkdir -p "$M/apps/cmdapp" "$WORK/tools" "$WORK/docker" "$WORK/v1"
+mkdir -p "$M/apps/moodle" "$WORK/tools" "$WORK/docker" "$WORK/v1"
 cp "$REPO/start.sh" "$REPO/stop.sh" "$REPO/logs.sh" "$REPO/status.sh" "$REPO/test.sh" "$M/"
 cp -R "$REPO/lib" "$M/lib"
-cat > "$M/apps/cmdapp/docker-compose.yml" <<'EOF'
+cat > "$M/apps/moodle/docker-compose.yml" <<'EOF'
 services:
   app:
     image: cmd-test-image:latest
-    container_name: cmdapp-web
+    container_name: moodle-web
     environment:
       - SITE_URL=http://${TEST_DOMAIN:-localhost}:${TEST_PORT:-8080}
     ports:
@@ -59,7 +64,7 @@ services:
 EOF
 
 # The tools the scripts use, and nothing else, so a real docker-compose (or docker) on this machine can't answer.
-for t in bash sh dirname basename cat cut grep sed sort head tail tr wc find chmod rm mkdir ls env python3 date mktemp; do
+for t in awk bash sh dirname basename cat cut grep sed sort head tail tr wc find chmod rm mkdir ls env python3 date mktemp; do
   p="$(command -v "$t" 2>/dev/null)" && ln -s "$p" "$WORK/tools/$t"
 done
 LOG="$WORK/calls.log"
@@ -70,13 +75,13 @@ who="$1"; shift
 printf '%s %s\n' "$who" "$*" >> "$STUB_LOG"
 case "$1" in
   version) echo "Docker Compose version v2.99.0-stub" ;;
-  config) echo '{"name":"cmdapp","services":{"app":{"image":"cmd-test-image:latest"}}}' ;;
+  config) echo '{"name":"moodle","services":{"app":{"image":"cmd-test-image:latest"}}}' ;;
   ps)
     case " $* " in
       *" --services "*) [ -n "${STUB_RUNNING:-}" ] && echo app ;;
       *" -q "*) [ -n "${STUB_RUNNING:-}" ] && echo 0123456789ab ;;
-      *" --format json "*) echo '{"Name":"cmdapp-web","Publishers":[{"PublishedPort":8080}],"PublishedPort":8080}' ;;
-      *) echo "NAME  IMAGE  STATUS"; echo "cmdapp-web  cmd-test-image:latest  Up 1 second" ;;
+      *" --format json "*) echo '{"Name":"moodle-web","Publishers":[{"PublishedPort":8080}],"PublishedPort":8080}' ;;
+      *) echo "NAME  IMAGE  STATUS"; echo "moodle-web  cmd-test-image:latest  Up 1 second" ;;
     esac ;;
 esac
 exit 0
@@ -96,10 +101,10 @@ printf 'docker %s\n' "\$*" >> "\$STUB_LOG"
 case "\${1:-}" in
   ps) case " \$* " in
         *" {{.Ports}} "*) echo "0.0.0.0:8080->80/tcp" ;;
-        *) echo "0123456789ab   cmd-test-image:latest   Up   cmdapp-web" ;;
+        *) echo "0123456789ab   cmd-test-image:latest   Up   moodle-web" ;;
       esac ;;
   port) echo "80/tcp -> 0.0.0.0:8080" ;;
-  logs) echo "SITE_URL has changed to http://t2.test.clv:8080 from http://t1.test.clv:8080" ;;
+  logs) echo "  ✓ URL has changed!" ;;
 esac
 exit 0
 EOF
@@ -158,16 +163,16 @@ check_script() {
 }
 
 echo "1. The scripts run the Compose this machine has"
-check_script "start.sh cmdapp" "config --format json" "up -d" "ps" -- ./start.sh cmdapp
-check_script "start.sh cmdapp --cleanup" "down -v" "up -d" -- ./start.sh cmdapp --cleanup
-check_script "start.sh cmdapp --docker-volumes" "up -d" -- ./start.sh cmdapp --docker-volumes
-check_script "stop.sh cmdapp" "down" -- ./stop.sh cmdapp
-check_script "stop.sh cmdapp --cleanup" "down -v" -- ./stop.sh cmdapp --cleanup
-check_script "logs.sh cmdapp" "logs --tail=100" -- ./logs.sh cmdapp
-check_script "logs.sh cmdapp -f app" "logs -f app" -- ./logs.sh cmdapp -f app
-check_script "status.sh cmdapp" "ps --services --filter status=running" "ps -q" -- ./status.sh cmdapp
-check_script "test.sh apps/cmdapp" "up -d" "down" -- ./test.sh apps/cmdapp
-run_in v1 ./test.sh apps/cmdapp
+check_script "start.sh moodle" "config --format json" "up -d" "ps" -- ./start.sh moodle
+check_script "start.sh moodle --cleanup" "down -v" "up -d" -- ./start.sh moodle --cleanup
+check_script "start.sh moodle --docker-volumes" "up -d" -- ./start.sh moodle --docker-volumes
+check_script "stop.sh moodle" "down" -- ./stop.sh moodle
+check_script "stop.sh moodle --cleanup" "down -v" -- ./stop.sh moodle --cleanup
+check_script "logs.sh moodle" "logs --tail=100" -- ./logs.sh moodle
+check_script "logs.sh moodle -f app" "logs -f app" -- ./logs.sh moodle -f app
+check_script "status.sh moodle" "ps --services --filter status=running" "ps -q" -- ./status.sh moodle
+check_script "test.sh apps/moodle" "up -d" "down" -- ./test.sh apps/moodle
+run_in v1 ./test.sh apps/moodle
 assert_eq "... test.sh starts and stops the app three times on v1" "3 4" \
   "$(grep -c '^docker-compose up -d' <<< "$calls") $(grep -c '^docker-compose down' <<< "$calls")"
 
@@ -178,11 +183,11 @@ echo
 echo "2. The hints name the command that ran"
 for machine in plugin v1; do
   if [ "$machine" = v1 ]; then runner="docker-compose"; else runner="docker compose"; fi
-  run_in "$machine" ./start.sh cmdapp
+  run_in "$machine" ./start.sh moodle
   assert_contains "start.sh on $machine: the logs hint" "$out" "For logs: $runner logs -f"
   assert_contains "... the stop hint" "$out" "To stop: $runner down"
   assert_contains "... and the published port" "$out" "http://localhost:8080"
-  RUNNING="" run_in "$machine" ./status.sh cmdapp
+  RUNNING="" run_in "$machine" ./status.sh moodle
   assert_contains "status.sh on $machine, nothing running: the start hint" "$out" "To start: $runner up -d"
 done
 
@@ -192,8 +197,8 @@ done
 echo
 echo "3. A machine with neither stops each script before it runs anything"
 NOCOMPOSE="Docker Compose isn't installed: this machine has neither the docker compose plugin nor docker-compose"
-for script in "./start.sh cmdapp" "./start.sh cmdapp --cleanup" "./stop.sh cmdapp" "./logs.sh cmdapp" \
-  "./status.sh cmdapp" "./test.sh apps/cmdapp"; do
+for script in "./start.sh moodle" "./start.sh moodle --cleanup" "./stop.sh moodle" "./logs.sh moodle" \
+  "./status.sh moodle" "./test.sh apps/moodle"; do
   # shellcheck disable=SC2086  # the script and its arguments, split on purpose
   run_in neither $script
   assert_eq "$script with neither: exit 1" 1 "$rc"
@@ -221,6 +226,41 @@ assert_eq "clv_compose passes its arguments and Compose's status through" "app|r
   "$(printf '%s' "$out" | tr '\n' '|')|$calls"
 run_in v1 bash -c '. lib/compose.sh; set -o | grep -E "^(errexit|nounset|pipefail) " | tr -s " \t" " " | tr "\n" ";"'
 assert_eq "sourcing it changes no shell option" "errexit off;nounset off;pipefail off;" "$out"
+
+# ============================================================================
+# 5. The argument rule: help (0) and refusals (2), with no call at all
+# ============================================================================
+echo
+echo "5. -h or --help prints help (0); an argument a script doesn't take is refused (2); neither calls anything"
+for script in start.sh stop.sh status.sh; do
+  for h in --help -h; do
+    run_in plugin "./$script" "$h"
+    assert_eq "$script $h: exit 0, no call at all" "0|" "$rc|$(cat "$LOG")"
+    assert_contains "... prints its usage" "$out" "Usage Modes:"
+  done
+  run_in plugin bash -c "cd apps/moodle && ../../$script --help"
+  assert_eq "$script --help from the app's folder: exit 0, no call at all" "0|" "$rc|$(cat "$LOG")"
+done
+for args in "start.sh moodle x" "start.sh moodle moodle" "start.sh moodle --bogus" "start.sh --bogus" \
+  "start.sh moodle --help" "stop.sh moodle x" "stop.sh moodle --help" "stop.sh --bogus" "status.sh moodle x" \
+  "status.sh --bogus" "status.sh moodle --help" "test.sh apps/moodle --bogus" "test.sh apps/moodle -x" \
+  "test.sh apps/moodle bad_host" "test.sh apps/moodle t1.example.com t2.example.com 80a" \
+  "test.sh apps/moodle t1.example.com t2.example.com 70000" "test.sh apps/moodle t1.example.com t2.example.com 0" \
+  "test.sh apps/moodle a.example b.example 8080 extra"; do
+  # shellcheck disable=SC2086  # the script and its arguments, split on purpose
+  run_in plugin ./$args
+  assert_eq "$args: exit 2, no call at all" "2|" "$rc|$(cat "$LOG")"
+  assert_contains "... and says nothing ran" "$out" "Nothing was"
+done
+for args in "--help" "-h" "apps/moodle --help" "apps/moodle t1.example.com t2.example.com 9090 -h"; do
+  # shellcheck disable=SC2086  # the arguments, split on purpose
+  run_in plugin ./test.sh $args
+  assert_eq "test.sh $args: exit 0, no call at all" "0|" "$rc|$(cat "$LOG")"
+  assert_contains "... prints its usage" "$out" "Usage: ./test.sh <app-path>"
+done
+run_in plugin ./test.sh apps/moodle t1.example.com t2.example.com 9090 --docker-volumes
+assert_eq "test.sh with both domains, a port and --docker-volumes still runs: exit 0" 0 "$rc"
+assert_contains "... and starts the app" "$calls" "up -d"
 
 echo
 if [ "$FAILED" -eq 0 ]; then

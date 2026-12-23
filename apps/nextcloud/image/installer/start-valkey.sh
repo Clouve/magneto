@@ -10,9 +10,9 @@
 #         exec /clouve/nextcloud/installer/start-valkey.sh
 #     ) &
 #
-# Not as a plain "start-valkey.sh &". Apache, once it is PID 1, sends an ungraceful restart's SIGHUP
-# to every process in the container, and this loop would die of it (entrypoint.sh, step 4, says
-# why). valkey-server runs as www-data, which can read its environment, so it must not hold the
+# Not as a plain "start-valkey.sh &". Apache, once it serves (PID 1 up to 5.0.2, tini's child from
+# 5.0.3), sends an ungraceful restart's SIGHUP to every process the entrypoint started, and this
+# loop would die of it (entrypoint.sh, step 4, says why). valkey-server runs as www-data, which can read its environment, so it must not hold the
 # clouve-ops password.
 #
 # It makes /run/clouve/valkey, owned by www-data with mode 700, so only www-data and root can reach

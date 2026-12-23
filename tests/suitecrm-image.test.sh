@@ -44,6 +44,9 @@
 #     changes owners in the install only from inside the folder it checked, and
 #     loads a dump only as www-data with the client's --sandbox (the scripts,
 #     and sc_in_state and sc_in_dir run against a swap and a link);
+#   - the upgrade's merge of a customer's folder over the new code's, as
+#     www-data: same files dropped, changed ones kept as .kept-N, folders merged,
+#     links moved and never followed;
 #   - Apache and PHP name no version, PHP's sessions run in strict mode, the
 #     clouve-ops sshd forwards nothing and logs to the container's log, and only
 #     sudo and unix_chkpwd keep a set-user-ID or set-group-ID bit.
@@ -63,8 +66,8 @@
 #
 # --image NAME=REF uses an image that is already built (NAME is suitecrm or
 # suitecrm-mariadb); otherwise the test builds it and removes it at the end.
-# Every container and volume is named sc-t-img-* (SUITECRM_TEST_PREFIX changes
-# the sc-t- part). Needs Docker and python3. No network is used after the build.
+# Every container and volume is named sc-t-<pid>-img-* (SUITECRM_TEST_PREFIX changes
+# the sc-t-<pid>- part). Needs Docker and python3. No network is used after the build.
 #
 # Usage: bash tests/suitecrm-image.test.sh [--image NAME=REF]...
 # Exit status: 0 when every check passes, 1 when one fails, 2 without Docker.
@@ -175,12 +178,19 @@ state_redirect='[<>][[:space:]]*"\$(SC_STATE_DIR"?/|SC_STATE["./]|SC_ASIDE|SC_SK
 assert_eq "no command reads or writes a file of the state folder by its path" "" \
   "$(grep -nE "$state_by_path|$state_redirect" <<< "$scripts" | cut -c1-120)"
 # www-data can move tmp/, with root's state folder in it, into any folder of its own. So root deletes nothing in the
-# install: every find that deletes runs as www-data (sc_clear), which can't remove root's state folder. The one in
-# sc_symfony_cache_drop runs in a shell of www-data's too.
+# install: every find that deletes runs as www-data (sc_clear), which can't remove root's state folder. sc_clear's
+# finds are in sc_clear_here, which runs only through sc_in_dir, in the folder sc_clear checked, so its checks and its
+# removals see one folder (D503-602). The one in sc_symfony_cache_drop runs in a shell of www-data's too. The four
+# numbers: deleting finds outside sc_clear_here that aren't sc_symfony_cache_drop's; those in sc_clear_here that are
+# not www-data's in "."; calls of sc_clear_here through sc_in_dir; other calls of it.
 lib_lines="$(logical "$IMAGE_DIR/installer/lib.sh")"
-assert_eq "every find that deletes in the install runs as www-data, from the folder it checked" "0" \
-  "$(grep -E -- '-exec rm' <<< "$lib_lines$NL$upgrade_lines" | grep -v 'sc_in_dir "\$dir" sc_as_www find \. ' |
-    grep -vc '^ *find cache -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2> /dev/null$')"
+clear_here="$(sed -n '/^sc_clear_here() {$/,/^}$/p' <<< "$lib_lines")"
+assert_eq "every find that deletes in the install runs as www-data, from the folder it checked" "0 0 1 0" \
+  "$(grep -E -- '-exec rm' <<< "$(sed '/^sc_clear_here() {$/,/^}$/d' <<< "$lib_lines")$NL$upgrade_lines" |
+    grep -vc '^ *find cache -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2> /dev/null$') $(grep -E -- '-exec rm' <<< "$clear_here" |
+    grep -vc '^ *sc_as_www find \. -mindepth 1 -maxdepth 1 "\$@" -exec rm -rf -- {} + 2> /dev/null$') $(grep -c \
+    '^ *sc_in_dir "\$dir" sc_clear_here ' <<< "$lib_lines") $(grep -v '^sc_clear_here() {$' <<< "$lib_lines$NL$upgrade_lines" |
+    grep 'sc_clear_here' | grep -vc '^ *sc_in_dir "\$dir" sc_clear_here ')"
 assert_eq "and upgrade.sh removes nothing in the install as root" "0" \
   "$(grep -vE '^[[:space:]]*(up_skip|up_failed|up_log|sc_log|sc_warn|sc_err|echo|printf) ' <<< "$upgrade_lines" |
     grep -cE '(^|[;&|(]|then |do |else )[[:space:]]*(sc_in_dir [^ ]+ )?rm -[a-z]*[rf][a-z]* -- (public|legacy|cache)')"
@@ -199,7 +209,7 @@ if ! sc_image suitecrm; then
 else
   image="${SC_IMAGE[suitecrm]}"
   # in_image SCRIPT: runs a bash script in a container of the image that starts nothing else.
-  in_image() { docker run --rm --name "${SC_PREFIX}look" --network none --entrypoint bash "$image" -c "$1" 2>&1; }
+  in_image() { docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --name "${SC_PREFIX}look" --network none --entrypoint bash "$image" -c "$1" 2>&1; }
 
   assert_eq "the package is SuiteCRM $VERSION" "$VERSION" "$(in_image 'cat /clouve/suitecrm/app/VERSION')"
   # The build checks the zip against the Dockerfile's checksum before anything else (above), and then moves some PHP
@@ -214,7 +224,7 @@ else
   # the kept zip, or from Composer\InstalledVersions through the package's own autoloader.
   versions_in() {
     # shellcheck disable=SC2016  # PHP code
-    docker run --rm --name "${SC_PREFIX}look" --network none --memory 1g -e "T_FIXED=$fixed" -e "T_WHERE=$1" \
+    docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --name "${SC_PREFIX}look" --network none --memory 1g -e "T_FIXED=$fixed" -e "T_WHERE=$1" \
       --entrypoint php "$image" -r '
         $app = "/clouve/suitecrm/app";
         if (getenv("T_WHERE") === "zip") {
@@ -245,7 +255,7 @@ else
   # is the package's file, apart from the keep-list, which the image patches in the package alone (patch-keep-list.sh).
   # shellcheck disable=SC2016  # PHP code
   assert_eq "every file in the kept zip is the same as the package's, the keep-list aside" "0 differ, 0 missing" \
-    "$(docker run --rm --name "${SC_PREFIX}look" --network none --memory 1g --entrypoint php "$image" -r '
+    "$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --name "${SC_PREFIX}look" --network none --memory 1g --entrypoint php "$image" -r '
         $zip = new ZipArchive();
         $zip->open(glob("/clouve/suitecrm/SuiteCRM-*.zip")[0]);
         $differ = $missing = 0;
@@ -361,7 +371,7 @@ else
   # The upgrade's state file, on a folder with room for one page of data: a write that doesn't fit must fail and
   # leave the file as it was, phase included. Losing the phase would make the next start take a half-upgraded site
   # for one with nothing under way.
-  state="$(docker run --rm --name "${SC_PREFIX}state" --network none --memory 1g \
+  state="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --name "${SC_PREFIX}state" --network none --memory 1g \
     --tmpfs /var/www/html/tmp/clouve-backup:size=8k,mode=0700 --entrypoint bash "$image" -c '
       . /clouve/suitecrm/installer/lib.sh
       sc_state_set phase=upgrade from=8.9.1 to=8.10.2 attempts=1 reason=first || echo "first write failed"
@@ -459,6 +469,44 @@ else
       sc_db_cnf_www; flock /run/clouve/upgrade.lock sleep 20 & sleep 1
       DATABASE_HOST=db DATABASE_NAME=suitecrm DATABASE_USER=u DATABASE_PASSWORD=p /clouve/suitecrm/installer/upgrade.sh --finish-as-is > /dev/null 2>&1
       echo "$? $(stat -c "%U %G %a" /run/clouve-www/db.cnf 2>&1)"; kill %1 2>/dev/null' 2>&1 | tail -n 1)"
+  # upgrade.sh's up_merge, which puts a folder of the customer's back over the new code's after an upgrade, as
+  # www-data: a file with the same name and bytes is dropped, one with other bytes is kept beside the new code's as
+  # .kept-1 (or the next free number), folders are merged at every depth, names that start with a dot move too, a
+  # link moves as a link and is never followed (where the other side has a file, one with the link's target's bytes
+  # too, or a folder of that name), and
+  # FROM is gone at the end. Its two definitions are read out of upgrade.sh as they are.
+  merge_case="$(cat <<'MERGE'
+. /clouve/suitecrm/installer/lib.sh
+eval "$(awk '/^up_merge_script=/ {p = 1} p {print} p && /^up_merge\(\) \{/ {f = 1} f && /^}$/ {exit}' /clouve/suitecrm/installer/upgrade.sh)"
+command -v up_merge > /dev/null || { echo "no up_merge"; exit 0; }
+export LC_ALL=C
+before="$(md5sum /etc/passwd) $(ls -A /root | xargs)"
+echo secret > /root/secret && chmod 600 /root/secret
+m=/var/www/html/m && mkdir -p $m/from/sub/deep $m/into/sub $m/into/linkdir && cd $m
+echo same > from/same && echo same > into/same
+echo new > from/diff && echo old > into/diff
+echo new2 > from/d2 && echo old2 > into/d2 && echo first > into/d2.kept-1
+echo only > from/only && echo hidden > from/.hidden && echo dots > from/..dots
+echo a > from/sub/a && echo s > from/sub/s && echo s > into/sub/s && echo deep > from/sub/deep/d
+ln -s /etc/passwd from/link && echo plain > into/link
+ln -s /root from/linkdir
+ln -s /root/secret from/lonely
+echo eq > /srv/eq && ln -s /srv/eq from/eqlink && echo eq > into/eqlink
+chown -hR www-data:www-data $m
+up_merge $m/from $m/into; printf "rc=%s " "$?"
+if [ -e from ] || [ -L from ]; then printf "from=left | "; else printf "from=gone | "; fi
+cd into && find . -mindepth 1 | sort | while read -r p; do
+  if [ -L "$p" ]; then printf "%s -> %s | " "$p" "$(readlink "$p")"
+  elif [ -d "$p" ]; then printf "%s/ | " "$p"
+  else printf "%s = %s | " "$p" "$(cat "$p")"; fi
+done
+rm /root/secret /srv/eq
+[ "$before" = "$(md5sum /etc/passwd) $(ls -A /root | xargs)" ] && echo "outside=unchanged" || echo "outside=changed"
+MERGE
+)"
+  assert_eq "up_merge drops same files, keeps changed ones as .kept-N, merges folders and never follows a link" \
+    "rc=0 from=gone | ./..dots = dots | ./.hidden = hidden | ./d2 = old2 | ./d2.kept-1 = first | ./d2.kept-2 = new2 | ./diff = old | ./diff.kept-1 = new | ./eqlink = eq | ./eqlink.kept-1 -> /srv/eq | ./link = plain | ./link.kept-1 -> /etc/passwd | ./linkdir/ | ./linkdir.kept-1 -> /root | ./lonely -> /root/secret | ./only = only | ./same = same | ./sub/ | ./sub/a = a | ./sub/deep/ | ./sub/deep/d = deep | ./sub/s = s | outside=unchanged" \
+    "$(in_image "$merge_case" | tail -n 1)"
   # When the state folder is not at tmp/clouve-backup but a folder of root's of that name is elsewhere on the volume
   # (tmp/ was moved with it inside), the start says where, quoted, and what to do.
   # shellcheck disable=SC2016  # the script is for the bash inside the container
@@ -507,7 +555,7 @@ if ! sc_image suitecrm-mariadb; then
   fail "the database image builds or is on this machine"
 else
   db_image="${SC_IMAGE[suitecrm-mariadb]}"
-  in_db_image() { docker run --rm --name "${SC_PREFIX}dblook" --network none --entrypoint bash "$db_image" -c "$1" 2>&1; }
+  in_db_image() { docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --name "${SC_PREFIX}dblook" --network none --entrypoint bash "$db_image" -c "$1" 2>&1; }
   assert_contains "the server is MariaDB 12.3" "$(in_db_image 'mariadbd --version')" " 12.3."
   assert_eq "tini runs the wrapper, which runs mariadbd" \
     '["/usr/bin/tini","--","/usr/local/bin/clouve-entrypoint.sh"] ["mariadbd"]' \
@@ -588,17 +636,17 @@ if [ -n "${SC_IMAGE[suitecrm-mariadb]:-}" ] && docker image inspect "${SC_IMAGE[
   sc_new_disk "$V"
   start_db() {
     docker rm -f "$D" >/dev/null 2>&1
-    docker run -d --name "$D" --network none --memory 1g -v "$V:/var/lib/mysql" \
+    docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$D" --network none --memory 1g -v "$V:/var/lib/mysql" \
       -e MYSQL_DATABASE=suitecrm -e MYSQL_USER=suitecrm -e "MYSQL_PASSWORD=$ROOT_PW-u" -e "MYSQL_ROOT_PASSWORD=$ROOT_PW" \
       "$db_image" >/dev/null
   }
   db_answers() { docker exec "$D" healthcheck.sh --connect --innodb_initialized; }
   # set_line VERSION: writes the data directory's recorded version, as the server's own user.
   set_line() {
-    docker run --rm --network none -v "$V:/v" "$SC_SHAPER" \
+    docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$V:/v" "$SC_SHAPER" \
       sh -c 'printf "%s\n" "$1" > /v/mariadb_upgrade_info && chown "$(stat -c %u:%g /v/ibdata1)" /v/mariadb_upgrade_info' _ "$1"
   }
-  recorded() { docker run --rm --network none -v "$V:/v:ro" "$SC_SHAPER" cat /v/mariadb_upgrade_info 2>/dev/null; }
+  recorded() { docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$V:/v:ro" "$SC_SHAPER" cat /v/mariadb_upgrade_info 2>/dev/null; }
 
   start_db
   if sc_wait_for 120 db_answers; then
@@ -617,7 +665,7 @@ if [ -n "${SC_IMAGE[suitecrm-mariadb]:-}" ] && docker image inspect "${SC_IMAGE[
   set_line "13.0.2-MariaDB"
   start_db
   sc_wait_for 60 bash -c "! [ \"\$(docker inspect --format '{{.State.Running}}' $D 2>/dev/null)\" = true ]"
-  log="$(docker logs "$D" 2>&1)"
+  whole_log "$D"; log="$DOCKER_LOG"
   assert_eq "a data directory from MariaDB 13.0 stops the container" "false" \
     "$(docker inspect --format '{{.State.Running}}' "$D" 2>/dev/null)"
   if [ "$(docker inspect --format '{{.State.ExitCode}}' "$D" 2>/dev/null)" != 0 ]; then
@@ -638,7 +686,7 @@ if [ -n "${SC_IMAGE[suitecrm-mariadb]:-}" ] && docker image inspect "${SC_IMAGE[
     fail "a data directory from MariaDB 12.1 starts"
     docker logs --tail 15 "$D" 2>&1 | sed 's/^/       | /'
   fi
-  sc_wait_for 60 bash -c "docker run --rm --network none -v $V:/v:ro $SC_SHAPER grep -q '^12\.3\.' /v/mariadb_upgrade_info"
+  sc_wait_for 60 bash -c "docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v $V:/v:ro $SC_SHAPER grep -q '^12\.3\.' /v/mariadb_upgrade_info"
   assert_eq "and the automatic upgrade records the new version" "$first" "$(recorded)"
   assert_eq "the root password is in no log line" "0" "$(sc_count_secrets_in_log "$D" "$ROOT_PW")"
 fi

@@ -54,7 +54,7 @@ services:
       suitecrm-mariadb:
         condition: service_healthy
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${TEST_PORT:-8080}:8080"
     environment:
       # Database Configuration
       DB_TYPE: mysql
@@ -69,7 +69,7 @@ services:
       ADMIN_EMAIL: admin@example.com
       ADMIN_PASSWORD: Admin@123
       # URL Configuration
-      PUBLIC_URL: http://localhost:8080
+      PUBLIC_URL: http://localhost:${TEST_PORT:-8080}
       
       INSTALL_DEMO_DATA: "true"
 
@@ -77,14 +77,10 @@ services:
       ENABLE_SUITECRM_INTEGRATION: "true"
       # SuiteCRM Connection Configuration
       SUITECRM_URL: http://suitecrm:80
-      SUITECRM_ADMIN_USER: admin
-      SUITECRM_ADMIN_PASSWORD: Admin@123
-      # SuiteCRM Database Configuration (for OAuth2 client setup)
-      SUITECRM_DB_HOST: suitecrm-mariadb
-      SUITECRM_DB_PORT: 3306
-      SUITECRM_DB_NAME: suitecrm
-      SUITECRM_DB_USER: suitecrm
-      SUITECRM_DB_PASSWORD: suitecrm_password
+      # The link's own OAuth2 client in SuiteCRM: SuiteCRM's start makes it with this secret (CLV_CRM_LINK_SECRET on
+      # the suitecrm service, the same value), and LimeSurvey's plugin signs in with it. LimeSurvey gets no SuiteCRM
+      # password.
+      SUITECRM_LINK_CLIENT_SECRET: crm_link_dev_secret
       # Same value as on the limesurvey-mariadb service. See its comment.
       CLOUVE_OPS_PASSWORD: clouve_ops_dev_password
     volumes:
@@ -124,7 +120,7 @@ services:
       suitecrm-mariadb:
         condition: service_healthy
     ports:
-      - "8081:80"
+      - "127.0.0.1:8081:80"
     environment:
       # Database Configuration
       DATABASE_HOST: suitecrm-mariadb
@@ -137,6 +133,8 @@ services:
       SUITECRM_ADMIN_USER: admin
       SUITECRM_ADMIN_PASSWORD: Admin@123
       SUITECRM_INSTALL_DEMO_DATA: "no"
+      # Same value as SUITECRM_LINK_CLIENT_SECRET on the limesurvey service. See its comment.
+      CLV_CRM_LINK_SECRET: crm_link_dev_secret
       # Same value as on the limesurvey-mariadb service. See its comment.
       CLOUVE_OPS_PASSWORD: clouve_ops_dev_password
     volumes:
@@ -162,7 +160,7 @@ services:
       suitecrm-mariadb:
         condition: service_healthy
     ports:
-      - "8082:80"
+      - "127.0.0.1:8082:80"
     environment:
       MAGNETO_AGENT_USERNAME: admin
       MAGNETO_AGENT_PASSWORD: Admin@123

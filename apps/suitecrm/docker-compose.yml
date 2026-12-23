@@ -43,7 +43,7 @@ services:
     container_name: suitecrm_app
     restart: unless-stopped
     ports:
-      - "${TEST_PORT:-8080}:80"
+      - "127.0.0.1:${TEST_PORT:-8080}:80"
     environment:
       # Database configuration
       DATABASE_HOST: suitecrm-mariadb
@@ -68,7 +68,7 @@ services:
     container_name: suitecrm_magneto_agent
     restart: unless-stopped
     ports:
-      - "${MAGNETO_AGENT_PORT:-8081}:80"
+      - "127.0.0.1:${MAGNETO_AGENT_PORT:-8081}:80"
     environment:
       MAGNETO_AGENT_USERNAME: admin
       MAGNETO_AGENT_PASSWORD: Admin@123

@@ -50,6 +50,12 @@
 # devenv/rig --set <rig> on a rig's own machine or set REGISTRY); a local build
 # tags r0.clv.zone/e2eorg/<image>, the names the compose files run.
 #
+# Clouve's own label: the app images' Dockerfiles set io.clouve.signal=1, which
+# only Clouve's own listings may carry. A push to a project that isn't Clouve's
+# own (e2eorg, a plain push's, is one) sets it to 0 on every image, on both
+# platforms. Pushes to clouveinc, clouveinc4, clouveinc8, clouveinc327 and
+# gcr.io, and every local build, keep what the Dockerfiles say.
+#
 # New-disk gate: build-uat.sh and build-prod.sh set NEW_DISK_GATE=1. With it and
 # --push, every app about to be pushed must have passed
 # tests/new-disk-start.test.sh on its current source (it starts the app the way
@@ -404,6 +410,15 @@ new_disk_gate() {
 # Determine script directory early for usage function
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# -h or --help, alone, prints the usage (status 0). An argument it doesn't take is refused with status 2 below, before
+# any docker call (D503-1306).
+case "$#:${1:-}" in
+    1:-h | 1:--help)
+        show_usage
+        exit 0
+        ;;
+esac
+
 if [ $# -lt 1 ]; then
     echo "Error: Application/bundle name or option is required"
     echo ""
@@ -540,10 +555,10 @@ while [ $# -gt 0 ]; do
             exit 1
             ;;
         *)
-            echo "Unknown argument: $1"
-            echo ""
-            show_usage
-            exit 1
+            echo "Unknown argument: $1. Nothing was changed." >&2
+            echo "" >&2
+            show_usage >&2
+            exit 2
             ;;
     esac
     shift
@@ -909,6 +924,45 @@ print_tags_for() {
 }
 
 # ============================================================================
+# Clouve's own image label (D503-1272)
+# ============================================================================
+# The Dockerfiles of the images with the signal writer set io.clouve.signal=1.
+# thermo (src/utils/marketplace/firstParty.js) refuses to stage or download a
+# listing whose image says 1 unless its organization is a house organization
+# (CLV_HOUSE_ORG_IDS), so an image pushed for anyone else must say 0. buildx's
+# --label wins over the Dockerfile's LABEL; a label can't be removed, only set.
+# HOUSE_PROJECTS are Clouve's own Harbor projects: clouveinc (the AI Assistant's
+# image) everywhere, and the house organizations' clouveinc4 on the rigs,
+# clouveinc8 on dev and UAT and clouveinc327 on prod. A new environment's goes
+# here too: at 0, thermo couldn't refuse Clouve's own listing when
+# CLV_HOUSE_ORG_IDS misses its organization, and its alerts would stay silent.
+# gcr.io holds Clouve's own images only.
+HOUSE_PROJECTS="clouveinc clouveinc4 clouveinc8 clouveinc327"
+
+# house_registry REF: true when REF (a registry and its project) is one of
+# HOUSE_PROJECTS on any host, or is on gcr.io.
+house_registry() {
+    local ref="${1#*://}" host project p
+    host="$(registry_host "$ref")"
+    if [ "$host" = gcr.io ] || [[ "$host" == *.gcr.io ]]; then
+        return 0
+    fi
+    [[ "$ref" == */* ]] || return 1
+    project="${ref#*/}"
+    project="${project%%/*}"
+    for p in $HOUSE_PROJECTS; do
+        [ "$project" = "$p" ] && return 0
+    done
+    return 1
+}
+
+LABEL_ARGS=()
+if [ "$PUSH_IMAGES" = true ] && ! house_registry "$IMAGE_REGISTRY"; then
+    LABEL_ARGS=(--label io.clouve.signal=0)
+    echo "Images get the label io.clouve.signal=0: $IMAGE_REGISTRY isn't one of Clouve's own projects"
+fi
+
+# ============================================================================
 # Determine target image directory
 # ============================================================================
 APP_IMAGE_DIR="$TARGET_DIR/image"
@@ -1142,6 +1196,7 @@ if [ "$PUSH_IMAGES" = true ]; then
         "${TAG_ARGS[@]}" \
         --provenance=false \
         --pull \
+        "${LABEL_ARGS[@]}" \
         --push \
         .; then
         echo "✓ $DISPLAY_NAME multi-platform image built and pushed successfully!"
@@ -1199,6 +1254,7 @@ if [ ${#CONTAINER_CONFIGS[@]} -gt 0 ]; then
                 "${TAG_ARGS[@]}" \
                 --provenance=false \
                 --pull \
+                "${LABEL_ARGS[@]}" \
                 --push \
                 "${dockerfile_args[@]}" \
                 "$build_context"; then

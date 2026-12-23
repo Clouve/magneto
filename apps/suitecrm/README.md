@@ -61,8 +61,9 @@ The app container:
 | --- | --- |
 | `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER`, `DATABASE_PASSWORD` | The database. The port is 3306 when it isn't set. The others are required. The password can hold any character. |
 | `SUITECRM_URL` | The site's address, for example `https://crm.example.com`. Required. It needs `http://` or `https://` and a host name. A value without them is left out with a warning, and the address SuiteCRM has stays. |
-| `SUITECRM_ADMIN_USER`, `SUITECRM_ADMIN_PASSWORD` | The first admin. A new install sets them. They stay in the container's environment, Apache's included, because the AI Assistant reads the password from there to give the admin their first password back. |
+| `SUITECRM_ADMIN_USER`, `SUITECRM_ADMIN_PASSWORD` | The first admin. A new install sets them. tini, PID 1, keeps them in its environment, because the AI Assistant reads the password from there to give the admin their first password back. No other process has the password (from 5.0.3): SuiteCRM's installer gets it on stdin. A first start without it stops at the install gate and changes nothing. An installed site starts without it. |
 | `SUITECRM_INSTALL_DEMO_DATA` | `yes`, `true` or `1` installs SuiteCRM's demo records with a new install. Anything else doesn't. |
+| `CLV_CRM_LINK_SECRET` | The Customer Kit only (from 5.0.3): the secret of the link's own OAuth2 client, which LimeSurvey gets as `SUITECRM_LINK_CLIENT_SECRET`. With it, every start sets up the link (below). The standalone listing has none, and the start then does nothing for the link. |
 | `CLOUVE_OPS_PASSWORD` | Set by the platform when the deployment has the AI Assistant. Without it no sshd starts. |
 
 The entrypoint also puts `SUITECRM_DB_HOST`, `SUITECRM_DB_PORT`, `SUITECRM_DB_NAME`, `SUITECRM_DB_USER` and
@@ -74,28 +75,40 @@ official MariaDB image does, and `CLOUVE_OPS_PASSWORD`.
 
 ## What happens at every start
 
-The entrypoint runs as root and ends by becoming Apache, which is PID 1 from then on.
+tini is PID 1 (from 5.0.3) and runs the entrypoint as its child. The entrypoint runs as root and ends by becoming
+Apache, the container's main process. tini keeps the container's whole environment, which is what the AI Assistant
+reads, and the container ends when Apache does. Up to 5.0.2 Apache was PID 1.
 
-1. It checks the variables and starts the `clouve-ops` sshd, when `CLOUVE_OPS_PASSWORD` is set. The password
-   then leaves its environment, so Apache, PHP and the background jobs never have it.
+1. It checks the variables. Then it keeps the passwords in variables of its own and takes
+   `SUITECRM_ADMIN_PASSWORD`, `CLOUVE_OPS_PASSWORD`, `CLV_CRM_LINK_SECRET`, `DATABASE_PASSWORD` and
+   `SUITECRM_DB_PASSWORD` out of its environment, so nothing it starts has them: not Apache, PHP or the background
+   jobs. A step that needs one gets it on stdin: the `clouve-ops` sshd (started when `CLOUVE_OPS_PASSWORD` is
+   set), SuiteCRM's installer, and the steps that write the database password into SuiteCRM's settings. Steps that
+   run as `www-data` start with an empty environment plus the settings they read. The database client's options
+   file and the upgrade's copy of the database password are root's files in `/run/clouve`, mode 600, removed
+   before Apache starts.
 2. It sizes Apache's worker limit from the container's memory limit: the limit minus 450 MB, divided by 90 MB,
    and at least 4. That is 6 workers at 1 GB and 17 at 2 GB.
-3. It gives the volume's top folder to `www-data` when it is root's, as on a new cluster disk.
+3. It reads the note that a stopped start left, and removes it. Nothing else on the volume changes before the
+   decision in step 5.
 4. It starts the stand-in for the health check (below) and waits for the database, up to 5 minutes.
-5. It decides what the volume holds and acts on it (the table below).
+5. It decides what the volume holds and acts on it (the table below). An install, new or again, comes in this
+   order: the owner's password has to be there, the record says `installing`, the volume's top folder goes to
+   `www-data` when it is root's, as on a new cluster disk, and then the install runs, under a time limit.
 6. It writes the database settings and the site address from the environment into SuiteCRM's own files
    (`public/legacy/config.php` and `.env.local`), so a copied or restored deployment and a rotated database
    password work at the next start. It makes `www-data` an allowed cron user, removes `config_si.php` if one is
    left (SuiteCRM's installer writes the admin's and the database's passwords into it), and closes the OAuth2
    keys, the key that encrypts stored mail passwords and the settings files to other users.
-7. It starts the two background loops and becomes Apache.
+7. In the Customer Kit (`CLV_CRM_LINK_SECRET` set), it sets up LimeSurvey's link (below).
+8. It starts the two background loops and becomes Apache.
 
 | What the volume and the database hold | What the start does |
 | --- | --- |
 | The AI Assistant's restore is under way (`tmp/clouve-backup/restore-in-progress`) | It waits until the marker is gone, then decides |
-| No SuiteCRM, and no tables in the database | A new install |
-| No SuiteCRM, but tables in the database | It stops and changes nothing. SuiteCRM's installer drops the database it installs into. |
-| An install that was cut off | It clears what that install left and installs again |
+| No SuiteCRM and no record of one, a new volume, and no tables in the database | A new install |
+| No SuiteCRM in any other case | It stops at the install gate (below) and waits, with nothing changed |
+| An install that was cut off | It clears what that install left and installs again. It stops at the install gate when the database holds users an install doesn't make |
 | The image's version, finished | Nothing to do |
 | An older version | The in-place upgrade |
 | An upgrade that was cut off | It picks the upgrade up from its state file or its backup |
@@ -103,6 +116,39 @@ The entrypoint runs as root and ends by becoming Apache, which is PID 1 from the
 | A newer version | It stops and changes nothing |
 | Between two versions, with no backup the image can trust | It waits for a person, with SuiteCRM not started |
 | SuiteCRM on the volume, and a database without SuiteCRM's tables | It waits for a person, with SuiteCRM not started |
+
+### The Customer Kit's link
+
+From 5.0.3, LimeSurvey's plugin signs in to SuiteCRM with an OAuth2 client of its own, as a user that may only create
+leads and cases. It no longer holds the main admin's password or SuiteCRM's database password. At every start of a
+kit's SuiteCRM, `installer/link-setup.php` runs as `www-data`, with the secret on stdin, and makes or puts right:
+
+- the user `limesurvey-link` ("LimeSurvey link"): not an admin, portal-only (so it is in no Assigned to list and
+  can't sign in to SuiteCRM's pages), and with a password hash that no password matches;
+- the role "LimeSurvey link", that user's only role: Leads and Cases enabled, edit at Owner, every other right None,
+  every other module disabled. The user is in no security group, since a group's role adds rights;
+- the OAuth2 client "LimeSurvey Integration (Clouve)", id `789aa2c1-b3d0-4e01-8c99-ddac7afa01c9`: client
+  credentials, the secret's SHA-256, the link's user;
+- four logic hooks, by the path of the image's file `/clouve/suitecrm/installer/link-hooks/LinkRecordOwner.php`
+  (root's): `before_acl_check` in `custom/modules/logic_hooks.php`, the hook file SuiteCRM runs for every module,
+  `before_save` in `custom/modules/Leads/logic_hooks.php` and `custom/modules/Cases/logic_hooks.php`, and
+  `after_delete` in `custom/modules/OAuth2Tokens/logic_hooks.php`. Other hooks in those files stay. For the link's
+  user only, `before_acl_check` allows a create of a lead or a case and refuses everything else in every module (a
+  read, a list, a change, a delete, an export), whoever the record's owner is and whatever the role gives. So a module
+  installed after the start, which the role has no rights for, is closed to the link too. In the V8 API, the image's
+  fixed copies of ModuleService.php and RelationshipService.php refuse the link the same things before any of this
+  runs; the role and the hooks hold on a site whose copies were changed, where the start leaves them. `before_save` writes the
+  link's user as the creator of what it creates. `after_delete` removes the row of a link token that signed out
+  (`/Api/V8/logout`).
+
+It also removes the link's tokens that signed out or expired. A record the link makes keeps the assignee SuiteCRM
+gives it: none for a lead, and AOP's choice for a case. Its "Created by" is "LimeSurvey link".
+
+The user is turned on last, once the role, the client and the hooks are checked. When a step fails, the start logs
+`[suitecrm] WARNING: the Customer Kit's link was not set up: <why>`, turns the link's user off, removes every token of
+the link's client and goes on: SuiteCRM serves, and LimeSurvey's Check Status shows that the link's user is off. The
+next start tries again. A 5.0.2 image on the same volume ignores the user, role, client and hooks; SuiteCRM logs
+"Unable to load custom logic file" for the hooks and works as before.
 
 Everything that writes into the install, or runs SuiteCRM's PHP, runs as `www-data`. Root reads text only. Root
 changes the install in two places, both in the upgrade: it renames the customer's upload folders out of
@@ -135,6 +181,43 @@ of root's, and follows three rules:
 - Root runs no file that `www-data` can write. `settings.php`, `cron-user.php`, `scheduler-setting.php` and
   `keep-list.php` load SuiteCRM's files, so they run as `www-data` and refuse to run as root.
 
+### When a start stops at the install gate
+
+From 5.0.3 a start installs only when a record that `www-data` can't write allows it (D503-1222). Everything the
+image used to decide from belongs to `www-data`: the code, the database's tables and the volume's top folder. Code
+that ran as `www-data` could take them all away, leave a file that SuiteCRM's installer loads, and have the next start
+run it with the owner's password. The record is in the state folder, `tmp/clouve-backup`:
+
+| File | What it says |
+| --- | --- |
+| `installing` | A first install began (UTC). It goes when the install finishes |
+| `installed` | A first install finished here, or a start found the site installed (UTC). A site from before 5.0.3 gets it at its first start with this image, before that start runs any of the site's code |
+| `last-good` | The last start that found the site installed (UTC) |
+
+With `installed` there, nothing is ever installed on the volume again. With `installing`, or 5.0.2's stamp, a cut-off
+install is done again. With neither, a start installs only on a new volume (nothing but `lost+found` and the state
+folder) with an empty database. A start that has already run the site's own code, for an upgrade, installs nothing
+either way: if the site is gone when it looks again, it ends, and the next start decides from the beginning.
+
+Any other start stops: it changes nothing on the site, logs one line that starts with `[clouve-start] STOPPED suitecrm:`
+and says why, leaves the note `needs-attention` (above), and waits with the page "SuiteCRM needs attention" and the
+sshd up. That line is the one Clouve's alert counts.
+
+| The line says | What to do |
+| --- | --- |
+| "SuiteCRM's files are gone" or "SuiteCRM's files and its database tables are gone" | Restore the deployment from a backup from before the date the line gives. Never remove `installed` to get a new install: find out first what took the files away |
+| "the volume holds no SuiteCRM, but the database ... already has ... tables" | The volume was lost or swapped, or the deployment points at another deployment's database. Put the volume back or restore it. Only when the database really is to be made again, empty it first |
+| "SuiteCRM isn't installed on this volume, but the volume isn't new" | Restore the deployment from a backup. If there never was a site on it, empty the volume |
+| "SUITECRM_ADMIN_PASSWORD is empty" | Give the deployment the owner's password, then start it again. An installed site starts without it |
+| "SuiteCRM's first install didn't finish within ..." | Start the container again: it installs from the start. When it stops the same way again, look at the database and the disk |
+| "an install into another database ... was cut off on this volume" | Start the container with the database it was installing into, or remove `/var/www/html/.clouve-install-in-progress` and `tmp/clouve-backup/installing` once it is certain that this database may be dropped and made again |
+| "an install was cut off on this volume, but the database ... holds ... users" | People have worked in that database. If this is a working site, remove `/var/www/html/.clouve-install-in-progress` and `tmp/clouve-backup/installing` |
+| "is not a file of root's, so it is not this image's install stamp" | Remove `/var/www/html/.clouve-install-in-progress` |
+| "the volume holds SuiteCRM's files but no readable VERSION" | A way back stopped half-way, or someone removed `VERSION`. When the line goes on with "No state folder is at tmp/clouve-backup, and one of root's is at ...", a way back stopped because code that runs as `www-data` moved `tmp/` away with the state folder in it, and the line names where it is now. As `www-data`, rename the `tmp/` that is there now, move the `tmp/` that holds the state folder back to `/var/www/html/tmp`, and restart: the next start goes back from its backup. Ask why code that runs as `www-data` did that: the site may have been taken over. Without that note, restore the deployment from a backup |
+
+The waiting container looks at the site again within seconds of a change, except after the time limit, which takes a
+restart. A stop request keeps this note, so the next start's line and note still give the time the first stop began.
+
 ### When the container waits for a person
 
 Some sites must not be started, and no restart can repair them: a site between two versions without a backup,
@@ -151,15 +234,17 @@ The AI Assistant can't read the container's log, so the waiting container also l
 
 | Key | What it holds |
 | --- | --- |
-| `reason` | What was found, in the words of the `[clouve-upgrade] FAILED` line. It never holds a password |
+| `reason` | What was found, in the words of the `[clouve-upgrade] FAILED` or `[clouve-start] STOPPED` line. It never holds a password |
 | `since` | When the wait began, in UTC |
 | `from` | The version on the volume, as the line names it (`unfinished` for a site between two versions) |
 | `to` | The image's version |
-| `kind` | `repair` when a person has to repair the site, `restore` while the AI Assistant's restore is under way |
+| `kind` | `repair` when a person has to repair the site, `restore` while the AI Assistant's restore is under way, `password` when the deployment's settings have no owner's password |
+| `last_good` | The last start that found the site installed, in UTC, or nothing |
 
 The note is there only while the container waits: the entrypoint writes it when the wait begins and removes it
-when the wait ends or the container stops, and a new start removes one that was left behind. The LimeSurvey
-image's `clouve/needs-attention` has the same five keys. One wait has no note: while a state folder that was moved
+when the wait ends or the container stops, and a new start removes one that was left behind. (A stop at the install
+gate leaves its note on the volume when the container stops.) The LimeSurvey image's `clouve/needs-attention` has the
+same six keys. One wait has no note: while a state folder that was moved
 aside (`tmp/clouve-backup.untrusted-<time>`) is on the volume and no state folder is there, the image makes no new
 one. Staff put the old folder back with `mv`, and a new folder of that name would turn that step into a move into
 it. The moved-aside folder's own name then says why the container waits.
@@ -191,12 +276,15 @@ restore is under way, and "SuiteCRM needs attention" when the container waits fo
 
 `install.sh` copies the package from the image to the volume as `www-data`, runs SuiteCRM's installer as
 `www-data`, removes `config_si.php`, makes the OAuth2 key pair for the API, switches the scheduler on and
-removes its stamp. On the volume everything is `www-data`'s, folders 2755 and files 0644, as SuiteCRM's install
+removes its stamp. It has 30 minutes for all of it, or `CLOUVE_INSTALL_LIMIT_SECONDS` (30 to 86400); a first install
+took 30 to 41 s on Clouve's test machine. Past the limit the start stops at the install gate. On the volume everything is `www-data`'s, folders 2755 and files 0644, as SuiteCRM's install
 guide asks. In the image the package is root's. The stamp, `/var/www/html/.clouve-install-in-progress`, is
 there from the first step to the last. A start that finds it knows the install never finished, clears the
-volume and installs again. It refuses when the database holds more than one user: a cut-off install has made
-only the admin, and a database that people have worked in is not dropped on the stamp's word. An install with
-demo records (`SUITECRM_INSTALL_DEMO_DATA`) makes users of its own, so there the user count is not checked.
+volume and installs again. It refuses when the database holds more than one user besides SuiteCRM's demo users
+(their ids start with `seed_`): a cut-off install has made only the admin, and the demo users with demo records
+(`SUITECRM_INSTALL_DEMO_DATA`), and a database that people have worked in is not dropped on the stamp's word.
+The stamp has to be a file of root's: when anything else is there, as when the install couldn't remove it at its
+end, the start stops and changes nothing until a person removes it.
 
 ## The upgrade from an older version
 
@@ -334,7 +422,7 @@ TLS ends at the ingress and the pod serves plain HTTP. `apache-clouve.conf` does
   172.16.0.0/12, 192.168.0.0/16), which is what the ingress has. SuiteCRM's sign-in throttle then counts people.
   Without it, 50 failed sign-ins from anywhere lock everyone out for half an hour.
 
-The same file has four more rules:
+The same file has five more rules:
 
 - The access log, which is the container's log, has each request's method and path, without the query string
   and without the Referer. Password-reset links and API tokens travel in both. A value that is part of the
@@ -348,6 +436,10 @@ The same file has four more rules:
   and JavaScript files come as a download (`Content-Disposition: attachment`). Images still show in SuiteCRM's
   pages. A browser that won't show a PDF in a sandbox downloads it instead.
 - The web root gives no folder listing.
+- A keep-alive connection that goes quiet is closed after 5 s (`KeepAliveTimeout 5`, Debian's own value, set on
+  purpose). The clusters' Traefik drops a quiet connection to the app after 4 s, so it always lets go first. With a
+  shorter timeout Apache would close first, and a POST sent at that moment would come back 502
+  (`tests/kit-keepalive-measure.sh` measures both values through a Traefik set up as the clusters' is).
 - Apache's `Server` header says `Apache` and no version, and its error pages carry no signature. PHP sends no
   `X-Powered-By` header.
 
@@ -397,6 +489,7 @@ bash tests/suitecrm-image.test.sh         # what the two images hold
 bash tests/suitecrm-entrypoint.test.sh    # a new install, restarts, the background jobs
 bash tests/suitecrm-upgrade.test.sh       # a real 8.9.1 site through the upgrade, and every way it can stop
 bash tests/suitecrm-self-upgrade.test.sh  # a site this image installed, upgraded to a rehearsal package
+bash tests/admin-password.test.sh suitecrm  # tini keeps the passwords; no other process, file or log has one
 bash tests/new-disk-start.test.sh suitecrm
 ```
 
@@ -467,7 +560,8 @@ itself, without this step.
 
 ### The container waits and the page says "SuiteCRM needs attention"
 
-SuiteCRM was not started. The log's last `[clouve-upgrade] FAILED` line says why. When the step is done, the
+SuiteCRM was not started. The log's last `[clouve-upgrade] FAILED` line says why. A `[clouve-start] STOPPED suitecrm:`
+line instead is the install gate's: see "When a start stops at the install gate". When the step is done, the
 container goes on by itself within seconds, except after upload folders were put back, which takes a restart. A
 restart also does the same in every other case.
 
@@ -741,24 +835,7 @@ is not running. The container's log says why, in lines about "the Messenger work
 
 ### The container exits at start
 
-- "the volume holds no SuiteCRM, but the database ... already has ... table(s)": the volume was lost or swapped,
-  or the deployment points at another deployment's database. The image doesn't install, because SuiteCRM's
-  installer would drop that database. Put the volume back or restore it. Only when the database really is to be
-  made again, empty it first.
 - "the volume holds SuiteCRM ..., which is newer than this image's": run the image the deployment had before,
   or a newer one.
-- "an install into another database ... was cut off on this volume": start the container with the database it
-  was installing into, or remove `/var/www/html/.clouve-install-in-progress` once it is certain that this
-  database may be dropped and made again.
-- "says that an install was cut off here, but the database ... holds ... users": the install stamp is there
-  next to a database that people have worked in. Nothing was changed. If this is a working site, remove
-  `/var/www/html/.clouve-install-in-progress`.
-- "the volume holds SuiteCRM's files but no readable VERSION": a way back stopped half-way, or someone removed
-  `VERSION`. When the line goes on with "No state folder is at tmp/clouve-backup, and one of root's is at ...", a
-  way back stopped because code that runs as `www-data` moved `tmp/` away with the state folder in it, and the line
-  names where it is now. As `www-data`, rename the `tmp/` that is there now, move the `tmp/` that holds the state
-  folder back to `/var/www/html/tmp`, and restart: the next start goes back from its backup. Ask why code that runs
-  as `www-data` did that: the site may have been taken over. Without that note, restore the deployment from a
-  backup.
 - From the database container, "refusing to start": the data directory was last used by a newer MariaDB line
   than the image's. Run the database image the deployment had before.

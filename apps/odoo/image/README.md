@@ -127,7 +127,7 @@ This configuration is used by build scripts to automate the image building proce
 | `DB_PORT` | PostgreSQL port | `5432` |
 | `ODOO_DB_NAME` | Odoo database name | `odoo` |
 | `ODOO_ADMIN_EMAIL` | Admin user email (used as login) | `admin@example.com` |
-| `ODOO_ADMIN_PASSWORD` | Admin user password | `Admin@123` |
+| `ODOO_ADMIN_PASSWORD` | Admin user password, set at the first install | none: a first install without one stops |
 | `ODOO_MASTER_PASSWORD` | Master password for database management | (auto-generated) |
 
 ### PostgreSQL Container
@@ -144,8 +144,8 @@ The container starts as root: tini, the entrypoint and the clouve-ops sshd run a
 
 - The entrypoint ends with `exec /usr/local/bin/odoo ... -c /etc/odoo/odoo.conf`. That script drops to the `odoo`
   user (its user, group and own groups, through `setpriv`) and execs the real `/usr/bin/odoo`. Every step is an exec,
-  so the Odoo server is tini's child, and the restart (`grep -q odoo /proc/1/cmdline && sudo kill -HUP 1`) still
-  reaches it. Odoo re-executes itself in place, still as `odoo`. `setpriv` also sets `no_new_privs`, which Odoo and
+  so the Odoo server is tini's child, and a `SIGHUP` to PID 1 (the odoo skill's
+  `restart.sh` sends it, and only while Odoo itself runs) still reaches it. Odoo re-executes itself in place, still as `odoo`. `setpriv` also sets `no_new_privs`, which Odoo and
   everything it starts keep (`wkhtmltopdf` for PDF reports, for one): none of them can gain rights through a setuid
   program such as `sudo` or `su`.
 - `/usr/local/bin/odoo` comes before `/usr/bin/odoo` in root's PATH and in sudo's `secure_path`, and the build fails
@@ -173,7 +173,14 @@ The container starts as root: tini, the entrypoint and the clouve-ops sshd run a
 - Root never follows a link in `odoo`'s folders, because code running as `odoo` can leave one there. The ownership
   pass uses `find` (which doesn't follow links) and `chown -h`. A file or a link where the `backups` folder should be
   is removed before the folder is made. The install marker (`/var/lib/odoo/.odoo_initialized`) is written as `odoo`,
-  after root removes whatever was at that path.
+  after root removes whatever was at that path. Since 5.0.3 only images before 5.0.3 read it, for the way back.
+- Whether a start installs Odoo comes from a record only root can write: `/var/lib/odoo/.clouve-state/`, root's, mode
+  700 (installer/install-gate.sh, the same file as the Moodle, Gibbon and ownCloud images'; installer/install-state.sh
+  has Odoo's own test and redo). `odoo` owns `/var/lib/odoo`, and as the database's owner it can drop its database, so
+  code running as `odoo` could make an earlier image install again, and the admin step then ran the modules in
+  `/mnt/extra-addons` with the admin's password (D503-210). Now a site whose record says installed is never installed
+  again, and the ownership pass leaves the record's folder alone. Anything else at that name is moved aside to
+  `.clouve-state.aside-<time>-<pid>` and never read.
 - Odoo gets the database password from `odoo.conf` only. The file is `odoo`'s, mode 600 from the moment it is made, so
   no other user can read it. Odoo writes to it too, when someone sets a new master password in its database manager,
   which is locked unless opened for one task (below); the next start writes `ODOO_MASTER_PASSWORD` back.
@@ -215,10 +222,40 @@ on new disks and on a disk with files of root's, and `bash tests/odoo-entrypoint
    - Retries up to 60 times with 2-second intervals
    - Fails if database doesn't become ready
 
-2. **Installation Detection**
-   - Checks for marker file: `/var/lib/odoo/.odoo_initialized`
-   - If marker exists, skips initialization
-   - If marker doesn't exist, runs installation script
+2. **The decision** (before anything is written to a volume; design-kit 14.2 and 15.5)
+   - `.clouve-state/installed`: never installed again. With an installed Odoo in the database, the start goes on
+     and writes `.clouve-state/last-good` (the time). Without one, it stops (below).
+   - `.clouve-state/installing` without `installed`: a first install was stopped part way, and nothing but Odoo's own
+     installer has run since it began. The start logs `[clouve-start] Odoo's first install on this volume was cut off
+     on <YYYY-MM-DD HH:MM> UTC, so it is done again from the start: the cut install's tables and files are removed
+     first.`; the database it made is dropped, its filestore folder removed, and Odoo is installed again. When the
+     database can't be dropped or the folder removed, the start ends with `[clouve-start] Odoo's first install can't
+     be done again yet: <what is left>. Nothing else was changed, and the next start tries again.`
+   - Neither: a site from before 5.0.3 with an installed Odoo gets `.clouve-state/installed` at this start and goes
+     on (when the record's folder was renamed on such a site, the start also logs `[clouve-start]
+     /var/lib/odoo/<name> looks like Odoo's state folder under another name. It isn't read; a new one was made at
+     /var/lib/odoo/.clouve-state. Support can remove the old one.`). When both volumes are new (nothing but a
+     `lost+found` of root's) and there is no database of the site's name, this is a first install: root writes
+     `.clouve-state/installing` first, before any other write.
+   - Anything else, such as a record that says installed while the database holds no installed Odoo, or a volume that
+     already holds a site: Odoo isn't installed again. The start logs one line, `[clouve-start] STOPPED odoo: the
+     installed Odoo in the database 'odoo' is gone, but this volume already holds a site, so it isn't installed
+     again. ...`, leaves the note `.clouve-state/needs-attention` for the AI Assistant (`reason`, `since`, `from`,
+     `to`, `kind=repair`, `last_good`), starts sshd and waits with no Odoo. Odoo's fact is its database, which no
+     image has, so the line ends with the restore: support restores the deployment from a backup taken before
+     `since`, or before `last_good` if the site stops the same way on that one. While it waits, the stand-in
+     (`/clouve/standin`, the same files in the Moodle, Gibbon, ownCloud and Odoo images; Moodle's README, "A first
+     install that was stopped part way", says what it answers, and `tests/standin.test.sh` checks it) shows "Odoo
+     needs Clouve support" on port 8069: `/` and `/web/health`, the probe's path, get 200, so the deployment stays
+     ready and isn't restarted; anything else gets 503, and every answer has the header `X-Clouve-Standin: odoo`.
+     During a first install or its redo the same stand-in shows "Odoo is being set up". It stops just before Odoo
+     starts, and a start that goes on removes the note. The first install and its redo have 30 minutes (D503-381;
+     Moodle's README, "The set-up's limit", says why and how): past that, the start stops with the line
+     `[clouve-start] STOPPED odoo: Odoo's first install didn't finish within 30 minutes, ...`, leaves the note, starts
+     sshd and waits behind the stopped page, and the next start redoes the install.
+   - A first install with no `ODOO_ADMIN_PASSWORD` stops with one line that names it, since there is no default
+     password. Like the other stops, it leaves the note, with `kind=password` (D503-910), starts sshd and waits behind
+     the stopped page; the note is the only thing it writes.
 
 3. **Database Initialization**
    - Verifies PostgreSQL connection using `psql`
@@ -227,18 +264,87 @@ on new disks and on a disk with files of root's, and `bash tests/odoo-entrypoint
    - Sets up addons directory (`/mnt/extra-addons`), the custom-modules volume. The `odoo.conf` that the
      entrypoint writes on every start lists it in `addons_path` as the pattern `/mnt/extra-addons*`, so Odoo
      skips it without a warning while it holds no module and loads it at the next start once one is there
+   - Installs `base` into a new database, then sets the admin's login and password. When the database is there
+     already, or the admin step fails, the install stops, and the next start installs again.
 
-4. **Marker File Creation**
-   - Creates `.odoo_initialized` marker file
-   - Contains timestamp of initialization
-   - Prevents re-initialization on restart
+4. **The record**
+   - `.clouve-state/installed` (the time, written by root), and `.clouve-state/installing` removed
+   - `.odoo_initialized`, for images before 5.0.3
 
 ### Subsequent Restarts
 
-- Detects existing marker file
+- Finds `.clouve-state/installed` and an installed Odoo in the database, and writes `.clouve-state/last-good`
 - Skips initialization steps
 - Directly starts Odoo server
 - Preserves all data and configuration
+
+### A first install that was stopped part way
+
+Before 5.0.3, a first start stopped during `odoo -i base` (a pod moved off a node, killed for its start-up time, out
+of memory) left a database that wasn't installed, and every later start took it for installed. Such a site never
+worked. On the 5.0.2 image its log has "First-time initialization detected" followed in the same start by "Database
+'odoo' already exists. Skipping database initialization.", and then Odoo's "Database odoo not initialized, you can
+force it with `-i base`" at every request, which answer 500. Its database has no `ir_module_module` table, or one where
+`base` isn't installed. On 5.0.3 images, a start on such a site logs "[clouve-start] STOPPED odoo: the installed Odoo
+in the database 'odoo' is gone, but this volume already holds a site, so it isn't installed again." and waits with no
+Odoo.
+
+A first install stopped on a 5.0.3 image installs again by itself. For a site from before, Clouve support first
+checks with the owner that the site never worked, then runs these commands as root in the Odoo container (`sudo`
+over the AI Assistant's clouve-ops channel, or `kubectl exec`) and restarts the container. They change nothing
+when either folder of modules holds a file: a site where modules were added has worked, and support restores
+it from a backup instead. The next start drops the database, installs Odoo again and sets the admin's password from
+the deployment's settings.
+
+```bash
+if [ -n "$(find /mnt/extra-addons /var/lib/odoo/addons -type f -print -quit 2>/dev/null)" ]; then
+  echo "A folder of modules holds files: restore this deployment from a backup instead"
+else
+  mkdir -p -m 700 /var/lib/odoo/.clouve-state
+  date -u +%Y-%m-%dT%H:%M:%SZ > /var/lib/odoo/.clouve-state/installing
+fi
+```
+
+The test's `legacy` case runs these commands as written, from this section, on such a site
+(`tests/odoo-install-record.test.sh`).
+
+### An admin whose password is still admin
+
+Two kinds of first install before 5.0.3 left an admin whose password is `admin`:
+- A first start stopped after `odoo -i base` and before the step that sets the admin's login and password left the
+  admin as Odoo's own data makes it: login `admin`, password `admin` (D503-274). The next 5.0.2 start skipped the
+  install ("Database 'odoo' already exists") and never set them, so the site served with admin and admin.
+- A first install with `ODOO_ADMIN_PASSWORD` empty gave the admin the password `admin` (5.0.2's default) under the
+  login `ODOO_ADMIN_EMAIL`, or `admin@example.com` when that was empty too (D503-891).
+
+On a 5.0.3 image, a start that finds Odoo installed and no record runs a check first. The gate runs it after checking
+the record's folder and reading the database itself, right before it writes the record, and writes the record only when
+the check passes (D503-920). It works as root and runs none of the site's code. It asks whether the user with id 2,
+whatever its login, has a password that `admin` matches (passlib, Odoo's own way of checking it; the hash goes to python
+on stdin, never on a command line). It answers no with a status that no failure of python or passlib gives, so a
+python that fails or isn't there, or a passlib it can't import, counts as a failed check (D503-937). When `admin`
+matches, the start gives that user a pbkdf2-sha512 hash of
+`ODOO_ADMIN_PASSWORD` (600,000 rounds, Odoo 19's default), in one transaction. A login that is still `admin` also
+becomes `ODOO_ADMIN_EMAIL`, unless another user has that login (then it stays `admin`), and the admin's partner gets
+that address as its email in both cases (D503-924). Any other login stays as it is, and so does its partner's email. The
+start logs one of:
+`[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin: the first install, before 5.0.3, was cut before it set the deployment's. The admin now signs in with the address in ODOO_ADMIN_EMAIL and the deployment's password.`
+`[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin: the first install, before 5.0.3, was cut before it set the deployment's. The admin now signs in with the login admin and the deployment's password (another user has the address in ODOO_ADMIN_EMAIL).`
+`[clouve-start] Odoo's admin still signed in with the password admin: the first install, before 5.0.3, ran with ODOO_ADMIN_PASSWORD empty. The admin now signs in with the same login and the deployment's password.`
+Odoo makes each session's token from the user's password, so every session signed in with the password `admin` ends
+then. With `ODOO_ADMIN_PASSWORD` empty, the start stops as at the gate's other stops (D503-893), with
+`[clouve-start] STOPPED odoo: the admin's password is still admin, which anyone can guess, and ODOO_ADMIN_PASSWORD is empty, so the start ends here. Nothing was changed. Clouve support sets the deployment's admin password, and the next start gives it to the admin.`
+on the container's stdout, the note `needs-attention` (that line's reason, kind `password`), the stand-in's stopped page
+on port 8069 and the clouve-ops sshd. Nothing else is written. When any read of the check, the check itself or the
+change fails, the start ends with one `[clouve-start] ERROR:` line and records nothing, and the next start checks again.
+So no start records such a site while the password `admin` still signs in. The start changes only the password, the
+partner's email and, for the login `admin`, the login. It doesn't look at what was done while the password `admin`
+worked (users added, API keys; D503-896). `tests/odoo-install-record.test.sh`'s `admin-502` case makes the first kind of
+site with the 5.0.2 image and checks it; `admin-login`, `admin-taken` and `admin-refusals` check the second kind, the
+empty password's stop (with a record folder odoo made too, D503-923), a login another user has, and each refusal
+(D503-894; a python3 that exits 1 or 2 or isn't there and a passlib that can't be imported among them, D503-937), and
+`admin-refusals` also runs the gate's decision with each of its database reads failing in turn: none records the site
+(D503-920).
 
 ## Authentication
 
@@ -246,7 +352,7 @@ on new disks and on a disk with files of root's, and `bash tests/odoo-entrypoint
 
 After automatic initialization, you can log in with:
 - **Email/Login**: Value from `ODOO_ADMIN_EMAIL` environment variable (default: `admin@example.com`)
-- **Password**: Value from `ODOO_ADMIN_PASSWORD` environment variable (default: `Admin@123`)
+- **Password**: Value from `ODOO_ADMIN_PASSWORD` environment variable, which has no default
 - **Database**: Value from `ODOO_DB_NAME` environment variable (default: `odoo`)
 
 ### Email-Based Login
@@ -367,8 +473,8 @@ open http://localhost:8069
 # Run the image's own checks: Odoo as the odoo user, no password on a command line
 bash tests/odoo-non-root.test.sh    # from the magneto folder
 
-# Check marker file
-docker exec odoo_app ls -la /var/lib/odoo/.odoo_initialized
+# Check the install record (root's folder, mode 700, holding installed)
+docker exec odoo_app ls -la /var/lib/odoo/.clouve-state
 
 # Check PostgreSQL connection
 docker exec odoo_app pg_isready -h odoo-postgres -U odoo
@@ -395,11 +501,10 @@ docker exec odoo_app env | cut -d= -f1 | grep -E "ODOO_DB_HOST|ODOO_DB_USER|ODOO
 ### Initialization Problems
 
 ```bash
-# Remove marker file to force re-initialization
-docker exec odoo_app rm /var/lib/odoo/.odoo_initialized
-
-# Restart container
-docker-compose restart odoo
+# Removing a marker doesn't install Odoo again on a site that has an installed Odoo or a record of one.
+# A first install that was stopped part way: see "A first install that was stopped part way" above.
+# For a new, empty site locally, remove the volumes instead
+./stop.sh odoo --cleanup && ./start.sh odoo
 
 # Watch initialization logs
 docker-compose logs -f odoo

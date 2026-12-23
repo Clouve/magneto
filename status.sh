@@ -15,8 +15,23 @@
 #   ./status.sh apps/wordpress           # Show WordPress status using relative path
 #   ./status.sh bundles/education-kit    # Show Education Kit status using relative path
 #   cd apps/wordpress && ../../status.sh # Show status from within directory
+#   ./status.sh -h | --help              # Print this
+# It takes at most one argument, the app or bundle; more, or an option, is refused with status 2 before Compose
+# runs (D503-1306).
 
 set -e
+
+case "$#:${1:-}" in
+    1:-h | 1:--help)
+        awk 'NR > 1 && /^#/ { s = 1; sub(/^# ?/, ""); print; next } s { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+esac
+if [ $# -gt 1 ] || [[ "${1:-}" == -* ]]; then
+    echo "✗ status.sh takes at most one argument, the app or bundle (or -h or --help, alone); it was given: $*." \
+        "Nothing was run." >&2
+    exit 2
+fi
 
 # ============================================================================
 # Determine working directory

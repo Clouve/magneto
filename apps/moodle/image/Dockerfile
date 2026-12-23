@@ -11,6 +11,7 @@ ENV MOODLE_PATH=moodle/moodle-${MOODLE_RELEASE}
 # its own when its sshd starts (ssh-keygen -A in start-clouve-ops-sshd.sh); tests/moodle-ssh-host-keys.test.sh checks.
 RUN apt-get update && apt-get -y upgrade && \
     apt-get install -y \
+    tini \
     gettext-base \
     locales \
     git \
@@ -110,6 +111,9 @@ WORKDIR /clouve
 
 # Copy installer scripts
 COPY installer ./moodle/installer
+# The signal lines (D503-570): this image ships installer/clouve-signal.sh, so it carries the label thermo's first-party
+# rule reads (D503-666; tests/install-gate-lib.test.sh checks it in every Dockerfile whose image ships the file).
+LABEL io.clouve.signal=1
 
 # Make installer scripts executable
 RUN chmod +x ./moodle/installer/*.sh
@@ -164,6 +168,22 @@ RUN cd ./moodle/moodle-${MOODLE_RELEASE} && \
 RUN mkdir -p /var/moodledata && \
     chown -R www-data:www-data /var/moodledata && \
     chmod -R 0777 /var/moodledata
+
+# The stand-in (standin/, the same files in every image that has one; tests/standin.test.sh): a static page on the
+# app's port while the site is stopped at the install gate or a first install runs (design-kit 14.2, d6 m3). A static
+# busybox in /clouve/standin, which no volume covers, serves it as nobody through setpriv. The build fails if that
+# busybox's nc can't run a program for each connection, or setpriv is missing. The help text goes to a grep that reads
+# it all (grep -c): grep -q stops at its match and can end busybox with SIGPIPE, which fails the build at random under a
+# base whose SHELL turns on pipefail, as odoo:19.0's does (F-21; tests/dockerfile-early-grep.test.sh).
+COPY standin /clouve/standin
+RUN apt-get update && apt-get install -y --no-install-recommends busybox-static \
+    && cp "$(command -v busybox)" /clouve/standin/busybox \
+    && rm -rf /var/lib/apt/lists/* \
+    && chown -R root:root /clouve/standin \
+    && chmod 755 /clouve/standin /clouve/standin/busybox \
+    && chmod 644 /clouve/standin/standin.sh /clouve/standin/answer.sh /clouve/standin/page.html.tpl \
+    && /clouve/standin/busybox nc --help 2>&1 | grep -c -- '-e PROG' > /dev/null \
+    && [ -x /usr/bin/setpriv ]
 
 # Set entrypoint
 ENTRYPOINT ["/clouve/moodle/installer/entrypoint.sh"]

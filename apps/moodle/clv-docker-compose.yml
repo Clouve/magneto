@@ -45,7 +45,7 @@ services:
       purpose: Frontend
       protocol: TCP
       isPublic: true
-      memoryBase: 1
+      memoryBase: 2
       cpuBase: 1
     x-clouve-bundle-metadata:
       appVersion: '5.3'
@@ -64,9 +64,10 @@ services:
     healthcheck:
       test:
         - CMD
-        - wget
-        - '--spider'
-        - '-q'
+        - curl
+        - '-fsS'
+        - '-o'
+        - /dev/null
         - http://localhost:80/
       interval: 30s
       timeout: 15s
@@ -100,7 +101,7 @@ services:
       purpose: Database
       protocol: TCP
       isPublic: false
-      memoryBase: 1
+      memoryBase: 2
       cpuBase: 0.5
     x-clouve-database-password:
       engine: mysql

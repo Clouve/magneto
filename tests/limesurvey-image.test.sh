@@ -52,7 +52,7 @@
 #     (MariaDB itself would start on it without complaint), and starts on one
 #     from its own line or an older one.
 #
-# Every container and volume is named ls-img-t-* (LS_TEST_PREFIX changes
+# Every container and volume is named ls-img-t-<pid>-* (LS_TEST_PREFIX changes
 # that) and is removed at the end, with the images the test built.
 #
 # Usage: bash tests/limesurvey-image.test.sh [--image limesurvey=REF] [--image limesurvey-mariadb=REF] [--keep]
@@ -63,7 +63,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PREFIX="${LS_TEST_PREFIX:-ls-img-t-}"
+PREFIX="${LS_TEST_PREFIX:-ls-img-t-$$-}"
 # shellcheck source=lib/limesurvey-test-lib.sh
 . "$SCRIPT_DIR/lib/limesurvey-test-lib.sh"
 
@@ -124,9 +124,9 @@ fi
 IMAGE="${LS_IMAGE[limesurvey]}"
 pass "the image is here ($IMAGE)"
 # run CMD...: a command in a throwaway container of the image, as root, with no network.
-run() { docker run --rm --network none --user root --entrypoint "$1" "$IMAGE" "${@:2}" 2>&1; }
+run() { docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none --user root --entrypoint "$1" "$IMAGE" "${@:2}" 2>&1; }
 # as_www CMD...: the same as www-data, the user that LimeSurvey's PHP runs as.
-as_www() { docker run --rm --network none --user www-data --entrypoint "$1" "$IMAGE" "${@:2}" 2>&1; }
+as_www() { docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none --user www-data --entrypoint "$1" "$IMAGE" "${@:2}" 2>&1; }
 
 # shellcheck disable=SC2016  # PHP code
 got="$(run php -r '$c = include "/clouve/limesurvey/package/application/config/version.php";
@@ -316,7 +316,7 @@ echo "What Apache serves"
 WEB="${PREFIX}web"
 # Apache on a copy of the package, with a file in each folder the drop-in denies. No database: static files only.
 # shellcheck disable=SC2016  # the script is for the bash in the container
-docker run -d --name "$WEB" --network none --user root --entrypoint bash "$IMAGE" -c '
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$WEB" --network none --user root --entrypoint bash "$IMAGE" -c '
   cp -a /clouve/limesurvey/package/. /var/www/html/ &&
   mkdir -p /var/www/html/clouve/upgrade-6.16.1-to-7.10.0 /var/www/html/node_modules/probe /var/www/html/installer &&
   echo dump > /var/www/html/clouve/upgrade-6.16.1-to-7.10.0/db.sql.gz &&
@@ -386,7 +386,7 @@ if ! ls_image limesurvey-mariadb; then
 fi
 DB_IMAGE="${LS_IMAGE[limesurvey-mariadb]}"
 pass "the image is here ($DB_IMAGE)"
-dbrun() { docker run --rm --network none --user root --entrypoint "$1" "$DB_IMAGE" "${@:2}" 2>&1; }
+dbrun() { docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none --user root --entrypoint "$1" "$DB_IMAGE" "${@:2}" 2>&1; }
 assert_contains "it is MariaDB $MARIADB_LINE" "$(dbrun mariadbd --version)" " $MARIADB_LINE."
 assert_eq "tini starts the wrapper" '[/usr/bin/tini -- /usr/local/bin/clouve-entrypoint.sh] [mariadbd]' \
   "$(docker image inspect --format '{{.Config.Entrypoint}} {{.Config.Cmd}}' "$DB_IMAGE")"
@@ -424,21 +424,21 @@ start_on_data() {
   local name="$1" info="$2"
   shift 2
   docker volume create "${PREFIX}$name" >/dev/null
-  docker run --rm --network none --user root -v "${PREFIX}$name:/var/lib/mysql" --entrypoint sh "$DB_IMAGE" -c \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none --user root -v "${PREFIX}$name:/var/lib/mysql" --entrypoint sh "$DB_IMAGE" -c \
     "printf '%s\n' '$info' > /var/lib/mysql/mariadb_upgrade_info && chown -R mysql:mysql /var/lib/mysql" >/dev/null 2>&1
-  docker run -d --name "${PREFIX}$name" --network none --memory "$LS_MEMORY" -v "${PREFIX}$name:/var/lib/mysql" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "${PREFIX}$name" --network none --memory "$LS_MEMORY" -v "${PREFIX}$name:/var/lib/mysql" \
     -e MYSQL_DATABASE=limesurvey -e MYSQL_USER=limesurvey -e "MYSQL_PASSWORD=$LS_DB_PW" \
     -e "MYSQL_ROOT_PASSWORD=$LS_DB_ROOT_PW" "$@" "$DB_IMAGE" >/dev/null
 }
 start_on_data newer "12.3.2-MariaDB"
 code="$(ls_wait_exit "${PREFIX}newer" 60)"
-log="$(docker logs "${PREFIX}newer" 2>&1)"
+whole_log "${PREFIX}newer"; log="$DOCKER_LOG"
 assert_eq "a data directory from MariaDB 12.3 stops the container" "1" "$code"
 assert_contains "the log says which line wrote it and which the image is" "$log" \
   "was written by MariaDB 12.3, which is newer than this image's MariaDB $MARIADB_LINE"
 assert_lacks "mariadbd never started on it" "$log" "ready for connections"
 assert_eq "the log holds no password" "0" "$(ls_secrets_in "$log")"
-info_after="$(docker run --rm --network none --user root -v "${PREFIX}newer:/var/lib/mysql" --entrypoint cat "$DB_IMAGE" \
+info_after="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none --user root -v "${PREFIX}newer:/var/lib/mysql" --entrypoint cat "$DB_IMAGE" \
   /var/lib/mysql/mariadb_upgrade_info 2>&1)"
 assert_eq "and the data directory is as it was" "12.3.2-MariaDB" "$info_after"
 # A data directory with nothing but an older line's marker: the wrapper lets it through, and the official entrypoint
@@ -475,10 +475,10 @@ whoami=""
 for _ in $(seq 1 30); do whoami="$(ls_ssh_whoami "${PREFIX}older" "$LS_OPS_PW")"; [ -n "$whoami" ] && break; sleep 1; done
 assert_eq "clouve-ops signs in with the password" "clouve-ops" "$whoami"
 assert_eq "a wrong password signs nobody in" "" "$(ls_ssh_whoami "${PREFIX}older" "wrong-$LS_OPS_PW")"
-sleep 1
-assert_eq "and the container's log has the failed sign-in" "yes" \
-  "$([ "$(docker logs "${PREFIX}older" 2>&1 | grep -c 'Failed password for clouve-ops')" -ge 1 ] && echo yes || echo no)"
-assert_eq "the log holds no password" "0" "$(ls_secrets_in "$(docker logs "${PREFIX}older" 2>&1)")"
+rc=0; ls_wait_log "${PREFIX}older" "Failed password for clouve-ops" 30 || rc=$?
+assert_eq "and the container's log has the failed sign-in" "0" "$rc"
+whole_log "${PREFIX}older"
+assert_eq "the log holds no password" "0" "$(ls_secrets_in "$DOCKER_LOG")"
 docker rm -f -v "${PREFIX}newer" "${PREFIX}older" >/dev/null 2>&1
 
 echo

@@ -9,15 +9,16 @@
 #      is: whether the plugin is on is the admin's choice. Only the in-place upgrade switches it back on, and only
 #      when it was on before LimeSurvey's database update switched every added plugin off (upgrade.sh). A mark that
 #      says the plugin is faulty is cleared, because LimeSurvey never loads a plugin that has it.
-#   3. It writes the connection settings from the environment (SuiteCRM's address, admin name and password, and its
-#      database settings) through the plugin's own storage, so the two passwords are stored encrypted
-#      (commands/ClouveCommand.php). It runs at every start, so a new SuiteCRM password reaches the plugin.
+#   3. It writes the link's settings through the plugin's own storage (commands/ClouveCommand.php): SuiteCRM's
+#      address, and the ID and secret of the OAuth2 client that SuiteCRM's start makes for the link, the secret stored
+#      encrypted. It removes the SuiteCRM admin's name and password and SuiteCRM's database settings that an older
+#      image stored: the plugin signs in with the link's client and never connects to SuiteCRM's database. It runs at
+#      every start, so a new secret reaches the plugin and one start of this image clears an older image's passwords.
 #
-# The OAuth2 client in SuiteCRM is made by the plugin itself, the first time it talks to SuiteCRM, so LimeSurvey
-# starts whether or not SuiteCRM is up.
+# LimeSurvey starts whether or not SuiteCRM is up: nothing here talks to SuiteCRM.
 #
-# No password is on a command line or in the log: the database client gets its password in MYSQL_PWD, and PHP reads
-# the SuiteCRM values from the environment.
+# No password or secret is on a command line or in the log: the database client gets its password in MYSQL_PWD, and
+# ClouveCommand reads the link's secret on stdin and prints only the names of the settings it wrote.
 #
 # Between steps 2 and 3 it also leaves one survey_enabled setting for a survey that has several. The plugin keeps
 # "this survey's link to SuiteCRM is on" in that setting and reads the first row it finds, so a survey with an "off"
@@ -27,6 +28,14 @@
 installer=/clouve/limesurvey/installer
 # shellcheck source=/dev/null
 . "$installer/lib.sh" || exit 1
+# On stdin from site.sh, one line each: the database password, for ls_sql (lib.sh, ls_read_db_password), then the
+# link's client secret (SUITECRM_LINK_CLIENT_SECRET), for ClouveCommand's stdin. A run by hand with docker exec finds
+# them in its environment and reads nothing.
+ls_read_db_password
+link_secret=${SUITECRM_LINK_CLIENT_SECRET-}
+if [ -z "${SUITECRM_LINK_CLIENT_SECRET+set}" ] && [ ! -t 0 ]; then
+    IFS= read -r link_secret || :
+fi
 
 log() { printf '[suitecrm-plugin] %s\n' "$*"; }
 
@@ -108,10 +117,11 @@ if [[ "$plugin_id" =~ ^[0-9]+$ ]]; then
         GROUP BY model_id HAVING COUNT(*) > 1")
 fi
 
-# --- 3. the connection settings -------------------------------------------------------------------------------------
+# --- 3. the link's settings -------------------------------------------------------------------------------------------
 
 rc=0
-out="$(cd "$LS_ROOT" && YII_CONSOLE_COMMANDS="$installer/commands" php application/commands/console.php clouve suitecrm 2>&1)" || rc=$?
+out="$(cd "$LS_ROOT" && printf '%s\n' "$link_secret" |
+    YII_CONSOLE_COMMANDS="$installer/commands" php application/commands/console.php clouve suitecrm 2>&1)" || rc=$?
 if [ "$rc" -ne 0 ]; then
     # console.php prints a stack trace when it fails. Only its first line goes to the log, without quoted text.
     log "the plugin's settings could not be written (status $rc): $(printf '%s' "$out" | head -n 1 | cut -c1-200 | sed "s/'[^']*'/'...'/g")"

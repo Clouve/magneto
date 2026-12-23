@@ -123,7 +123,8 @@ docker-compose up -d
 ```
 
    If the modules are already in the volume, restarting Odoo inside its container is enough. tini, the
-   container's PID 1, passes `SIGHUP` on to Odoo, which re-executes itself:
+   container's PID 1, passes `SIGHUP` on to Odoo, which re-executes itself. Send it only while Odoo runs: when a
+   stand-in answers on port 8069 (`X-Clouve-Standin: odoo`), it ends the waiting start or the first install:
 
 ```bash
 docker-compose exec odoo kill -HUP 1

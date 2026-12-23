@@ -14,8 +14,21 @@
 # unreachable app store. Each failure is a warning, and the next step runs. The AI Assistant can install the apps later.
 #
 # The admin password is not used here, and no step puts a password on a command line.
+#
+# From release 5.0.3 the official entrypoint installs only inside the root entrypoint's first-install step, which sets
+# CLV_NC_FIRST_INSTALL_STEP=1, and this hook then returns at once: the before-starting hook of the start that follows
+# runs nextcloud-config.sh and, while the marker is missing, nc_first_install_steps, with no password in its
+# environment.
 
 set -u
+
+# The root entrypoint's first-install step (release 5.0.3) runs the official entrypoint with the passwords in its
+# environment, and sets CLV_NC_FIRST_INSTALL_STEP=1 for it. The hooks' work waits for the real start that follows it,
+# whose environment holds no password: there this hook runs again (before-starting), with the first-install steps
+# while they aren't done.
+if [ "${CLV_NC_FIRST_INSTALL_STEP-}" = 1 ]; then
+    exit 0
+fi
 
 installer=/clouve/nextcloud/installer
 # shellcheck source=/dev/null

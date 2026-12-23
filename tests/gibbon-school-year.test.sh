@@ -215,34 +215,49 @@ if [[ "$RC" -ne 0 ]]; then pass "MySQL rejects the SQL: exits non-zero"; else fa
 echo
 echo "install.sh runs it once Gibbon's installer has loaded gibbon.sql"
 # ============================================================================
-# Stubs for the scripts and php that install.sh calls; each one appends its
-# name to $WORK/order. The stub school-year.sh fails when $SY_FAILS=1.
+# Stubs for the scripts and php that install.sh calls; each one appends its name
+# to $I/order (a path written into it: as_site_user, site-user.sh, runs php with
+# only its keep-list's variables). The stub school-year.sh fails when
+# $SY_FAILS=1. From 5.0.3 install.sh reads the admin's and the database's
+# passwords on its stdin, in that order (D503-134): php records how many lines
+# its own stdin had, the second one's match with the admin's password, and how
+# many names in its environment say PASSWORD (none: GIBBON_PASSWORD and
+# CLOUVE_OPS_PASSWORD are given made up below); school-year.sh whether it got
+# DB_PASSWORD.
 I="$WORK/install"
 mkdir -p "$I/pkg" "$I/html/installer" "$I/bin"
-for s in upgrade school-year; do
-  printf '#!/bin/bash\necho %s >> "$ORDER"\n' "$s" > "$I/pkg/$s.sh"
-done
+printf '#!/bin/bash\necho upgrade >> %q\n' "$I/order" > "$I/pkg/upgrade.sh"
+# shellcheck disable=SC2016  # the stub's own expansion
+printf '#!/bin/bash\necho "school-year db=${DB_PASSWORD:+set}" >> %q\n' "$I/order" > "$I/pkg/school-year.sh"
 echo '[[ "${SY_FAILS:-0}" != 1 ]]' >> "$I/pkg/school-year.sh"
-printf '#!/bin/bash\necho "php $*" >> "$ORDER"\n' > "$I/bin/php"
+# shellcheck disable=SC2016  # the stub's own expansions
+printf '#!/bin/bash\nmapfile -t l\necho "php $* ${#l[@]} $([[ "${l[1]:-}" == made-up-admin ]] && echo admin) $(env | grep -c PASSWORD)" >> %q\n' \
+  "$I/order" > "$I/bin/php"
 chmod +x "$I/pkg/"*.sh "$I/bin/php"
 
-run_install() { # -> sets RC, ORDER_TXT
+run_install() { # STDIN -> sets RC, ORDER_TXT
   rm -f "$I/order"
-  ORDER="$I/order" PATH="$I/bin:$PATH" GIBBON_PACKAGE_INSTALLER="$I/pkg" \
-    GIBBON_INSTALL_PATH="$I/html" bash "$INSTALL_SH" > "$I/out" 2>&1
+  printf '%b' "$1" | GIBBON_PASSWORD=made-up-env CLOUVE_OPS_PASSWORD=made-up-ops PATH="$I/bin:$PATH" \
+    GIBBON_PACKAGE_INSTALLER="$I/pkg" GIBBON_INSTALL_PATH="$I/html" bash "$INSTALL_SH" > "$I/out" 2>&1
   RC=$?
   ORDER_TXT="$(cat "$I/order" 2>/dev/null)"
 }
 
-run_install
-assert_eq "install.sh: files, then auto.php, then the school year" \
+run_install 'made-up-admin\nmade-up-db\n'
+assert_eq "install.sh: files, then auto.php (both passwords on its stdin, none in its environment), then the school year (with the database's)" \
   "upgrade
-php auto.php
-school-year" "$ORDER_TXT"
+php auto.php 2 admin 0
+school-year db=set" "$ORDER_TXT"
 assert_eq "install.sh: exits 0" "0" "$RC"
 
-SY_FAILS=1 run_install
-assert_eq "install.sh: a failed school-year step doesn't stop the install" "0" "$RC"
+# A failed school-year step ends the install before the record, so the next start installs again (D503-938): a site
+# recorded with gibbon.sql's years would keep them, since nothing sets them later.
+SY_FAILS=1 run_install 'made-up-admin\nmade-up-db\n'
+assert_eq "install.sh: a failed school-year step ends the install (status 1) with its line (D503-938)" "1 1" \
+  "$RC $(grep -cxF "✗ Error: could not set the school years from the install date, so the install ends here. The next start installs again." "$I/out")"
+
+run_install ''
+assert_eq "install.sh: with no admin's password on its stdin it stops before any step (D503-134)" "1 " "$RC $ORDER_TXT"
 
 echo
 if [ "$FAILED" -eq 0 ]; then

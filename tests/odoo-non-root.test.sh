@@ -124,18 +124,25 @@
 #
 # Needs Docker. The builds pull odoo:19.0, postgres:18 and alpine, and run
 # apt-get and apk. Every container and volume the test makes is named
-# odoo-nonroot-t-*, and they are removed when it exits, with the images it
-# built.
+# odoo-nonroot-t-<its PID>-*, and its images are tagged nonroot-test-<its PID>,
+# so two runs at once on one machine keep apart; each removes its own when it
+# exits. A run that was killed leaves its own: docker ps -a and docker volume ls
+# --filter name=odoo-nonroot-t- show them.
 #
-# Usage: bash tests/odoo-non-root.test.sh [--image odoo=REF] [--image odoo-postgres=REF]
+# Usage: bash tests/odoo-non-root.test.sh [--image odoo=REF] [--image odoo-postgres=REF] [--static]
+#   --static runs only the static checks, with no container.
 # ============================================================================
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# docker_log_caught_up, docker_log_lines and docker_log_after: a log read once Docker has copied everything the
+# container printed so far (D503-146)
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 IMAGE_DIR="$REPO_DIR/apps/odoo/image"
-PREFIX="odoo-nonroot-t-"   # every container and volume this test makes begins with this
+PREFIX="odoo-nonroot-t-$$-"   # every container and volume this run makes begins with this (D503-149)
 DB="${PREFIX}db"
 APP="${PREFIX}app"
 CLIENT="${PREFIX}client"
@@ -159,6 +166,7 @@ usage() {
 
 ODOO_IMAGE=""
 PG_IMAGE=""
+STATIC_ONLY=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --image)
@@ -169,6 +177,7 @@ while [ $# -gt 0 ]; do
       esac
       shift
       ;;
+    --static) STATIC_ONLY=true ;;
     *) usage ;;
   esac
   shift
@@ -194,6 +203,23 @@ assert_eq() {
 }
 # detail <text>: indented lines under the last check.
 detail() { [ -n "$1" ] && printf '%s\n' "$1" | head -n 12 | sed 's/^/       /'; return 0; }
+
+# Static, before any container (D503-278): root's chown of the files that aren't odoo's runs from inside each file's
+# folder on a bare name (find -execdir), never on a path through a folder of odoo's (-exec), where a folder swapped
+# for a link sends it elsewhere. Continuation lines are joined first.
+echo "Static: root's ownership passes in the Odoo image"
+ODOO_INSTALLER="$REPO_DIR/apps/odoo/image/installer"
+join_lines() { sed -e ':a' -e '/\\$/N; s/[[:space:]]*\\\n[[:space:]]*/ /; ta' "$1"; }
+give_fn="$(join_lines "$ODOO_INSTALLER/entrypoint.sh" | sed -n '/^give_to_odoo()/,/^}/p')"
+grep -qF '! -user odoo -execdir chown -h odoo:odoo -- {} +' <<< "$give_fn"
+check "give_to_odoo gives the files to odoo with find -execdir chown -h, lost+found and the record pruned" $?
+bad=""
+for f in "$ODOO_INSTALLER"/*.sh; do
+  bad+="$(join_lines "$f" | grep -nE '^[^#]*-exec[[:space:]]+(chown|chmod)([[:space:]]|$)' | sed "s|^|${f##*/}:|")"$'\n'
+done
+assert_eq "no script of the Odoo image hands chown or chmod a path through a folder (find -exec chown/chmod)" "" \
+  "$(grep . <<< "$bad")"
+if $STATIC_ONLY; then [ "$FAILED" -eq 0 ] && exit 0; exit 1; fi
 
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "This test needs Docker." >&2
@@ -257,18 +283,18 @@ build() {
 # secret <word>: a throwaway password for this run, made to be found: the word and 24 random hex digits.
 secret() { printf 'nonroot-%s-%s' "$1" "$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"; }
 
-remove_test_containers    # leftovers of a run that was killed
+remove_test_containers    # any left with this run's names (a killed run whose PID came round again)
 
 echo "Odoo image: Odoo as the odoo user, no password on a command line"
 if [ -z "$PG_IMAGE" ]; then
-  PG_IMAGE="clouve-test/odoo-postgres:nonroot-test"
+  PG_IMAGE="clouve-test/odoo-postgres:nonroot-test-$$"
   build "$PG_IMAGE" "$IMAGE_DIR/postgres" || finish
 fi
 if [ -z "$ODOO_IMAGE" ]; then
-  ODOO_IMAGE="clouve-test/odoo:nonroot-test"
+  ODOO_IMAGE="clouve-test/odoo:nonroot-test-$$"
   build "$ODOO_IMAGE" "$IMAGE_DIR" || finish
 fi
-CLIENT_IMAGE="clouve-test/sshpass-client:nonroot-test"
+CLIENT_IMAGE="clouve-test/sshpass-client:nonroot-test-$$"
 CLIENT_CONTEXT="$(mktemp -d)"
 printf 'FROM %s\nRUN apk add --no-cache openssh-client sshpass\n' "$CLIENT_BASE" > "$CLIENT_CONTEXT/Dockerfile"
 build "$CLIENT_IMAGE" "$CLIENT_CONTEXT"
@@ -483,9 +509,13 @@ redacted() {
 # show_logs <container>: the last lines of the container's log, indented, with the passwords taken out.
 show_logs() { docker logs --tail 30 "$1" 2>&1 | redacted | sed 's/^/       | /'; }
 
-# healthy: Odoo answers on /web/health.
+# healthy: Odoo itself answers on /web/health. The image's stand-in answers there too, with 200, while a first install
+# runs and while a stopped start waits, and says so in its X-Clouve-Standin header: its answer doesn't count.
 healthy() {
-  docker exec "$APP" curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:8069/web/health >/dev/null 2>&1
+  local h
+  h="$(docker exec "$APP" curl -fsS -o /dev/null -D - --max-time 5 http://127.0.0.1:8069/web/health 2>/dev/null)" ||
+    return 1
+  ! grep -qi '^x-clouve-standin:' <<< "$h"
 }
 
 # running: the Odoo container is still running.
@@ -532,8 +562,20 @@ expect_runbook_ssh() {
   [ "$rc" -eq 0 ] || detail "$(printf 'exit %s\n%s\n' "$rc" "$out" | redacted)"
 }
 
-# started_count: how many start lines Odoo has logged since the container started.
-started_count() { docker logs "$APP" 2>&1 | grep -cE "$STARTED"; }
+# started_count: how many start lines Odoo has logged since the container started, and nothing when docker logs
+# fails (D503-188): a failed read counted 0 before, so a count taken before a restart could let the earlier start's
+# line pass for the restart's.
+started_count() {
+  local log
+  # docker logs: the count before a restart comes long after the start it counts; the one after it is read again
+  log="$(docker logs "$APP" 2>&1)" && grep -cE "$STARTED" <<< "$log"
+}
+# more_starts BEFORE: Odoo has logged more start lines than BEFORE; false when either count couldn't be read.
+more_starts() {
+  local now
+  now="$(started_count)"
+  [[ "$1" =~ ^[0-9]+$ ]] && [[ "$now" =~ ^[0-9]+$ ]] && [ "$now" -gt "$1" ]
+}
 
 # expect_no_cmdline_password <label> [<sampler output>]: no command line holds a password, now and in the samples.
 expect_no_cmdline_password() {
@@ -596,10 +638,15 @@ expect_server_odoo() {
   fi
 }
 
-# expect_nothing_root <label>: no file or folder under /var/lib/odoo is root's, lost+found aside.
+# expect_nothing_root <label>: no file or folder under /var/lib/odoo is root's, but lost+found and the install gate's
+# record, .clouve-state (design-kit 14.2), which is root's by design and must stay so: the folder mode 700, its files
+# mode 600, nothing else in it. A record that is missing fails too: every install writes it.
 expect_nothing_root() {
   local found
-  found="$(docker exec "$APP" find /var/lib/odoo -path /var/lib/odoo/lost+found -prune -o -user root -print 2>&1)"
+  found="$(docker exec "$APP" find /var/lib/odoo \( -path /var/lib/odoo/lost+found -o -path /var/lib/odoo/.clouve-state \) \
+    -prune -o -user root -print 2>&1)"
+  found="$found$(docker exec "$APP" find /var/lib/odoo/.clouve-state \
+    ! \( -user root -group root \( -type d -perm 700 -o -type f -perm 600 \) \) -printf '%p (not root'"'"'s, or its mode)\n' 2>&1)"
   if [ -z "$found" ]; then
     pass "$1"
   else
@@ -612,7 +659,8 @@ expect_nothing_root() {
 # Odoo never logged that it runs as root.
 expect_log_clean() {
   local logs value names="" lines
-  logs="$(docker logs "$APP" 2>&1)"
+  docker_log_caught_up "$APP" "" || fail "the container's log is read whole before it's searched"
+  logs="$DOCKER_LOG"
   for value in DB_PW ADMIN_PW OPS_PW GIVEN_MASTER_PW GENERATED_MASTER TOKEN_PW PG_WRONG; do
     [ -n "${!value:-}" ] || continue
     if [[ "$logs" == *"${!value}"* ]]; then names="${names:+$names, }$value"; fi
@@ -830,11 +878,16 @@ login_page() {
 # hup_and_wait: the AI Assistant's restart over SSH; status 0 once Odoo has started again and answers.
 hup_and_wait() {
   local before deadline
-  before="$(started_count)"
+  # Counted once the log has caught up, so a start line still on its way isn't taken for the restart's.
+  before="$(docker_log_caught_up "$APP" "" >&2; started_count)"
+  if [ -z "$before" ]; then
+    echo "       (docker logs failed before the restart, so the restart's start line can't be told from an earlier one)"
+    return 1
+  fi
   ssh_ops 'grep -q odoo /proc/1/cmdline && sudo kill -HUP 1' </dev/null >/dev/null 2>&1 || return 1
   deadline=$((SECONDS + RESTART_SECONDS))
   while [ "$SECONDS" -lt "$deadline" ] && running; do
-    if [ "$(started_count)" -gt "$before" ] && healthy; then return 0; fi
+    if more_starts "$before" && healthy; then return 0; fi
     sleep 2
   done
   return 1
@@ -928,7 +981,7 @@ in_app 'conf_is db_password T_DB'
 check "odoo.conf holds the database password" $?
 assert_eq "the new disk's top folders went to odoo (/var/lib/odoo, /mnt/extra-addons)" "odoo odoo" \
   "$(docker exec "$APP" stat -c %U /var/lib/odoo /mnt/extra-addons 2>&1 | tr '\n' ' ' | sed 's/ $//')"
-expect_nothing_root "nothing under /var/lib/odoo is root's (lost+found aside)"
+expect_nothing_root "nothing under /var/lib/odoo is root's (lost+found aside), but the gate's record, which stays root's"
 expect_sign_in "the admin signs in ($ADMIN_LOGIN)"
 expect_pdf_report "the admin downloads a PDF report (the server runs wkhtmltopdf as odoo)"
 expect_setpriv_clean "first start"
@@ -939,7 +992,8 @@ echo "The database manager is locked from the first start"
 assert_eq "odoo.conf has list_db = False" "False" "$(conf_of list_db)"
 assert_eq "odoo.conf pins the database with dbfilter = ^odoo\\Z" '^odoo\Z' "$(conf_of dbfilter)"
 assert_eq "odoo.conf has no db_name (Odoo 19 would re-create a missing one with admin/admin)" "" "$(conf_of db_name)"
-logs="$(docker logs "$APP" 2>&1)"
+docker_log_caught_up "$APP" ""
+logs="$DOCKER_LOG"
 if [[ "$logs" == *"Odoo database initialized successfully"* ]]; then
   pass "the first install ran in this start, with the lock already in odoo.conf"
 else
@@ -970,7 +1024,8 @@ if ! docker run -d --pull=never --name "$CLIENT" --network "container:$DB" "$CLI
   finish
 fi
 expect_runbook_ssh "the runbook's SSH check passes: sshpass -e ssh -o StrictHostKeyChecking=accept-new clouve-ops@<host> true"
-started_before_count="$(started_count)"
+started_before_count="$(docker_log_caught_up "$APP" "" >&2; started_count)"   # as in hup_and_wait
+[ -n "$started_before_count" ] || detail "docker logs failed before the restart: no start count to compare with"
 started_before="$(docker inspect -f '{{.State.StartedAt}} {{.RestartCount}}' "$APP")"
 server_before="$SERVER_PID"
 restart_out="$(ssh_ops 'grep -q odoo /proc/1/cmdline && sudo kill -HUP 1' </dev/null 2>&1)"
@@ -980,7 +1035,7 @@ check "the restart command over SSH exits 0" "$restart_rc"
 back=false
 deadline=$((SECONDS + RESTART_SECONDS))
 while [ "$SECONDS" -lt "$deadline" ] && running; do
-  if [ "$(started_count)" -gt "$started_before_count" ] && healthy; then back=true; break; fi
+  if more_starts "$started_before_count" && healthy; then back=true; break; fi
   sleep 2
 done
 if $back; then
@@ -1029,7 +1084,7 @@ ssh_ops "sudo ODOO_RC=/etc/odoo/odoo.conf odoo db load t-second /var/lib/odoo/t-
 check "odoo db load of the backup into a second database (t-second) exits 0, with the manager locked" $?
 ssh_ops 'sudo odoo --t-no-such-option' </dev/null >/dev/null 2>&1
 assert_eq "an odoo command that fails keeps Odoo's exit status (2 for an unknown option)" 2 "$?"
-expect_nothing_root "nothing under /var/lib/odoo is root's after these commands (lost+found aside)"
+expect_nothing_root "nothing under /var/lib/odoo is root's after these commands (lost+found aside), but the gate's record"
 assert_eq "with a second database there, /web/login serves the sign-in form" "200 form" "$(login_page)"
 assert_eq "and /web/login?db=t-second serves the deployment's own" "200 form" "$(login_page '?db=t-second')"
 expect_sign_in "the admin signs in with the second database there"
@@ -1106,7 +1161,8 @@ fi
 pass "Odoo answers on /web/health"
 SAMPLES="$(stop_sampler)"
 # (A variable, not docker logs | grep -q: grep would stop reading, and pipefail would count docker's SIGPIPE.)
-logs="$(docker logs "$APP" 2>&1)"
+docker_log_caught_up "$APP" ""
+logs="$DOCKER_LOG"
 if [[ "$logs" == *"already initialized"* ]]; then
   pass "the start found the earlier install (no second install)"
 else
@@ -1115,7 +1171,7 @@ fi
 # A new container makes new SSH host keys, so the client forgets the old one, as it would a new host.
 docker exec "$CLIENT" rm -f /root/.ssh/known_hosts >/dev/null 2>&1
 expect_runbook_ssh "the runbook's SSH check passes on the new container"
-expect_nothing_root "the files of root's went to odoo: nothing under /var/lib/odoo is root's (lost+found aside)"
+expect_nothing_root "the files of root's went to odoo: nothing under /var/lib/odoo is root's (lost+found aside), but the gate's record"
 assert_eq "the old session and filestore files are odoo's" "odoo odoo" \
   "$(docker exec "$APP" stat -c %U /var/lib/odoo/sessions/zz/t-old-session /var/lib/odoo/filestore/odoo/zz/t-old-file \
     2>&1 | tr '\n' ' ' | sed 's/ $//')"
@@ -1156,7 +1212,8 @@ if restart_planted "a file of root's in sessions, and a module of root's, with t
      printf "{\"name\": \"T root module 2\", \"depends\": [\"base\"]}\n" > /a/t_rootmod2/__manifest__.py && chown -R 0:0 /v/sessions/zy /a/t_rootmod2 && test -f /v/.odoo_owner_pass'; then
   assert_eq "the pass over /var/lib/odoo was skipped: the file stays root's" root \
     "$(docker exec "$APP" stat -c %U /var/lib/odoo/sessions/zy/t-skip 2>&1)"
-  logs="$(docker logs "$APP" 2>&1)"
+  docker_log_caught_up "$APP" ""
+  logs="$DOCKER_LOG"
   if [[ "$logs" == *"ran at an earlier start"* ]]; then pass "the log says the pass was skipped"; else
     fail "the log says the pass was skipped"; fi
   assert_eq "the new module of root's in /mnt/extra-addons went to odoo anyway" odoo \
@@ -1263,6 +1320,7 @@ wait_db_ready() {
 }
 
 # shutdowns: how many clean shutdowns PostgreSQL has logged in the second database container.
+# docker logs: read before a stop and again until it has one more
 db2_shutdowns() { docker logs "$DB2" 2>&1 | grep -c 'database system is shut down'; }
 
 # expect_db_env_clean <when>: the checks on the second database container's environment.
@@ -1310,21 +1368,18 @@ if wait_db_ready "PostgreSQL answers, and the runbook's SSH check passes: sshpas
     else
       fail "PostgreSQL shut down cleanly for the restart (\"database system is shut down\")"
     fi
-    recoveries="$(docker logs "$DB2" 2>&1 | grep -c 'automatic recovery in progress')"
+    docker_log_caught_up "$DB2" "" || fail "the database's log is read whole before it's searched"
+    recoveries="$(grep -c 'automatic recovery in progress' <<< "$DOCKER_LOG")"
     assert_eq "it started again without crash recovery (no \"automatic recovery in progress\")" 0 "$recoveries"
     expect_db_env_clean "after the restart"
   fi
 
   shutdowns_before="$(db2_shutdowns)"
-  start=$SECONDS
+  # Its status says whether it ended before the grace period was up (137: Docker's SIGKILL at the period's end), not
+  # how long docker stop took, which a busy machine can stretch past 30 s (D503-717)
   docker stop -t 30 "$DB2" >/dev/null 2>&1
-  took=$((SECONDS - start))
-  if [ "$took" -lt 30 ]; then
-    pass "docker stop -t 30 ends the database container in about $took s"
-  else
-    fail "docker stop -t 30 ends the database container before the grace period is up (took $took s)"
-  fi
-  assert_eq "PostgreSQL exits 0 on the forwarded SIGINT" 0 "$(docker inspect -f '{{.State.ExitCode}}' "$DB2" 2>/dev/null)"
+  assert_eq "docker stop -t 30: PostgreSQL exits 0 on the forwarded SIGINT, before the grace period's SIGKILL (137)" 0 \
+    "$(docker inspect -f '{{.State.ExitCode}}' "$DB2" 2>/dev/null)"
   if [ "$(db2_shutdowns)" -gt "$shutdowns_before" ]; then
     pass "PostgreSQL logs a clean shutdown (\"database system is shut down\")"
   else
