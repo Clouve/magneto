@@ -353,7 +353,7 @@ if wants refuse; then
   start_app "$A" "${SC_PREFIX}refuse-data" crm_kept
   at_gate "the start stops at the install gate and waits"
   whole_log "$A"; log="$DOCKER_LOG"
-  assert_contains "the log says the database already has tables" "$log" "already has 1 table"
+  assert_contains "the log says the database already has tables" "$log" "already has 1 table. SuiteCRM's installer"
   assert_contains "and that nothing was installed" "$log" "so SuiteCRM isn't installed and nothing was changed"
   assert_eq "the table and its row are still there" "kept" "$(sc_sql "$DB" crm_kept "SELECT name FROM accounts WHERE id = 1")"
   assert_eq "the volume holds nothing new but tmp/, for the state folder with the note" "lost+found tmp" \

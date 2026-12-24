@@ -65,8 +65,10 @@ COPY installer/install-gate.sh installer/install-state.sh /clouve/odoo/installer
 COPY installer/odoo /usr/local/bin/odoo
 
 # Make installer scripts executable. The build stops if root's PATH or sudo's
-# secure_path would find another odoo before /usr/local/bin/odoo.
-RUN chmod +x /clouve/odoo/installer/*.sh /usr/local/bin/odoo \
+# secure_path would find another odoo before /usr/local/bin/odoo. Any user may run
+# that script, so it gets its mode here: COPY keeps the build folder's.
+RUN chmod +x /clouve/odoo/installer/*.sh \
+    && chmod 755 /usr/local/bin/odoo \
     && [ "$(command -v odoo)" = /usr/local/bin/odoo ] \
     && [ "$(sudo sh -c 'command -v odoo')" = /usr/local/bin/odoo ]
 

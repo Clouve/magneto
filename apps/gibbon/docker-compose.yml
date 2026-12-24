@@ -86,9 +86,9 @@ services:
       GIBBON_SYSTEM_NAME: My School
       GIBBON_ORGANISATION_NAME: My School
       GIBBON_ORGANISATION_INITIALS: MS
+      GIBBON_TIMEZONE: America/Los_Angeles
       DEMO_DATA: "N"
       GIBBON_LOG_LEVEL: info
-      GIBBON_CRON_INTERVAL: "* * * * *"
       # Same value as the gibbon-mysql service — see its comment.
       CLOUVE_OPS_PASSWORD: clouve_ops_dev_password
     volumes:

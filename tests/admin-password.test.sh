@@ -73,6 +73,9 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # apache_ready: when Apache serves (PID 1 up to 5.0.2, tini's apache2 child from 5.0.3), and APACHE_PID
 # shellcheck source=lib/apache-ready.sh
 . "$SCRIPT_DIR/lib/apache-ready.sh"
+# sshd_up: a wait for the clouve-ops sshd before the first SSH session
+# shellcheck source=lib/sshd-up.sh
+. "$SCRIPT_DIR/lib/sshd-up.sh"
 PREFIX="${ADMIN_PASSWORD_TEST_PREFIX:-apw-t-$$-}"
 OLD_REF=e5ddd17
 READY_SECONDS=900
@@ -925,6 +928,7 @@ PHP
   if [ -n "${NO_AGENT[$APP]:-}" ]; then
     note "$APP has no clouve-ops sshd: no I6"
   else
+  sshd_up "$A" || fail "the clouve-ops sshd listens within 60 s"
   before="$(zombies "$A")"
   # shellcheck disable=SC2016  # the script is for the bash in the container
   printf '%s\n' "$OPS_PW" | docker run -i --rm --pull=never ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} \

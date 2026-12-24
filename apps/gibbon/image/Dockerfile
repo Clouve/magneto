@@ -63,6 +63,10 @@ RUN chmod +x ./gibbon/installer/*.sh
 # The plugin-name subdir (`context/gibbon/`) makes the persona self-identifying
 # in the sidecar→AI-Studio merge: tar c on /clouve/context/ emits ./gibbon/CONTEXT.md.tpl.
 COPY context/ /clouve/context/
+# COPY keeps the build folder's modes, and in one made under a strict umask only root can read a file. Others than root
+# read these two: the site's user runs gibbon-tasks.php, and clouve-ops hands the persona to the agent.
+RUN chmod 644 ./gibbon/installer/gibbon-tasks.php /clouve/context/gibbon/CONTEXT.md.tpl \
+    && chmod 755 /clouve/context /clouve/context/gibbon
 
 # clouve-ops sshd hardening drop-in (installer/clouve-ops-sshd.conf is
 # part of the COPY above). Lands as a sshd_config.d snippet that the
@@ -110,6 +114,10 @@ RUN cd /clouve/${GIBBON_PATH} \
           $p[$x["name"]] = $x["version"] . "@" . ($x["dist"]["reference"] ?? ""); \
         exit(($p["twig/twig"] ?? "") === getenv("TWIG_VERSION") . "@" . getenv("TWIG_COMMIT") \
           && ($p["phpoffice/phpspreadsheet"] ?? "") === getenv("PHPSPREADSHEET_VERSION") . "@" . getenv("PHPSPREADSHEET_COMMIT") ? 0 : 1);'
+
+# Some lines of Gibbon's own that its scheduled tasks need (installer/gibbon-repairs.sh). The build fails when this
+# Gibbon doesn't have them.
+RUN /clouve/gibbon/installer/gibbon-repairs.sh --build /clouve/${GIBBON_PATH} /clouve/gibbon/repairs.sums
 
 #Gibbon Settings
 RUN echo "" >> ./${GIBBON_PATH}/.htaccess &&  \

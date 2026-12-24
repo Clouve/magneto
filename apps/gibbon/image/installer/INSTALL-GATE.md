@@ -18,7 +18,8 @@ The gate keeps a record in `/var/www/html/.clouve-state/`, root's with mode 700:
 install's first write), `installed` (written after its last, before Apache and cron start), `last-good` (each start
 that finds the site installed) and `needs-attention` (the note of a start that stops). Each holds a UTC time,
 `YYYY-MM-DDTHH:MM:SSZ`. Anything at that name but a folder of root's with mode 700 is moved aside and never read.
-`upgrade.sh` leaves the folder root's.
+`upgrade.sh` leaves the folder root's. The scheduled tasks keep their records there too (`task-*`, `choice-*` and
+`tasks-site`; `gibbon-cron.sh`). The gate doesn't read those.
 
 A first install that can't write one of its settings (`auto.php`) or the school years (`school-year.sh`) ends there,
 before `installed`, with one of these lines, and the next start installs again, as in 2 below (D503-938):

@@ -149,15 +149,15 @@ SQL
     return 1
   fi
   if [[ "$was" != admin ]]; then
-    echo "[clouve-start] Odoo's admin still signed in with the password admin: the first install, before 5.0.3, ran with ODOO_ADMIN_PASSWORD empty. The admin now signs in with the same login and the deployment's password."
+    echo "[clouve-start] Odoo's admin still signed in with the password admin, which anyone can guess. The admin now signs in with the same login and the deployment's password."
     return 0
   fi
   # The change is made: a read of the login that fails now only leaves the line without it.
   if ! login="$(_odoo_psql "$DB_NAME" <<< "SELECT login FROM res_users WHERE id = 2;")"; then
-    echo "[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin: the first install, before 5.0.3, was cut before it set the deployment's. The admin now signs in with the deployment's password."
+    echo "[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin, which anyone can guess. The admin now signs in with the deployment's password."
   elif [[ "$login" == "$email" ]]; then
-    echo "[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin: the first install, before 5.0.3, was cut before it set the deployment's. The admin now signs in with the address in ODOO_ADMIN_EMAIL and the deployment's password."
+    echo "[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin, which anyone can guess. The admin now signs in with the address in ODOO_ADMIN_EMAIL and the deployment's password."
   else
-    echo "[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin: the first install, before 5.0.3, was cut before it set the deployment's. The admin now signs in with the login admin and the deployment's password (another user has the address in ODOO_ADMIN_EMAIL)."
+    echo "[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin, which anyone can guess. The admin now signs in with the login admin and the deployment's password (another user has the address in ODOO_ADMIN_EMAIL)."
   fi
 }

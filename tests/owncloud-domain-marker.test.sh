@@ -43,7 +43,10 @@
 # domain it installs under in the marker), the app container made again with
 # another domain and then the first one (each change is seen, from the domain
 # before it, with no failed occ call and no line saying occ updated it, and
-# overwrite.cli.url follows), then the app container restarts
+# overwrite.cli.url follows), made again with the listing's
+# OWNCLOUD_PROTOCOL (D504-8: overwrite.cli.url and a link cron makes are
+# https, a page's address follows the request, and a changed domain keeps
+# https), then the app container restarts
 # after each of these, planted by www-data:
 #   - nothing: the marker holds the domain, no warning;
 #   - the marker a link to a root-only file holding a stand-in secret shaped
@@ -228,6 +231,13 @@ assert_eq "no script of the image runs runuser or setpriv with CLOUVE_OPS_PASSWO
            grep -vE '^[0-9]+:[[:space:]]*exec setpriv --reuid=www-data --regid=www-data --init-groups -- "\$@"$'; else cat; fi; } |
        sed "s|^|${f##*/}:|"; done)"
 
+# The platform serves every site over https, so its listing says https (D504-8); local Compose serves plain http.
+listed="$(sed -n 's/^      OWNCLOUD_PROTOCOL: *//p' "$REPO/apps/owncloud/clv-docker-compose.yml" | head -n 1)"
+assert_eq "the listing gives ownCloud OWNCLOUD_PROTOCOL=https, as a fixed value" "https static" \
+  "$(sed -n 's/^      OWNCLOUD_PROTOCOL: *//p' "$REPO/apps/owncloud/clv-docker-compose.yml" | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "local Compose, which has no TLS, doesn't" "0" \
+  "$(grep -c 'OWNCLOUD_PROTOCOL' "$REPO/apps/owncloud/docker-compose.yml")"
+
 # ----------------------------------------------------------------------------
 if [ "$DOCKER" = true ]; then
 # ----------------------------------------------------------------------------
@@ -404,15 +414,15 @@ restart() {
     tail -n 15 <<< "$LOG" | sed 's/^/       | /'
   fi
 }
-# recreate DOMAIN: makes the app container again on the same volumes with OWNCLOUD_DOMAIN (and the trusted domain) set
-# to DOMAIN, the way the platform starts a deployment again after its address changes, and waits for status.php; READY
+# recreate DOMAIN [ENV]: makes the app container again on the same volumes with OWNCLOUD_DOMAIN (and the trusted domain)
+# set to DOMAIN, and ENV (NAME=value) when given, the way the platform starts a deployment again after its address changes, and waits for status.php; READY
 # and LOG as for restart (LOG is the whole new container's log).
 recreate() {
   local since
   docker rm -f "$A" >/dev/null 2>&1
   since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
   docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "$A" --network "container:$D" --env-file "$WORK/app.env" \
-    -e "OWNCLOUD_DOMAIN=$1" -e "OWNCLOUD_TRUSTED_DOMAINS=$1" -v "${PREFIX}data:/mnt/data" "${IMAGE[owncloud]}" >/dev/null
+    -e "OWNCLOUD_DOMAIN=$1" -e "OWNCLOUD_TRUSTED_DOMAINS=$1" ${2:+-e "$2"} -v "${PREFIX}data:/mnt/data" "${IMAGE[owncloud]}" >/dev/null
   installed; READY=$?
   if [ "$READY" -eq 0 ]; then
     docker_log_caught_up "$A" "$since" || fail "the container's log is read whole before it's searched"
@@ -426,6 +436,22 @@ recreate() {
     tail -n 15 <<< "$LOG" | sed 's/^/       | /'
   fi
 }
+cli_url() { local u; u="$(docker exec "$A" occ config:system:get overwrite.cli.url 2>/dev/null | tr -d '\r')"; echo "${u%/}"; }
+# cron_link: the address of a link that ownCloud makes from the container's own cron, in the environment cron gives its
+# jobs (/etc/environment, which ownCloud's start writes); "none" when cron made none in 100 s.
+cron_link() {
+  local link=""
+  asroot 'rm -f /tmp/t-link; printf "* * * * * www-data occ user:resetpassword --output-link admin > /tmp/t-link 2>&1\n" > /etc/cron.d/t-link'
+  for _ in $(seq 1 50); do
+    link="$(asroot 'grep -oE "https?://[^/ ]+" /tmp/t-link 2>/dev/null | head -n 1')"
+    [ -n "$link" ] && break
+    sleep 2
+  done
+  asroot 'rm -f /etc/cron.d/t-link /tmp/t-link'
+  echo "${link:-none}"
+}
+# sent_to [CURL OPTION...]: where ownCloud sends a visitor of / who isn't signed in.
+sent_to() { docker exec "$A" curl -s -o /dev/null -w '%{redirect_url}' -H "Host: $H" "$@" http://localhost:8080/; }
 asroot() { docker exec -u 0 "$A" bash -c "$1"; }
 aswww() { docker exec -u www-data "$A" bash -c "cd /mnt/data && $1"; }
 M=/mnt/data/.owncloud_domain
@@ -461,6 +487,27 @@ else
   check "back on the first domain: the start finishes" test "$READY" -eq 0
   check "... and the change back is seen" grep -qF 'Old domain: first-change.example.test' <<< "$LOG"
   changed_start_quiet
+
+  # On the platform a site is served over https, and the listing says so with OWNCLOUD_PROTOCOL (D504-8). ownCloud
+  # uses it only for overwrite.cli.url, the address of what it makes outside a web request; a page's links follow the
+  # request. This site was installed without it, as every site was before 5.0.4.
+  echo " an existing site gets the listing's OWNCLOUD_PROTOCOL"
+  assert_eq "before it, a link that cron makes starts with http://" "http://localhost" "$(cron_link)"
+  H=site.example.test
+  recreate "$H" "OWNCLOUD_PROTOCOL=$listed"
+  check "the start finishes" test "$READY" -eq 0
+  assert_eq "overwrite.cli.url is https" "https://$H" "$(cli_url)"
+  assert_eq "a link that cron makes starts with https://" "https://$H" "$(cron_link)"
+  assert_eq "a visitor over https stays on https" "https://$H/login" "$(sent_to -H 'X-Forwarded-Proto: https')"
+  assert_eq "a visitor over plain http stays on http" "http://$H/login" "$(sent_to)"
+  H=moved.example.test
+  recreate "$H" "OWNCLOUD_PROTOCOL=$listed"
+  check "a changed domain: the start finishes" test "$READY" -eq 0
+  check "... the change is seen" grep -qF 'Old domain: site.example.test' <<< "$LOG"
+  assert_eq "... and overwrite.cli.url is the new domain's, with https" "https://$H" "$(cli_url)"
+  recreate localhost
+  check "back to local Compose's settings: the start finishes" test "$READY" -eq 0
+  assert_eq "... and overwrite.cli.url is http again" "http://localhost" "$(cli_url)"
 
   echo " a restart with nothing planted"
   restart

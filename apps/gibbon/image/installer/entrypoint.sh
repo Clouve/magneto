@@ -63,6 +63,11 @@ gibbon_password=${GIBBON_PASSWORD-}
 ops_password=${CLOUVE_OPS_PASSWORD-}
 db_password=${DB_PASSWORD-}
 unset GIBBON_PASSWORD CLOUVE_OPS_PASSWORD DB_PASSWORD
+# The time zone typed at the launch, as Gibbon writes it, for each step below that reads it (auto.php, school-year.sh,
+# install-record.sh). Only a first install uses it, so a site that has its config.php gets no line about it: an
+# Upgrade can bring the field with nothing filled in.
+GIBBON_TIMEZONE="$([ ! -s "$GIBBON_INSTALL_PATH/config.php" ] || exec 2> /dev/null; php -n "$GIBBON_PACKAGE_INSTALLER/time-zone.php" < /dev/null)" || GIBBON_TIMEZONE=America/Los_Angeles
+export GIBBON_TIMEZONE
 # install-record.sh's queries (the install gate's test of the site's database, a redo's removal of the cut install's
 # tables, the finish of a 5.0.2 install cut inside auto.php) and the Education Kit's views run `MYSQL_PWD="$DB_PASSWORD"
 # mysql` in this shell: DB_PASSWORD is a shell variable from here on, never exported, so mysql alone gets the password,
@@ -407,6 +412,10 @@ fi
 # The image's PHP libraries reach a site already on this Gibbon version (tests/vendor-refresh.test.sh).
 "$GIBBON_PACKAGE_INSTALLER"/refresh-vendor.sh gibbon "$GIBBON_PACKAGE_PATH" "$GIBBON_INSTALL_PATH" "$INSTALLED_VERSIONS_PATH"
 
+# Some lines of Gibbon's own that its scheduled tasks need, where the site's file is still Gibbon's
+# (tests/gibbon-tasks.test.sh).
+"$GIBBON_PACKAGE_INSTALLER"/gibbon-repairs.sh "$GIBBON_PACKAGE_PATH" "$GIBBON_INSTALL_PATH" /clouve/gibbon/repairs.sums
+
 echo "Clearing uploads cache ..."
 clear_uploads_cache
 reap_www_data "the cache cleanup" || exit 1
@@ -451,34 +460,29 @@ unset ops_password gibbon_password db_password DB_PASSWORD
 # ============================================================================
 # CONFIGURE AND START CRON DAEMON FOR SCHEDULED TASKS
 # ============================================================================
-# Generate /etc/cron.d/gibbon-cron dynamically from GIBBON_CRON_INTERVAL.
-# Default: * * * * * (every minute — the wrapper decides per-task cadence).
+# Cron starts the runner every minute, and gibbon-cron.sh has each task's hour. Until 5.0.4 GIBBON_CRON_INTERVAL set this
+# line. A site can still have one in its settings, and 5.0.3's listings of the way back carry a date that never comes, so
+# it isn't used: with it, no task might ever start (D504-74, tests/gibbon-tasks.test.sh).
 # Logs are written to /var/log/gibbon-cron.log.
 
 echo "Configuring Gibbon cron job..."
 
-GIBBON_CRON_INTERVAL="${GIBBON_CRON_INTERVAL:-* * * * *}"
-
-echo "  Cron schedule: $GIBBON_CRON_INTERVAL"
-
-FIELD_COUNT=$(echo "$GIBBON_CRON_INTERVAL" | awk '{print NF}')
-if [ "$FIELD_COUNT" -ne 5 ]; then
-  echo "⚠ Warning: GIBBON_CRON_INTERVAL appears to have invalid format (expected 5 fields, got $FIELD_COUNT)"
-  echo "  Using default: * * * * *"
-  GIBBON_CRON_INTERVAL="* * * * *"
+if [ "${GIBBON_CRON_INTERVAL:-* * * * *}" != "* * * * *" ]; then
+  echo "  This site's settings have GIBBON_CRON_INTERVAL. It no longer does anything: each scheduled task has its own hour, in the time zone set in Gibbon."
 fi
 
-cat > /etc/cron.d/gibbon-cron << EOF
-# Gibbon Cron Job Configuration
-# Runs Gibbon's scheduled tasks based on GIBBON_CRON_INTERVAL
-# Schedule: $GIBBON_CRON_INTERVAL
-
-$GIBBON_CRON_INTERVAL root /clouve/gibbon/installer/gibbon-cron.sh
+cat > /etc/cron.d/gibbon-cron << 'EOF'
+# Gibbon's scheduled tasks: gibbon-cron.sh starts what is due
+* * * * * root /clouve/gibbon/installer/gibbon-cron.sh
 
 # Empty line required at end of crontab file
 EOF
 
 chmod 0644 /etc/cron.d/gibbon-cron
+
+# The runner's notes of the last start: with them gone, its first tick knows that the container has just started, and
+# writes to nobody whose hour has passed.
+rm -f /run/gibbon-cron.*
 
 touch /var/log/gibbon-cron.log
 chown www-data:www-data /var/log/gibbon-cron.log
@@ -490,7 +494,6 @@ service cron start
 
 if service cron status > /dev/null 2>&1; then
   echo "✓ Cron daemon started successfully"
-  echo "  Gibbon cron schedule: $GIBBON_CRON_INTERVAL"
   echo "  Check logs at: /var/log/gibbon-cron.log"
 else
   echo "⚠ Warning: Cron daemon may not have started properly"

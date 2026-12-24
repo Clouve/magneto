@@ -444,7 +444,7 @@ decide() {
                 gate_stops_gone "SuiteCRM's files are gone"
             fi
         elif [ "$tables" != 0 ]; then
-            gate_stops "the volume holds no SuiteCRM, but the database $DATABASE_NAME already has $tables tables. SuiteCRM's installer would drop that database, so SuiteCRM isn't installed and nothing was changed. If the volume was lost or swapped, put it back or restore it from a backup. If the database really is to be made again, empty it first.$(sc_moved_state_note)"
+            gate_stops "the volume holds no SuiteCRM, but the database $DATABASE_NAME already has $tables $([ "$tables" = 1 ] && echo table || echo tables). SuiteCRM's installer would drop that database, so SuiteCRM isn't installed and nothing was changed. If the volume was lost or swapped, put it back or restore it from a backup. If the database really is to be made again, empty it first.$(sc_moved_state_note)"
         elif ! sc_volume_new; then
             gate_stops "SuiteCRM isn't installed on this volume, but the volume isn't new: it already holds other files, and an install could run them with the owner's password. Nothing was changed. Clouve support restores the deployment from a backup, or empties the volume if there never was a site on it.$(sc_moved_state_note)"
         else
@@ -681,7 +681,7 @@ if [ -n "$sc_link_secret" ]; then
     if link=$(printf '%s\n' "$sc_link_secret" |
         sc_as_www php "$installer/link-setup.php" "$SC_ROOT" "$installer/link-hooks/LinkRecordOwner.php") &&
         [[ $link =~ ^ok\ ([0-9]+)$ ]]; then
-        sc_log "the Customer Kit's link is set up: its own SuiteCRM user, role and OAuth2 client, and its hooks (${BASH_REMATCH[1]} ended tokens of its own removed)"
+        sc_log "the Customer Kit's link is set up: its own SuiteCRM user, role and OAuth2 client, and its hooks (${BASH_REMATCH[1]} ended $([ "${BASH_REMATCH[1]}" = 1 ] && echo token || echo tokens) of its own removed)"
     else
         sc_warn "the Customer Kit's link is not set up, so LimeSurvey can't sign in to SuiteCRM until a start sets it up"
     fi

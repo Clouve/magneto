@@ -77,7 +77,7 @@ if ! n="$(nc_table_count)"; then
   say "Nothing was changed."
   exit 1
 fi
-check OK "1. the site's database answers ($n tables start with ${NC_PREFIX})"
+check OK "1. the site's database answers ($n $([ "$n" = 1 ] && echo "table starts" || echo "tables start") with ${NC_PREFIX})"
 users="$(rows users)"
 case "$users" in
   - | 0 | 1) check OK "2. ${NC_PREFIX}users has at most one row (${users/-/no users table})" ;;

@@ -207,8 +207,8 @@ decide() {
         fi
         ls_redo_foreign || rc=$?
         case $rc in
-            0) gate_stops "an install was cut off on this volume, but the $redo_tables tables in the database" \
-                "$DB_NAME are not that install's, so they are left alone and nothing is installed. Empty the database, or" \
+            0) gate_stops "an install was cut off on this volume, but the $redo_tables $([ "$redo_tables" = 1 ] && echo table || echo tables) in the database" \
+                "$DB_NAME $([ "$redo_tables" = 1 ] && echo "is not that install's, so it is" || echo "are not that install's, so they are") left alone and nothing is installed. Empty the database, or" \
                 "remove $LS_CLOUVE/install-in-progress if this volume belongs to that database. Then restart the container." ;;
             1) ;;
             *) refuse "the database $DB_NAME can't be read as $DB_USERNAME" ;;
@@ -222,7 +222,7 @@ decide() {
                 gate_gone "LimeSurvey's files are gone"
             fi
         elif [ "$tables" != 0 ]; then
-            gate_stops "the volume holds no LimeSurvey code, but the database $DB_NAME already has $tables tables. A volume was" \
+            gate_stops "the volume holds no LimeSurvey code, but the database $DB_NAME already has $tables $([ "$tables" = 1 ] && echo table || echo tables). A volume was" \
                 "lost or swapped. Installing over that database would also make new encryption keys, which can't read the" \
                 "old answers, so nothing is installed and nothing was changed. Put the code volume back with its" \
                 "application/config/security.php, or restore the deployment from a backup. If a new site is what you want," \
@@ -239,7 +239,7 @@ decide() {
             "own files with the owner's password, so LimeSurvey isn't installed and nothing was changed. Clouve support" \
             "restores the database from a backup. If a new site is what you want, empty the volumes as well."
     elif [ -z "$db_ver" ]; then
-        hold "the volume holds LimeSurvey $vol_ver, but the database $DB_NAME has $tables tables and none of them is" \
+        hold "the volume holds LimeSurvey $vol_ver, but the database $DB_NAME has $tables $([ "$tables" = 1 ] && echo "table and it isn't" || echo "tables and none of them is")" \
             "LimeSurvey's settings table ($(ls_table settings_global)). Nothing is installed over them."
     elif [ -n "$incomplete" ]; then
         hold "the database says an update from version $incomplete failed or was cut off (DBUpdateIncomplete), and no" \

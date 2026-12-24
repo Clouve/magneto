@@ -215,6 +215,10 @@ healthy() {
   ! grep -qi '^x-clouve-standin:' <<< "$h"
 }
 
+# sshd_up: the clouve-ops sshd listens. The start sets it going just before Odoo, and it makes its host keys first, so on
+# a busy machine Odoo can answer before it does (release 5.0.4: a session refused in one run of odoo-init).
+sshd_up() { docker exec "$APP" bash -c '</dev/tcp/127.0.0.1/22' >/dev/null 2>&1; }
+
 # running: the Odoo container is still running.
 running() {
   [ "$(docker inspect -f '{{.State.Running}}' "$APP" 2>/dev/null)" = true ]
@@ -223,15 +227,15 @@ running() {
 ready=false
 deadline=$((SECONDS + READY_SECONDS))
 while [ "$SECONDS" -lt "$deadline" ] && running; do
-  if healthy; then ready=true; break; fi
+  if healthy && sshd_up; then ready=true; break; fi
   sleep 5
 done
 if ! $ready; then
-  fail "Odoo answers on /web/health within ${READY_SECONDS} s"
+  fail "Odoo answers on /web/health and sshd on port 22 within ${READY_SECONDS} s"
   show_logs "$APP"
   finish
 fi
-pass "Odoo answers on /web/health"
+pass "Odoo answers on /web/health and sshd on port 22"
 
 # --- helpers that look inside the Odoo container -------------------------------
 # comm_of <pid>: the command name of a process in the Odoo container.

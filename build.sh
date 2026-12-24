@@ -62,6 +62,9 @@
 # a cluster starts a new install, lib/new-disk-passes.sh keeps the record), or
 # nothing is built or pushed. --skip-new-disk-check overrides that, and says so.
 #
+# Closed files: a target whose image/ has a file or folder that others can't
+# read is refused before anything is built (refuse_closed_files below).
+#
 # Examples:
 #   ./build.sh gibbon                      # Build Gibbon multi-platform images locally (amd64 + arm64)
 #   ./build.sh gibbon --push               # Build and push Gibbon multi-platform images to this machine's rig
@@ -405,6 +408,30 @@ new_disk_gate() {
 }
 
 # ============================================================================
+# Files that only their owner can read
+# ============================================================================
+# refuse_closed_files TARGET_DIR...: stops the whole run, before any docker call,
+# when a target's image/ has a file or folder that others can't read. COPY keeps
+# the modes, so in the image the app's own user couldn't read it, and the build
+# says nothing (release 5.0.4: a Gibbon image built from a copy made under umask
+# 077 ran no scheduled task). It names up to three for each target and the
+# command that puts them right, and changes nothing itself.
+refuse_closed_files() {
+    local dir closed bad=0
+    for dir in "$@"; do
+        [ -d "$dir/image" ] || continue
+        closed="$(find "$dir/image" \( -type f ! -perm -004 -o -type d ! -perm -005 \) | head -n 3)"
+        [ -n "$closed" ] || continue
+        bad=1
+        echo "✗ Not building $(basename "$dir"): others than the owner can't read these, and the image would keep that:"
+        echo "$closed" | sed 's/^/    /'
+        echo "  Put it right with this command, then build again:"
+        printf '    chmod -R u=rwX,go=rX %q\n' "$dir/image"
+    done
+    [ "$bad" -eq 0 ] || exit 1
+}
+
+# ============================================================================
 # Parse command line arguments
 # ============================================================================
 # Determine script directory early for usage function
@@ -741,11 +768,12 @@ if [ "$BUILD_ALL" = true ]; then
     echo "============================================================================"
     echo ""
 
-    # The new-disk gate checks every app before anything is cleaned, pruned or built.
+    # Both checks look at every app before anything is cleaned, pruned or built.
     GATE_DIRS=()
     for target in $(discover_targets); do
         GATE_DIRS+=("$SCRIPT_DIR/$target")
     done
+    refuse_closed_files ${GATE_DIRS[@]+"${GATE_DIRS[@]}"}
     new_disk_gate ${GATE_DIRS[@]+"${GATE_DIRS[@]}"}
 
     # The new-tag rule for every target before any is built: a tag one target
@@ -880,7 +908,8 @@ if [ "$BUILD_ALL" = true ]; then
     exit 0
 fi
 
-# The new-disk gate, before any docker call for this target.
+# Closed files and the new-disk gate, before any docker call for this target.
+refuse_closed_files "$TARGET_DIR"
 new_disk_gate "$TARGET_DIR"
 
 # ============================================================================

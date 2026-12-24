@@ -43,8 +43,12 @@ The bundle follows the established Clouve patterns:
 ## Environment Variables
 
 ### ownCloud Application
-- `OWNCLOUD_DOMAIN`: The domain where ownCloud is accessible (e.g., `http://localhost:8080`)
+- `OWNCLOUD_DOMAIN`: The host visitors use, with no scheme (e.g., `localhost:8080`)
 - `OWNCLOUD_TRUSTED_DOMAINS`: Comma-separated list of trusted domains
+- `OWNCLOUD_PROTOCOL`: `https` or `http` (the default), for the address of what ownCloud makes outside a web request,
+  such as the links in the emails cron sends (`overwrite.cli.url`). The listing sets `https`, because the platform
+  serves every site over TLS; `docker-compose.yml` leaves it out. A page's own links follow the visitor's request
+  either way
 - `OWNCLOUD_ADMIN_USERNAME`: Admin username for initial setup
 - `OWNCLOUD_ADMIN_PASSWORD`: Admin password for initial setup
 - `OWNCLOUD_DB_TYPE`: Database type (mysql)
@@ -313,10 +317,11 @@ at `config.php` is never written through.
 The wrapper keeps the last domain it saw in `/mnt/data/.owncloud_domain`, and logs `URL has changed!` when
 `OWNCLOUD_DOMAIN` differs from it. It changes no setting itself: ownCloud's own start writes `overwrite.cli.url` and
 the trusted domains into `overwrite.config.php` from the environment at every start, and those override
-`config.php`'s. The wrapper runs before that start links ownCloud's config folder to the volume, so `occ` there finds
-no installed ownCloud. The wrapper runs as root, and the data volume belongs to www-data, so it reads the marker only
-when it is a regular file, never through a link, and at most 300 bytes. The old domain goes to the log only when it
-looks like a host name. A link, a folder or a pipe at the marker, or text that isn't a host name, is named in the log
+`config.php`'s. `overwrite.cli.url` starts with `OWNCLOUD_PROTOCOL`, which the listing sets to `https` (D504-8), so a
+changed domain keeps it. The wrapper runs before that start links ownCloud's config folder to the volume, so `occ`
+there finds no installed ownCloud. The wrapper runs as root, and the data volume belongs to www-data, so it reads the
+marker only when it is a regular file, never through a link, and at most 300 bytes. The old domain goes to the log only
+when it looks like a host name. A link, a folder or a pipe at the marker, or text that isn't a host name, is named in the log
 and ignored, and the marker is written again into a new file that replaces whatever was there without following it
 (`installer/root-paths.sh`, the same file as the Gibbon image's; `tests/owncloud-domain-marker.test.sh`).
 
@@ -375,7 +380,7 @@ process as www-data before ownCloud's own start.
 - The custom entrypoint is non-invasive and calls the original ownCloud entrypoint
 - All ownCloud-specific initialization is handled by the official image
 - Database credentials should be changed for production use
-- The bundle supports both HTTP and HTTPS (configure via `OWNCLOUD_DOMAIN`)
+- The bundle supports both HTTP and HTTPS: set `OWNCLOUD_PROTOCOL` to the one visitors use
 
 ## Version
 

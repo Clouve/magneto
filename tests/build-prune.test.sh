@@ -17,6 +17,7 @@
 # ============================================================================
 
 set -uo pipefail
+umask 022   # build.sh refuses the fake apps when a stricter one made them (D504-88)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_SH="${1:-$SCRIPT_DIR/../build.sh}"

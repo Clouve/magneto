@@ -122,6 +122,11 @@ RUN chmod +x ./moodle/installer/*.sh
 # The plugin-name subdir (`context/moodle/`) makes the persona self-identifying
 # in the sidecar→Magneto-Agent merge: tar c on /clouve/context/ emits ./moodle/CONTEXT.md.tpl.
 COPY context/ /clouve/context/
+# COPY keeps the build folder's modes, and in one made under a strict umask only root can read a file. Others than root
+# read these: www-data runs the three .php files, and clouve-ops hands the persona to the agent.
+RUN chmod 644 ./moodle/installer/added-plugins.php ./moodle/installer/finish-install.php \
+        ./moodle/installer/gibbon-integration-password.php /clouve/context/moodle/CONTEXT.md.tpl \
+    && chmod 755 /clouve/context /clouve/context/moodle
 
 # clouve-ops sshd hardening drop-in (installer/clouve-ops-sshd.conf is
 # part of the COPY above). Lands as a sshd_config.d snippet that the

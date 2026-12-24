@@ -17,7 +17,9 @@
 # else the one the compose file publishes on the test's own port, $TEST_PORT
 # (http_port_of; D503-208). An app whose docker-compose.yml takes no
 # ${TEST_DOMAIN} has no URL to change, and test.sh tests only its start
-# (takes_test_domain).
+# (takes_test_domain). When Compose can't start or stop the app, test.sh says
+# so and stops there. It used to print "Application started", wait 90 seconds
+# and blame the app (D504-81).
 #
 # Cases: url_change_line on canned `docker logs` output (a start that found a
 # change, one that didn't, the line every start prints, another app's line, a
@@ -30,7 +32,9 @@
 # stand-ins for compose, the waits and the log check (the first start waits as
 # long as the longest start a manifest allows, and the test stops when that
 # start never answers, so no install is stopped for a URL change; an app with
-# no URL gets one start). The functions come from test.sh itself (its main
+# no URL gets one start; a start or a stop that Compose can't make ends the
+# test); docker_compose_up, docker_compose_down and cleanup with a Compose that
+# fails. The functions come from test.sh itself (its main
 # never runs), with a stand-in docker command. No Docker; python3 with PyYAML
 # for the manifests' longest start.
 #
@@ -212,6 +216,36 @@ assert_eq "a container with only SSH published: no port, status 1" "|1" "$(port_
 assert_eq "nothing published: no port, status 1" "|1" "$(port_of 8080 "")"
 assert_eq "a UDP 80 isn't a web port" "|1" "$(port_of 8080 "80/udp -> 0.0.0.0:9999")"
 
+echo "docker_compose_up, docker_compose_down and cleanup when Compose fails"
+COMPOSE="stand-in"
+# shellcheck disable=SC2034  # docker_compose_up reads it
+DOCKER_VOLUMES=true
+COMPOSE_RC=0
+clv_compose() { echo "compose $*"; [ "$COMPOSE_RC" = 0 ] || echo "compose's own message" >&2; return "$COMPOSE_RC"; }
+# called FUNCTION ARGS...: its status, and whether its output has each phrase below; as test.sh calls it, where
+# errexit is off (run_url_update_test runs in an if).
+called() {
+  local out rc=0 said=""
+  out="$("$@" 2>&1)" || rc=$?
+  case "$out" in *"Application started"*) said="$said started" ;; esac
+  case "$out" in *"Application stopped"*) said="$said stopped" ;; esac
+  case "$out" in *"Cleanup complete"*) said="$said cleaned" ;; esac
+  case "$out" in *"Docker Compose couldn't"*) said="$said couldn't" ;; esac
+  case "$out" in *"compose's own message"*) said="$said message" ;; esac
+  echo "$rc$said"
+}
+assert_eq "a start that works" "0 started" "$(COMPOSE_RC=0; called docker_compose_up "$WORK" t1.test.clv 8080)"
+assert_eq "a start that fails: status 1, Compose's message, no \"started\"" "1 couldn't message" \
+  "$(COMPOSE_RC=18; called docker_compose_up "$WORK" t1.test.clv 8080)"
+assert_eq "a stop that works" "0 stopped" "$(COMPOSE_RC=0; called docker_compose_down "$WORK")"
+assert_eq "a stop that fails: status 1, Compose's message, no \"stopped\"" "1 couldn't message" \
+  "$(COMPOSE_RC=18; called docker_compose_down "$WORK")"
+assert_eq "a cleanup that works" "0 cleaned" "$(COMPOSE_RC=0; called cleanup "$WORK")"
+assert_eq "a cleanup that can't stop the app says so" "0 couldn't message" "$(COMPOSE_RC=18; called cleanup "$WORK")"
+assert_eq "each goes back to the folder it was called from" "$PWD $PWD $PWD" \
+  "$(COMPOSE_RC=18; docker_compose_up "$WORK" t1.test.clv 8080 > /dev/null 2>&1; a="$PWD"
+     docker_compose_down "$WORK" > /dev/null 2>&1; b="$PWD"; cleanup "$WORK" > /dev/null 2>&1; echo "$a $b $PWD")"
+
 echo "run_url_update_test's steps (stand-ins for compose, the waits and the log check)"
 # The first start installs the app. Stopped part way, Moodle's next start has no URL to compare (its database has
 # none yet: "No previous URL found in database"), and test.sh took that for the app's fault. So the first start gets
@@ -220,8 +254,11 @@ CALLS=""
 READY_FIRST=0
 validate_app_directory() { :; }
 get_main_container_name() { echo app; }
-docker_compose_up() { CALLS="${CALLS}up:$2 "; }
-docker_compose_down() { CALLS="${CALLS}down "; }
+# FAILS: the start or stop that Compose can't make, by its place among the starts and stops ("3" is the second start).
+FAILS=0
+nth() { [ "$(tr ' ' '\n' <<< "$CALLS" | grep -cE '^(up:|down)')" != "$FAILS" ]; }
+docker_compose_up() { CALLS="${CALLS}up:$2 "; nth; }
+docker_compose_down() { CALLS="${CALLS}down "; nth; }
 cleanup() { CALLS="${CALLS}cleanup "; }
 wait_for_container_ready() { return 0; }
 wait_for_app_ready() {
@@ -264,6 +301,16 @@ assert_eq "an app with no URL: one start, no URL steps, passed when it answers" 
   "0 up:t1.test.clv wait:$first_wait down cleanup " "$(READY_FIRST=0 steps "$WORK/apps/no-url")"
 assert_eq "... and failed when it doesn't" "1 up:t1.test.clv wait:$first_wait down cleanup " \
   "$(READY_FIRST=1 steps "$WORK/apps/no-url")"
+# Compose fails at one of the five starts and stops that others follow: nothing is waited for or started after it.
+UP1="up:t1.test.clv " W1="wait:$first_wait " UP2="up:t2.test.clv " CHECK="wait:180 check:line "
+assert_eq "Compose can't make the first start: the test fails there" "1 ${UP1}cleanup " "$(FAILS=1 steps "$WORK/apps/moodle")"
+assert_eq "... nor stop it: nothing is started over it" "1 $UP1${W1}down cleanup " "$(FAILS=2 steps "$WORK/apps/moodle")"
+assert_eq "... nor make the second start" "1 $UP1${W1}down ${UP2}cleanup " "$(FAILS=3 steps "$WORK/apps/moodle")"
+assert_eq "... nor stop that one" "1 $UP1${W1}down $UP2${CHECK}down cleanup " "$(FAILS=4 steps "$WORK/apps/moodle")"
+assert_eq "... nor make the third start" "1 $UP1${W1}down $UP2${CHECK}down ${UP1}cleanup " "$(FAILS=5 steps "$WORK/apps/moodle")"
+assert_eq "an app with no URL: the same at its one start" "1 ${UP1}cleanup " "$(FAILS=1 steps "$WORK/apps/no-url")"
+assert_eq "the summary names Compose, not the app" "1" \
+  "$(FAILS=1; CALLS=""; run_url_update_test "$WORK/apps/moodle" 2>&1 | grep -c "TEST FAILED: Docker Compose couldn't start")"
 mkdir -p "$WORK/apps/no-line-app"
 cp "$WORK/c/uses/docker-compose.yml" "$WORK/apps/no-line-app/docker-compose.yml"
 assert_eq "an app with a URL but no line in url_change_line: fails before it starts anything" "1 " \

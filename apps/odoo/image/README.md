@@ -12,7 +12,7 @@ image/
 │   ├── entrypoint.sh            # Main entrypoint script (runs as root, starts Odoo as odoo)
 │   ├── install.sh               # Installation/initialization script
 │   ├── lib.sh                   # What entrypoint.sh and install.sh share (secret names, dbfilter)
-│   ├── update-config.sh         # Sets web.base.url from ODOO_URL at every start
+│   ├── update-config.sh         # Sets web.base.url from ODOO_URL at every start, and keeps it
 │   ├── odoo                     # /usr/local/bin/odoo: runs Odoo as the odoo user
 │   ├── start-clouve-ops-sshd.sh # The clouve-ops sshd for the AI Assistant
 │   └── clouve-ops-sshd.conf     # sshd settings for clouve-ops
@@ -51,7 +51,7 @@ image/
    and a `dbfilter` for the deployment's database
 3. Give the volumes to the `odoo` user (a new disk, or files of root's that an older image left)
 4. Check if Odoo is already initialized (marker file), and run the installation script if not
-5. Update `web.base.url`, and start the clouve-ops sshd (as root, detached, so its parent is tini)
+5. Set `web.base.url` from `ODOO_URL`, and start the clouve-ops sshd (as root, detached, so its parent is tini)
 6. Start the Odoo server as the `odoo` user, with `odoo.conf` and no password on its command line or in its
    environment
 
@@ -129,6 +129,7 @@ This configuration is used by build scripts to automate the image building proce
 | `ODOO_ADMIN_EMAIL` | Admin user email (used as login) | `admin@example.com` |
 | `ODOO_ADMIN_PASSWORD` | Admin user password, set at the first install | none: a first install without one stops |
 | `ODOO_MASTER_PASSWORD` | Master password for database management | (auto-generated) |
+| `ODOO_URL` | The site's address, with its scheme (see "The site's address and the proxy" below) | none: Odoo keeps the address it has |
 
 ### PostgreSQL Container
 
@@ -212,6 +213,31 @@ The container starts as root: tini, the entrypoint and the clouve-ops sshd run a
 `bash tests/odoo-non-root.test.sh` checks all of this on a running pair of containers built from the current source,
 on new disks and on a disk with files of root's, and `bash tests/odoo-entrypoint.test.sh` checks `lib.sh` and the
 `odoo.conf` the entrypoint writes without Docker. The first takes a few minutes, the first install included.
+
+## The site's address and the proxy
+
+On the platform, Traefik ends TLS in front of Odoo and tells Odoo about each request in `X-Forwarded-*` headers. The
+image writes `proxy_mode = True` into `odoo.conf`, so Odoo takes the address, the scheme and the visitor's own address
+from them (D504-24). Before 5.0.4 it didn't. Odoo then took every site for http, and every visitor for one client, the
+proxy, so ten wrong passwords from one person closed the sign-in to everybody for a minute.
+
+- What Odoo trusts: the last value of `X-Forwarded-For`, `-Proto` and `-Host`, and only in a request that has
+  `X-Forwarded-Host`. Traefik drops what a visitor sends in these headers and writes its own, with no
+  `forwardedHeaders` setting on the platform that says otherwise. A request that doesn't come through Traefik can claim
+  any address: only the deployment's own containers can send one. Don't put this image behind a proxy that passes a
+  visitor's `X-Forwarded-*` on.
+- `web.base.url`, the address in Odoo's emails and links, comes from `ODOO_URL` at every start. Odoo itself sets it
+  again at each sign-in by an admin, to the address that sign-in came to, unless `web.base.url.freeze` is set. The start
+  sets that too, because a container of the deployment signs in at `http://odoo:8069`. A new `ODOO_URL` still changes
+  the address at the next start, and a change made by hand lasts until then. A restore into the live database brings
+  the backup's address with the setting that keeps it, so the odoo skill's `site-address.sh` runs `update-config.sh`
+  after one.
+- If people sign in to Odoo through the company's own provider (Odoo's `auth_oauth`), the return address Odoo sends
+  changes from `http://<site>/auth_oauth/signin` to `https://`. Add the https one at the provider before the Upgrade, or
+  it refuses those sign-ins.
+- With no `ODOO_URL` the start changes neither setting.
+
+`bash tests/odoo-base-url.test.sh` checks this on a running site.
 
 ## Initialization Process
 
@@ -328,9 +354,9 @@ matches, the start gives that user a pbkdf2-sha512 hash of
 becomes `ODOO_ADMIN_EMAIL`, unless another user has that login (then it stays `admin`), and the admin's partner gets
 that address as its email in both cases (D503-924). Any other login stays as it is, and so does its partner's email. The
 start logs one of:
-`[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin: the first install, before 5.0.3, was cut before it set the deployment's. The admin now signs in with the address in ODOO_ADMIN_EMAIL and the deployment's password.`
-`[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin: the first install, before 5.0.3, was cut before it set the deployment's. The admin now signs in with the login admin and the deployment's password (another user has the address in ODOO_ADMIN_EMAIL).`
-`[clouve-start] Odoo's admin still signed in with the password admin: the first install, before 5.0.3, ran with ODOO_ADMIN_PASSWORD empty. The admin now signs in with the same login and the deployment's password.`
+`[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin, which anyone can guess. The admin now signs in with the address in ODOO_ADMIN_EMAIL and the deployment's password.`
+`[clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin, which anyone can guess. The admin now signs in with the login admin and the deployment's password (another user has the address in ODOO_ADMIN_EMAIL).`
+`[clouve-start] Odoo's admin still signed in with the password admin, which anyone can guess. The admin now signs in with the same login and the deployment's password.`
 Odoo makes each session's token from the user's password, so every session signed in with the password `admin` ends
 then. With `ODOO_ADMIN_PASSWORD` empty, the start stops as at the gate's other stops (D503-893), with
 `[clouve-start] STOPPED odoo: the admin's password is still admin, which anyone can guess, and ODOO_ADMIN_PASSWORD is empty, so the start ends here. Nothing was changed. Clouve support sets the deployment's admin password, and the next start gives it to the admin.`

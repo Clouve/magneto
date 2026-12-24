@@ -121,6 +121,11 @@ case_static() {
   if bash -n "$st" && bash -n "$ep" && bash -n "$inst" && bash -n "${st%/*}/install-gate.sh"; then
     pass "the four scripts parse"; else fail "the four scripts parse"; fi
   local check_line pw_line set_line
+  # The same admin and admin, or the password admin, can be the owner's own later choice, so no line of the check says
+  # how it came to be (D504-25). This knows only the words those lines had: the admin-refusals case compares whole
+  # lines, and catches a new line that names a cause.
+  check "no line about an admin whose password is admin says why it was" 0 \
+    "$(sed -n '/^odoo_close_default_admin() {$/,/^}$/p' "$st" | grep -v '^ *#' | grep -cE 'first install|before 5\.0\.3|was cut|ran with')"
   check_line="$decide"
   pw_line="$(grep -n '^ *if ! gate_password_check ODOO_ADMIN_PASSWORD ' "$ep" | cut -d: -f1)"
   set_line="$(grep -n '^    gate_set installing$' "$ep" | cut -d: -f1)"
@@ -243,6 +248,17 @@ wait_log() {
   done
   return 1
 }
+# wait_installing: status 0 once `odoo -i base` has made the database and hasn't finished in it (partial: Odoo commits
+# its tables when base is installed). The start's own line, "Initializing Odoo database", comes before odoo has even
+# started, so a kill right after it can find no database (D504-4). Status 1 when base is installed, or after 120 s.
+wait_installing() {
+  local end=$((SECONDS + 120))
+  while (( SECONDS < end )); do
+    case "$(db_state)" in partial) return 0 ;; installed) return 1 ;; esac
+    sleep 0.5
+  done
+  return 1
+}
 # sign_in LOGIN PASSWORD: "uid <n>" when Odoo takes the sign-in, "refused" otherwise.
 sign_in() {
   docker exec -i -e T_LOGIN="$1" -e T_PW="$2" "$APP" python3 -c '
@@ -315,6 +331,7 @@ case_cut_base() {
   wait_log "Initializing Odoo database" 240 || { fail "cut-base: the install never began"; return; }
   check "while it installs, only the stand-in's set-up page answers on port 8069 (d6 m3, WORDS 34)" \
     "200 odoo 1 503" "$(standin_page "Odoo is being set up")"
+  wait_installing || { fail "cut-base: odoo -i base was at work in the database (it holds: $(db_state))"; return; }
   docker kill "$APP" >/dev/null 2>&1
   check "the kill came during odoo -i base: the database holds no installed Odoo" partial "$(db_state)"
   start_app "$IMG_ODOO"
@@ -576,7 +593,7 @@ case_legacy() {
   new_site legc || { fail "legacy: the second site couldn't be set up"; return; }
   start_app "$IMG_OLD"
   wait_log "Initializing Odoo database" 240 || { fail "legacy: the install never began"; return; }
-  sleep 2
+  wait_installing || { fail "legacy: odoo -i base was at work in the database (it holds: $(db_state))"; return; }
   docker kill "$APP" >/dev/null 2>&1
   check "the kill came during odoo -i base" partial "$(db_state)"
   start_app "$IMG_OLD"
@@ -694,7 +711,7 @@ case_admin_login() {
   start_app "$IMG_ODOO"
   check "admin-login, with ODOO_ADMIN_PASSWORD: /web/login serves" 200 "$(wait_serving)"
   has "... it records the site" "Recorded that Odoo is installed on this volume" "$(logs)"
-  has "... its line says which case it was" "[clouve-start] Odoo's admin still signed in with the password admin: the first install, before 5.0.3, ran with ODOO_ADMIN_PASSWORD empty. The admin now signs in with the same login and the deployment's password." "$(logs)"
+  has "... its line says which case it was" "[clouve-start] Odoo's admin still signed in with the password admin, which anyone can guess. The admin now signs in with the same login and the deployment's password." "$(logs)"
   check "... admin@example.com with the password admin is refused (D503-891)" refused "$(sign_in admin@example.com admin)"
   check "... the deployment's password signs in under the same login" "uid 2" "$(sign_in admin@example.com "$ADMIN_PASS")"
   check "... the login is unchanged" admin@example.com "$(psql_db odoo "SELECT login FROM res_users WHERE id = 2")"
@@ -861,15 +878,15 @@ echo "gate-stop-odoo-folder $(cat /tmp/g/res) $(find /tmp/g/top -maxdepth 1 -nam
     "$(line change-fail)"
   check "... and the change is one transaction" "1 1" "$(line change-fail-sql)"
   check "the login admin moves to the address when nobody else has it" \
-    "0 4 | [clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin: the first install, before 5.0.3, was cut before it set the deployment's. The admin now signs in with the address in ODOO_ADMIN_EMAIL and the deployment's password." \
+    "0 4 | [clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin, which anyone can guess. The admin now signs in with the address in ODOO_ADMIN_EMAIL and the deployment's password." \
     "$(line moved)"
   check "... its SQL: the password's hash for user 2 whatever its login, the login only while it is admin and nobody else has the address, the partner's email, and no password in it" \
     "1 1 1 0" "$(line moved-sql)"
   check "the login stays admin when another user has the address, and the line says so" \
-    "0 4 | [clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin: the first install, before 5.0.3, was cut before it set the deployment's. The admin now signs in with the login admin and the deployment's password (another user has the address in ODOO_ADMIN_EMAIL)." \
+    "0 4 | [clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin, which anyone can guess. The admin now signs in with the login admin and the deployment's password (another user has the address in ODOO_ADMIN_EMAIL)." \
     "$(line taken)"
   check "any other login stays, and the line says which case it was (D503-891)" \
-    "0 3 | [clouve-start] Odoo's admin still signed in with the password admin: the first install, before 5.0.3, ran with ODOO_ADMIN_PASSWORD empty. The admin now signs in with the same login and the deployment's password." \
+    "0 3 | [clouve-start] Odoo's admin still signed in with the password admin, which anyone can guess. The admin now signs in with the same login and the deployment's password." \
     "$(line other-login)"
   check "... its SQL changes the password only" "1 0" "$(line other-login-sql)"
   local made="[clouve-start] ERROR: Odoo's admin still has the password admin, and this start couldn't make the deployment's password for it, so it ends here. Nothing was changed, and the next start tries again."
@@ -881,7 +898,7 @@ echo "gate-stop-odoo-folder $(cat /tmp/g/res) $(find /tmp/g/top -maxdepth 1 -nam
     "1 2 | [clouve-start] ERROR: this start can't read the login of Odoo's admin, whose password is still admin, so it ends here. Nothing was changed, and the next start checks again." \
     "$(line login-empty)"
   check "a read of the login after the change that fails leaves the line without the login" \
-    "0 4 | [clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin: the first install, before 5.0.3, was cut before it set the deployment's. The admin now signs in with the deployment's password." \
+    "0 4 | [clouve-start] Odoo's admin still signed in with Odoo's own login and password, admin and admin, which anyone can guess. The admin now signs in with the deployment's password." \
     "$(line reread-fail)"
   check "the gate with the check as GATE_BEFORE_RECORD, no read failing: the admin is closed and the site recorded (D503-920)" \
     "0 7 recorded changed 0" "$(line gate-k0)"

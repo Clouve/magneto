@@ -19,6 +19,7 @@ services:
       MOODLE_FULLNAME: '{user.firstName} {user.lastName}'
       MOODLE_EMAIL: '{user.userEmail}'
       MOODLE_USERNAME: '{user.firstName}_{user.lastName}'
+      MOODLE_TIMEZONE: '{browser.timeZone}'
       MOODLE_PASSWORD: moodle-password
       MOODLE_LOG_LEVEL: info
       ENABLE_GIBBON_INTEGRATION: 'false'
@@ -34,6 +35,7 @@ services:
       MOODLE_FULLNAME: userConfigurable
       MOODLE_EMAIL: userConfigurable
       MOODLE_USERNAME: applicationUsername
+      MOODLE_TIMEZONE: userConfigurable
       MOODLE_PASSWORD: applicationPassword
       MOODLE_LOG_LEVEL: static
       ENABLE_GIBBON_INTEGRATION: static

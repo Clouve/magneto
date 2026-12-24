@@ -182,7 +182,8 @@ class ClouveCommand extends CConsoleCommand
             echo "the plugin's table of mappings could not be written: " . substr((string) strtok($e->getMessage(), "\n"), 0, 200) . "\n";
             return 1;
         }
-        echo "the plugin's table of mappings has survey {$sid}'s {$rows} mappings, of {$questions} questions\n";
+        echo "the plugin's table of mappings has survey {$sid}'s {$rows} " . ($rows == 1 ? 'mapping' : 'mappings')
+            . ", of {$questions} " . ($questions == 1 ? 'question' : 'questions') . "\n";
         return 0;
     }
 

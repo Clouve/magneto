@@ -254,6 +254,8 @@ get_main_container_name() {
     echo "$container_name"
 }
 
+# docker_compose_up and docker_compose_down return 1 when Compose fails, with its own message on the screen. Look at
+# their status: run_url_update_test runs in an if, where set -e doesn't stop it (D504-81).
 docker_compose_up() {
     local app_path="$1"
     local domain="$2"
@@ -280,8 +282,13 @@ docker_compose_up() {
             exit 1
         fi
     fi
-    clv_compose up -d
+    local rc=0
+    clv_compose up -d || rc=$?
     cd - > /dev/null
+    if [ "$rc" -ne 0 ]; then
+        print_error "Docker Compose couldn't start the application"
+        return 1
+    fi
     print_success "Application started"
 }
 
@@ -290,8 +297,13 @@ docker_compose_down() {
 
     print_step "Stopping application..."
     cd "$app_path"
-    clv_compose down
+    local rc=0
+    clv_compose down || rc=$?
     cd - > /dev/null
+    if [ "$rc" -ne 0 ]; then
+        print_error "Docker Compose couldn't stop the application"
+        return 1
+    fi
     print_success "Application stopped"
 }
 
@@ -455,14 +467,26 @@ cleanup() {
     # Stop any running containers
     print_step "Stopping application..."
     cd "$app_path"
-    clv_compose down 2>/dev/null || true
+    local rc=0
+    clv_compose down || rc=$?
     cd - > /dev/null
 
     # Unset environment variables
     unset TEST_DOMAIN
     unset TEST_PORT
 
+    if [ "$rc" -ne 0 ]; then
+        print_warning "Docker Compose couldn't stop the application, so some of its containers may still run"
+        return 0
+    fi
     print_success "Cleanup complete"
+}
+
+# compose_failed APP_PATH VERB: the end of a test in which Compose couldn't start or stop the app.
+compose_failed() {
+    cleanup "$1"
+    print_header "Test Summary"
+    print_error "✗ TEST FAILED: Docker Compose couldn't $2 $1 (its own message is above)"
 }
 
 # ============================================================================
@@ -504,7 +528,10 @@ run_url_update_test() {
     # Step 4: Start application with initial URL
     print_header "Step 3: Start Application (Initial URL)"
     print_info "Starting with URL: $url_1"
-    docker_compose_up "$app_path" "$TEST_DOMAIN_1" "$TEST_PORT"
+    if ! docker_compose_up "$app_path" "$TEST_DOMAIN_1" "$TEST_PORT"; then
+        compose_failed "$app_path" start
+        return 1
+    fi
     local ready=true
     wait_for_container_ready "$container_name" 90 || ready=false
     [ "$ready" = false ] || wait_for_app_ready "$container_name" "$FIRST_START_WAIT" || ready=false
@@ -534,12 +561,18 @@ run_url_update_test() {
 
     # Step 5: Stop the application
     print_header "Step 4: Stop Application"
-    docker_compose_down "$app_path"
+    if ! docker_compose_down "$app_path"; then
+        compose_failed "$app_path" stop
+        return 1
+    fi
 
     # Step 6: Restart with changed URL
     print_header "Step 5: Restart Application (Changed URL)"
     print_info "Starting with new URL: $url_2"
-    docker_compose_up "$app_path" "$TEST_DOMAIN_2" "$TEST_PORT"
+    if ! docker_compose_up "$app_path" "$TEST_DOMAIN_2" "$TEST_PORT"; then
+        compose_failed "$app_path" start
+        return 1
+    fi
     wait_for_container_ready "$container_name" 90
     wait_for_app_ready "$container_name" 180
 
@@ -555,10 +588,16 @@ run_url_update_test() {
     print_info "Changing URL back to original domain..."
 
     # Stop the application
-    docker_compose_down "$app_path"
+    if ! docker_compose_down "$app_path"; then
+        compose_failed "$app_path" stop
+        return 1
+    fi
 
     # Restart with original URL
-    docker_compose_up "$app_path" "$TEST_DOMAIN_1" "$TEST_PORT"
+    if ! docker_compose_up "$app_path" "$TEST_DOMAIN_1" "$TEST_PORT"; then
+        compose_failed "$app_path" start
+        return 1
+    fi
     wait_for_container_ready "$container_name" 90
     wait_for_app_ready "$container_name" 180
 

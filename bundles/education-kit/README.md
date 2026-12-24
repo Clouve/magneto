@@ -401,6 +401,7 @@ MOODLE_URL: http://localhost:8080
 MOODLE_SITE_NAME: My Moodle Site
 MOODLE_EMAIL: admin@example.com
 MOODLE_USERNAME: admin
+MOODLE_TIMEZONE: Europe/London
 MOODLE_PASSWORD: Admin@123
 MOODLE_FULLNAME: Administrator
 MOODLE_SHORTNAME: Admin

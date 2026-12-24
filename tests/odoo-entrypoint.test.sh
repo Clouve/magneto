@@ -24,8 +24,9 @@
 # tests/odoo-addons-path.test.sh does) and reads it the way Odoo 19 does:
 # list_db is false (the database manager is locked at every start), dbfilter
 # matches only the deployment's database under Odoo's own matching (re.match,
-# http.py db_filter), and there is no db_name (Odoo 19 creates a missing
-# db_name database at every start, with the admin password "admin").
+# http.py db_filter), proxy_mode is true (D504-24, and what it does:
+# tests/odoo-base-url.test.sh), and there is no db_name (Odoo 19 creates a
+# missing db_name database at every start, with the admin password "admin").
 #
 # And it checks three things in the scripts' text: the entrypoint's refusal
 # of a bad ODOO_DB_NAME doesn't print the value; every setpriv in the
@@ -197,6 +198,7 @@ def check_bool(v):
     if v.lower() in ('0', 'no', 'false', 'off'): return False
     return 'invalid'
 print('list_db=%s' % (check_bool(o['list_db']) if 'list_db' in o else 'missing'))
+print('proxy_mode=%s' % (check_bool(o['proxy_mode']) if 'proxy_mode' in o else 'missing'))
 print('db_name=%s' % ('present' if 'db_name' in o else 'absent'))
 f = o.get('dbfilter', '')
 print('dbfilter=%s' % f)
@@ -208,6 +210,8 @@ PY
 )"
 assert_eq "odoo.conf locks the database manager: list_db reads False, as Odoo parses it" "list_db=False" \
   "$(grep '^list_db=' <<<"$conf_read")"
+assert_eq "odoo.conf has proxy_mode on: Odoo reads the address, https and client that the site's proxy sends (D504-24)" \
+  "proxy_mode=True" "$(grep '^proxy_mode=' <<<"$conf_read")"
 assert_eq "odoo.conf pins the database with dbfilter (^odoo\\Z)" 'dbfilter=^odoo\Z' "$(grep '^dbfilter=' <<<"$conf_read")"
 assert_eq "odoo.conf has no db_name (Odoo 19 would re-create a missing one with admin/admin)" "db_name=absent" \
   "$(grep '^db_name=' <<<"$conf_read")"
@@ -257,6 +261,14 @@ if [ "$sourced" -gt 0 ] && [ -z "$missing" ]; then
 else
   fail "the Dockerfile copies every installer file the scripts source"
   echo "       sourced: $sourced, not copied:${missing:- none}"
+fi
+
+# COPY keeps the build folder's modes, and a script has to be read to run: +x on
+# one that only root can read isn't enough for the users its head names (D504-88).
+if grep -qE '(&&|RUN) chmod 755 /usr/local/bin/odoo( |$)' "$DOCKERFILE"; then
+  pass "any user can run /usr/local/bin/odoo, whatever the build folder's modes"
+else
+  fail "any user can run /usr/local/bin/odoo, whatever the build folder's modes"
 fi
 
 finish

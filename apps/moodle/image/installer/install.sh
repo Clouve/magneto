@@ -79,6 +79,18 @@ printf '%s\n%s\n' "$admin_password" "$db_password" | as_site_user php -r '
 reap_www_data "install.php" || exit 1
 unset admin_password db_password
 
+# The site's time zone, from the launch form (MOODLE_TIMEZONE; time-zone.php, D504-55), set with Moodle's own cfg.php as
+# www-data. Only here: this script runs for a site's first install, so an Upgrade, a restore, a clone or a resume never
+# changes the zone that an administrator chose. A zone that couldn't be set stops nothing: the site keeps the one that
+# install.php gave it, Moodle's own default (Europe/London, which Moodle takes where PHP has UTC).
+zone="$(php -n "$MOODLE_PACKAGE_INSTALLER/time-zone.php" < /dev/null)" || zone=UTC
+if as_site_user php "$MOODLE_INSTALL_PATH/admin/cli/cfg.php" --name=timezone --set="$zone" < /dev/null; then
+  echo "Moodle's time zone is $zone"
+else
+  echo "⚠ Warning: Moodle's time zone couldn't be set to $zone, so it is Moodle's own default. An administrator changes it in Moodle, under Site administration, General, Location settings"
+fi
+reap_www_data "cfg.php" || exit 1
+
 echo "Moodle installation completed successfully!"
 
 # Note: SSL proxy configuration is now handled in entrypoint.sh on every startup

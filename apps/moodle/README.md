@@ -255,6 +255,7 @@ docker exec moodle_app grep -E '^\$CFG->(dbhost|dbname|dbuser|wwwroot|sslproxy)'
 - `MOODLE_FULLNAME` — Admin full name (or "Site administrator" display name)
 - `MOODLE_EMAIL` — Admin email address
 - `MOODLE_USERNAME` — Admin username
+- `MOODLE_TIMEZONE` — The school's time zone (default: `UTC`). Everyone whose profile has no time zone of its own sees Moodle's times in it: due dates, quiz times, the calendar. The launch form asks for it and starts with the browser's own. A city is enough (`London` is `Europe/London`), in any letter case, and an old name becomes today's (`Asia/Calcutta` is `Asia/Kolkata`). A name that isn't on Moodle's list falls back to the default, with a line in the container's log. Afterwards an administrator changes it in Moodle, under Site administration, General, Location settings
 - `MOODLE_PASSWORD` — Admin password
 - `MOODLE_LOG_LEVEL` — Apache log level (`debug`, `info`, `warn`, `error`)
 
@@ -296,6 +297,7 @@ environment:
   MOODLE_FULLNAME: Administrator
   MOODLE_EMAIL: admin@example.com
   MOODLE_USERNAME: admin
+  MOODLE_TIMEZONE: Europe/London
   MOODLE_PASSWORD: Admin@123
   MOODLE_LOG_LEVEL: info
 ```
@@ -473,7 +475,9 @@ environment:
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'fielduser', 'username') ON DUPLICATE KEY UPDATE value = 'username';
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'passtype', 'internal') ON DUPLICATE KEY UPDATE value = 'internal';
     -- User synchronization settings
-    INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'removeuser', '2') ON DUPLICATE KEY UPDATE value = '2';
+    -- removeuser: 1 suspends the account of somebody who is no longer in the external table. Never 2: a sync then
+    -- deletes the account, with that person's work and grades.
+    INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'removeuser', '1') ON DUPLICATE KEY UPDATE value = '1';
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'updateusers', '1') ON DUPLICATE KEY UPDATE value = '1';
     -- Field mappings (firstname, lastname, email)
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'field_map_firstname', 'preferredName') ON DUPLICATE KEY UPDATE value = 'preferredName';
@@ -1180,7 +1184,8 @@ The `clv-docker-compose.yml` file contains Clouve-specific extensions for market
 
 - `image/Dockerfile` - Custom Moodle Docker image definition. Now also installs `openssh-server` + `sudo` and creates the `clouve-ops` operator account. It deletes the SSH host keys that installing openssh-server makes, so each container makes its own (`tests/moodle-ssh-host-keys.test.sh`).
 - `image/installer/entrypoint.sh` - Container entrypoint (install/upgrade/config-update + cron + clouve-ops sshd bring-up).
-- `image/installer/install.sh` - Initial installation logic (non-interactive `admin/cli/install.php`, run as `www-data`).
+- `image/installer/install.sh` - Initial installation logic (non-interactive `admin/cli/install.php`, then `admin/cli/cfg.php` for the time zone, both run as `www-data`).
+- `image/installer/time-zone.php` - The time zone that `install.sh` sets, from `MOODLE_TIMEZONE`: a name that Moodle lists, or `UTC` with a line in the log.
 - `image/installer/install-gate.sh` - The install gate, the same file as the Gibbon, ownCloud and Odoo images': at each start it decides, before anything is written, whether Moodle is installed, installs, installs again or stops. Its record is root's `.clouve-state/` (`installing`, `installed`, `last-good`, and the `needs-attention` note a stopped start leaves), which it keeps for good (see [A first install that was stopped part way](#a-first-install-that-was-stopped-part-way)).
 - `image/installer/install-record.sh` - Moodle's side of the gate: its own test (`config.php` there and `rolesactive` set to 1, and for a stop, which of them is gone), the check for `mdl_` tables, the redo that removes what a cut first install left before installing again, `finish_install_settings` (below), and the start's ownership passes, which leave `.clouve-state/` root's.
 - `image/installer/finish-install.php` - What `install.php` does after it sets `rolesactive` (Moodle's default settings, `registerauth`, the site's names), for a site whose first install before 5.0.3 stopped in between; `finish_install_settings` runs it as `www-data` when the site has no `registerauth` setting (D503-277).

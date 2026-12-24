@@ -518,14 +518,18 @@ healthy() {
   ! grep -qi '^x-clouve-standin:' <<< "$h"
 }
 
+# sshd_up: the clouve-ops sshd listens. The start sets it going just before Odoo, and it makes its host keys first, so on
+# a busy machine Odoo can answer before it does (tests/odoo-init.test.sh).
+sshd_up() { docker exec "$APP" bash -c '</dev/tcp/127.0.0.1/22' >/dev/null 2>&1; }
+
 # running: the Odoo container is still running.
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$APP" 2>/dev/null)" = true ]; }
 
-# wait_healthy <seconds>: status 0 once Odoo answers.
+# wait_healthy <seconds>: status 0 once Odoo answers and its sshd listens.
 wait_healthy() {
   local deadline=$((SECONDS + $1))
   while [ "$SECONDS" -lt "$deadline" ] && running; do
-    if healthy; then return 0; fi
+    if healthy && sshd_up; then return 0; fi
     sleep 3
   done
   return 1
@@ -912,10 +916,10 @@ restart_planted() {
     return 1
   fi
   if wait_healthy "$READY_SECONDS"; then
-    pass "Odoo starts and answers on /web/health ($1)"
+    pass "Odoo starts and answers on /web/health, and sshd on port 22 ($1)"
     return 0
   fi
-  fail "Odoo starts and answers on /web/health ($1)"
+  fail "Odoo starts and answers on /web/health, and sshd on port 22 ($1)"
   show_logs "$APP"
   return 1
 }
@@ -946,11 +950,11 @@ if ! start_app ""; then
 fi
 start_sampler
 if ! wait_healthy "$READY_SECONDS"; then
-  fail "Odoo answers on /web/health within ${READY_SECONDS} s"
+  fail "Odoo answers on /web/health and sshd on port 22 within ${READY_SECONDS} s"
   show_logs "$APP"
   finish
 fi
-pass "Odoo answers on /web/health"
+pass "Odoo answers on /web/health and sshd on port 22"
 SAMPLES="$(stop_sampler)"
 
 ODOO_UID="$(docker exec "$APP" id -u odoo)"
@@ -1154,11 +1158,11 @@ if ! start_app "$MASTER_PW"; then
 fi
 start_sampler
 if ! wait_healthy "$READY_SECONDS"; then
-  fail "Odoo answers on /web/health within ${READY_SECONDS} s"
+  fail "Odoo answers on /web/health and sshd on port 22 within ${READY_SECONDS} s"
   show_logs "$APP"
   finish
 fi
-pass "Odoo answers on /web/health"
+pass "Odoo answers on /web/health and sshd on port 22"
 SAMPLES="$(stop_sampler)"
 # (A variable, not docker logs | grep -q: grep would stop reading, and pipefail would count docker's SIGPIPE.)
 docker_log_caught_up "$APP" ""

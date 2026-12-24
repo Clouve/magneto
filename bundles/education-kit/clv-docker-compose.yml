@@ -18,6 +18,7 @@ services:
       GIBBON_LASTNAME: '{user.lastName}'
       GIBBON_EMAIL: '{user.userEmail}'
       GIBBON_USERNAME: '{user.firstName}_{user.lastName}'
+      GIBBON_TIMEZONE: '{browser.timeZone}'
       GIBBON_PASSWORD: bundle-password
       GIBBON_AUTOINSTALL: '1'
       DEMO_DATA: 'N'
@@ -81,6 +82,7 @@ services:
       GIBBON_LASTNAME: userConfigurable
       GIBBON_EMAIL: applicationUsername
       GIBBON_USERNAME: applicationUsername
+      GIBBON_TIMEZONE: userConfigurable
       GIBBON_PASSWORD: applicationPassword
       GIBBON_AUTOINSTALL: static
       DEMO_DATA: static
@@ -183,6 +185,7 @@ services:
       MOODLE_FULLNAME: '{user.firstName} {user.lastName}'
       MOODLE_EMAIL: '{user.userEmail}'
       MOODLE_USERNAME: '{user.firstName}_{user.lastName}'
+      MOODLE_TIMEZONE: '{browser.timeZone}'
       MOODLE_PASSWORD: bundle-password
       MOODLE_LOG_LEVEL: info
       ENABLE_GIBBON_INTEGRATION: 'true'
@@ -264,6 +267,7 @@ services:
       MOODLE_FULLNAME: userConfigurable
       MOODLE_EMAIL: userConfigurable
       MOODLE_USERNAME: applicationUsername
+      MOODLE_TIMEZONE: userConfigurable
       MOODLE_PASSWORD: applicationPassword
       MOODLE_LOG_LEVEL: static
       ENABLE_GIBBON_INTEGRATION: static

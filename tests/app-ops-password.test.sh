@@ -47,6 +47,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # apache_ready: when Apache serves (PID 1 up to 5.0.2, tini's apache2 child from 5.0.3), and APACHE_PID
 # shellcheck source=lib/apache-ready.sh
 . "$SCRIPT_DIR/lib/apache-ready.sh"
+# sshd_up: a wait for the clouve-ops sshd before the first SSH session
+# shellcheck source=lib/sshd-up.sh
+. "$SCRIPT_DIR/lib/sshd-up.sh"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PREFIX="appops-t-$$-"   # this run's containers only (D503-149)
 READY_SECONDS=600
@@ -251,6 +254,7 @@ PHP
   else
     echo "       PID 1 is Apache (an image before 5.0.3): no separate check of PID 1's environment"
   fi
+  sshd_up "$A" || fail "the clouve-ops sshd listens within 60 s"
   # shellcheck disable=SC2016  # the script is for the bash in the container
   who="$(docker exec -e "T_PW=$ops_pw" "$A" bash -c '
     d="$(mktemp -d)"; printf "#!/bin/sh\nprintf \"%%s\\n\" \"\$T_PW\"\n" > "$d/askpass"; chmod 700 "$d/askpass"

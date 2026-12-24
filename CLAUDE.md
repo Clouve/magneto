@@ -157,8 +157,9 @@ bash tests/start-test-ports.test.sh
 # tests only that it starts and answers, and says so. A new app that takes ${TEST_DOMAIN} needs its line in
 # url_change_line first. The first start installs the app and may take FIRST_START_WAIT (600 s, more than the longest
 # start a manifest allows, Moodle's 510 s); when it never answers, the test fails there, so no install is stopped part
-# way for a URL change. Those helpers on canned docker logs, docker port output and compose files, and the steps with
-# stand-ins, with a stand-in docker. No Docker needed; python3 with PyYAML reads the manifests' longest start
+# way for a URL change. A start or a stop that Compose can't make ends the test there too, with Compose's own message
+# (D504-81). Those helpers on canned docker logs, docker port output and compose files, and the steps with stand-ins,
+# with a stand-in docker. No Docker needed; python3 with PyYAML reads the manifests' longest start
 bash tests/test-sh-checks.test.sh
 ```
 
@@ -177,6 +178,9 @@ bash tests/build-pull.test.sh
 # builds work as before; build.sh --push and build-e2e.sh push to the machine's own rig, and only that rig's Harbor is
 # exempt from both rules (a stubbed devenv/rig, as rig 0's machine, rig 1's and one that isn't a rig). Stubbed docker
 bash tests/build-push-tag.test.sh
+# An image/ folder with a file or folder that others can't read is refused before any docker call, with up to three of
+# them named and the one command that puts it right (D504-88). Stubbed docker
+bash tests/build-closed-files.test.sh
 # logout.sh with no registry named clears this machine's rig's image host, and nothing on a machine that isn't a rig;
 # a named registry is cleared on any machine. -h or --help, alone, prints its help; more than one argument, or one
 # that isn't a registry's host, is refused with status 2 before devenv or docker is asked (D503-1304). Stubbed docker
@@ -348,6 +352,15 @@ bash tests/gibbon-school-year.test.sh
 # the left process is gone, and that PHP never runs as root (./build.sh gibbon first, or --image NAME=REF;
 # --no-docker runs only the first part). Needs Docker
 bash tests/gibbon-root-paths.test.sh [--image <name>=<ref>]... [--no-docker]
+# Gibbon's scheduled tasks (installer/gibbon-cron.sh, whose head has the rules; release 5.0.4). runner: first the image
+# as it was built, whose files the site's user and clouve-ops can read (D504-88), then this checkout's
+# script in it with a stand-in clock and stand-in tasks. Each task starts at its hour in the site's own zone,
+# once a day or a week whatever restarts, never late to people; six wait for the school's yes, and on a copy all wait
+# (GIBBON_CRON_NOW stands in for the time). site: a real Gibbon with tests/lib/gibbon-school.sql, its mail kept in
+# files on a network with no way out: every task completes, what `waiting` counts is what the task then does, the
+# behaviour letters never go out about old records, and gibbon-repairs.sh changes only Gibbon's own files. A task that
+# is added to TASKS needs its row in the README and in the Gibbon skill's playbooks/scheduled-tasks.md. Needs Docker
+bash tests/gibbon-tasks.test.sh [--image gibbon=<ref>] [--image gibbon-mysql=<ref>] [runner|site]...
 bash tests/closed-folders.test.sh [--image <app>=<ref>]... [<app>]...   # folders and files www-data cannot open: each start step ends as 5.0.2 left them
 # A container's log can lag what it printed: Docker copies each stream into the log on its own, so a read made the
 # moment the app answers can miss the start's last lines (the Gibbon root-path test once missed its reap line under
@@ -521,6 +534,12 @@ bash tests/moodle-root-paths.test.sh [--image <name>=<ref>]... [--no-docker]
 # signal writer holds it (tests/lib/stdout-check.sh's stdout_streams, D503-570). About 40 minutes (./build.sh moodle
 # first, or --image NAME=REF; moodle-old, the 5.0.2 image, defaults to the tag 2026.12.09). Needs Docker
 bash tests/moodle-cut-install.test.sh [--image <name>=<ref>]... [unit|no-password|install-xml|plugins|finished|runbook|window]...
+# A new Moodle has the time zone typed at the launch (MOODLE_TIMEZONE), old names made today's, and UTC with a line in
+# the log for any other text; an Upgrade, a clone and a resume keep the zone the admin chose (installer/time-zone.php,
+# install.sh; release 5.0.4, D504-55). listing needs python3 with PyYAML, image looks at the image as it was built (the
+# files that www-data and clouve-ops read, D504-88), names and step take this checkout's files in the image, sites five real sites side by side (./build.sh moodle first, or --image NAME=REF; moodle-old as above). About
+# 5 minutes. Needs Docker
+bash tests/moodle-time-zone.test.sh [--image <name>=<ref>]... [listing|image|names|step|sites]...
 ```
 
 ### Testing the install gate (all eight app images)
@@ -682,7 +701,9 @@ bash tests/owncloud-image.test.sh [--image <name>=<ref>]...
 # install where www-data plants a link to a root-only file at the marker, text that isn't a host name, an older domain
 # (the domain change still runs), links to root's files in /etc at two depths, links, dangling links, pipes and
 # cut-off leftovers at the two config files, a pipe and a link to a folder at the marker, and the config folder as a
-# link. --no-docker runs only the static cases. Needs Docker
+# link. The same site, made again with the listing's OWNCLOUD_PROTOCOL, makes https links outside a web request, keeps
+# them after a changed domain, and still follows the scheme of a visitor's request (D504-8).
+# --no-docker runs only the static cases. Needs Docker
 bash tests/owncloud-domain-marker.test.sh [--image <name>=<ref>]... [--no-docker]
 # The gate before an ownCloud listing version goes to an environment. First list every ownCloud and owncloud-mariadb
 # image that environment's ownCloud deployments run, paused ones included (read-only: kubectl get on each cluster
@@ -884,7 +905,7 @@ bash tests/suitecrm-test-lib.test.sh
 # addons_path names /mnt/extra-addons as a pattern, so an empty folder logs no warning
 bash tests/odoo-addons-path.test.sh
 # Without Docker: odoo.conf locks the database manager (list_db = False, and a dbfilter, never db_name, for the
-# deployment's database); lib.sh's secret-name rule is magneto-agent's, and odoo_unset_secrets takes every secret and
+# deployment's database) and has proxy_mode = True; lib.sh's secret-name rule is magneto-agent's, and odoo_unset_secrets takes every secret and
 # PGPASSWORD out of Odoo's environment; the markers are written under env -i; the Dockerfile copies lib.sh
 bash tests/odoo-entrypoint.test.sh
 # The Odoo persona's commands run as written: the config on every odoo command, backup.sh piped into
@@ -896,6 +917,11 @@ bash tests/odoo-persona-commands.test.sh
 # a clean shutdown). Builds both Odoo images and runs them with no network.
 # Needs Docker
 bash tests/odoo-init.test.sh
+# Odoo's own address and the proxy (D504-24): web.base.url stays the site's https address after sign-ins through the
+# proxy, from inside the deployment and at another address; ten wrong passwords from one visitor don't close the
+# sign-in to the others; a new ODOO_URL changes the address and no ODOO_URL leaves it. --image odoo-old=REF makes the
+# site on an older image first. Needs Docker
+bash tests/odoo-base-url.test.sh [--image <name>=<ref>]...
 # No image with the clouve-ops sshd ships SSH host keys (Odoo, WordPress, Gibbon, Nextcloud, LimeSurvey, SuiteCRM,
 # AI Studio and their database images), and each container makes its own. Naming images limits the run. Needs Docker
 bash tests/ssh-host-keys.test.sh [--image <name>=<ref>]... [<name>...]
@@ -955,6 +981,9 @@ bash tests/ssh-host-keys-checks.test.sh
 # Also: no CLOUVE_OPS_PASSWORD in the database server's own environment, a clean docker stop, and a clouve-ops sign-in
 # after a restart. Needs Docker
 bash tests/db-image-zombies.test.sh
+# clouve-ops signs in to each database image with its password, in an unconfined container on an Ubuntu host too (D504-7),
+# and nobody else does; /etc/shadow stays root's after a rewrite and a restart. Needs Docker
+bash tests/db-image-ssh-sign-in.test.sh [--image <name>=<ref>]... [<name>...]
 # gosu in the MySQL and MariaDB images is 1.20 built with a current Go (the bases' 1.19 was built with Go 1.24.6,
 # CVE-2025-68121), with the base's path, owner and mode, and still starts the server as mysql. Needs Docker
 bash tests/db-image-gosu.test.sh [--image <name>=<ref>]... [<name>...]
@@ -1079,7 +1108,7 @@ Rules thermo checks at upload, every save, a reviewer's download and publish (re
 - A container's name (`x-clouve-metadata.containerName`) is a DNS-1123 label: 1 to 63 lower-case letters, digits and hyphens, starting and ending with a letter or a digit.
 - Icons (`appIcon`, alias icons, the listing's logo) come only from the listing's own organization's uploads.
 
-Template variables available in manifest values: `{user.userEmail}`, `{user.firstName}`, `{org.name}`
+Template variables available in manifest values: `{user.userEmail}`, `{user.firstName}`, `{org.name}`, and for a `userConfigurable` value `{browser.timeZone}`
 
 ### Bundles
 Bundles in `bundles/` combine multiple apps with integration:
@@ -1090,6 +1119,8 @@ Bundles in `bundles/` combine multiple apps with integration:
 
 ### Build System
 `build.sh` reads `image/build.config` from each app directory to determine image names and registry paths. It uses Docker Buildx for multi-platform builds (`linux/amd64` + `linux/arm64`).
+
+`COPY` keeps the build folder's file modes, so `build.sh` refuses an `image/` folder that has a file or folder others can't read, as a copy made under `umask 077` does, and prints the `chmod` command that puts it right.
 
 ### Volumes on a cluster
 A new volume on a cluster is an empty disk: a top folder of root's (mode 755), `lost+found`, and none of the files the image keeps at that path. Docker named volumes copy the image's folder in instead, which is how Nextcloud's first GKE install broke on 2026-10-26 while every local test passed. So an image's entrypoint starts as root and, before the app's user runs anything, makes each volume's top folder usable when it is root's; it keeps the files it needs outside volume paths and copies them in when they're missing; it treats `lost+found` as empty; and it switches to the app's user only after that. A fix for an app with installs changes only what a working install never has, and passes `--upgrade-from`. `./start.sh` and `tests/new-disk-start.test.sh` reproduce the cluster's volumes locally. The full rules are in README.md, "Volumes on a cluster".

@@ -631,6 +631,7 @@ cp "$INSTALLER/install.sh" "$WORK/rv/installer/install.sh"
 cp "$INSTALLER/moodle-cron.sh" "$WORK/rv/installer/moodle-cron.sh"
 if [ -f "$INSTALLER/www-data.sh" ]; then cp "$INSTALLER/www-data.sh" "$WORK/rv/installer/www-data.sh"; fi
 if [ -f "$INSTALLER/site-user.sh" ]; then cp "$INSTALLER/site-user.sh" "$WORK/rv/installer/site-user.sh"; fi
+cp "$INSTALLER/time-zone.php" "$WORK/rv/installer/time-zone.php"
 cat > "$WORK/rv/units.sh" <<'INNER'
 #!/bin/bash
 set -uo pipefail
@@ -889,8 +890,16 @@ echo "install.sh"
 # who ran it, whether CLOUVE_OPS_PASSWORD was in its environment, whether both passwords arrived as given, whether it
 # could write moodledata (a new disk: root's top folder), and leaves a detached process behind. From 5.0.3 the two
 # passwords come on install.sh's stdin, as the entrypoint writes them, and are in no environment; install.php
-# compares them with copies in files of root's that www-data can read.
+# compares them with copies in files of root's that www-data can read. cfg.php, which sets the time zone after it
+# (release 5.0.4, D504-55), records who ran it with what, and leaves a process too.
 mkdir -p /pkg /site/admin/cli /data
+cp /w/rv/installer/time-zone.php /pkg/time-zone.php
+cat > /site/admin/cli/cfg.php <<'PHP'
+<?php
+file_put_contents('/tmp/cfg-result', posix_geteuid() . ' ' . (getenv('CLOUVE_OPS_PASSWORD') === false ? 'no-ops' : 'ops')
+    . ' ' . implode(' ', array_slice($argv, 1)) . "\n");
+exec('setsid -f sh -c \'echo $$ > /tmp/cfg-left; exec sleep 300\' > /dev/null 2>&1 < /dev/null');
+PHP
 printf '#!/bin/sh\nexit 0\n' > /pkg/upgrade.sh
 chmod 755 /pkg/upgrade.sh
 cat > /site/admin/cli/install.php <<'PHP'
@@ -915,6 +924,7 @@ printf '%s' "$DB_PASSWORD" > /tmp/t-db
 printf '%s' "$MOODLE_PASSWORD" > /tmp/t-admin
 chmod 644 /tmp/t-db /tmp/t-admin
 export DB_HOST=db DB_NAME=moodle DB_USER=moodle MOODLE_INSTALL_PATH=/site MOODLEDATA_PATH=/data MOODLE_PACKAGE_INSTALLER=/pkg
+export MOODLE_TIMEZONE=Europe/London
 rm -f /tmp/leak/found-*
 pollers 3
 out="$(printf '%s\n%s\n' "$MOODLE_PASSWORD" "$DB_PASSWORD" | bash /w/rv/installer/install.sh 2>&1)"
@@ -931,6 +941,12 @@ left="$(cat /tmp/install-left 2>/dev/null)"
 check "the process install.php left is gone" \
   '[ -n "$left" ] && { [ ! -d "/proc/$left" ] || grep -q "^State:[[:space:]]*Z" "/proc/$left/status"; }'
 check "the log says so" 'grep -qE "^\[clouve-www-data\] install.php: stopped [1-9][0-9]* process" <<< "$out"'
+check "cfg.php runs as www-data, without CLOUVE_OPS_PASSWORD, with the time zone" \
+  '[ "$(cat /tmp/cfg-result 2>/dev/null)" = "$WWW no-ops --name=timezone --set=Europe/London" ]'
+left="$(cat /tmp/cfg-left 2>/dev/null)"
+check "the process cfg.php left is gone, and the log says so" \
+  '[ -n "$left" ] && { [ ! -d "/proc/$left" ] || grep -q "^State:[[:space:]]*Z" "/proc/$left/status"; } &&
+    grep -qE "^\[clouve-www-data\] cfg.php: stopped [1-9][0-9]* process" <<< "$out"'
 check "the log holds neither password" '! grep -qF -f <(printf "%s\n" "$DB_PASSWORD" "$MOODLE_PASSWORD") <<< "$out"'
 check "moodledata and the code are www-data's afterwards, as before" \
   '[ "$(stat -c %U /data) $(stat -c %U /site/admin/cli/install.php)" = "www-data www-data" ]'

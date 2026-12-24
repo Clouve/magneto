@@ -10,7 +10,7 @@
 # 4. Gives the volumes to the odoo user (a new disk, or files of root's that
 #    an older image left)
 # 5. Installs Odoo on a new site, or again after a first install was stopped
-# 6. Updates the URL and starts the clouve-ops sshd
+# 6. Sets Odoo's own address and starts the clouve-ops sshd
 # 7. Starts Odoo as the odoo user, never as root
 
 # The container's signal lines (D503-570): signal_start comes first, before anything that can fork. Only its writer
@@ -128,6 +128,15 @@ addons_path = /usr/lib/python3/dist-packages/odoo/addons,/mnt/extra-addons*
 ; harden-db-manager playbook), and the next start locks it again.
 list_db = False
 dbfilter = $ODOO_DBFILTER
+
+; The site's proxy (Traefik on the platform) ends TLS and says in X-Forwarded-*
+; headers which address, scheme and client a request came with. With
+; proxy_mode, Odoo takes them, but only from a request that has
+; X-Forwarded-Host, and only the last value of each. Traefik drops what a
+; visitor sends in them and writes its own. Without this, Odoo took the site
+; for http and every visitor for one client, the proxy, so ten wrong passwords
+; from one person closed the sign-in to everybody for a minute.
+proxy_mode = True
 
 ; Master password for database manager
 ; This password protects database management operations (create, delete, backup, restore)

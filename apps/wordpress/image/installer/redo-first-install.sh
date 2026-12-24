@@ -99,7 +99,7 @@ elif [[ -n "$others" ]]; then
   others="$(head -n 5 <<< "$others" | paste -sd ' ' -)"
   check REFUSED "1. the database holds a WordPress with another table prefix (${others// /, }), which may be this site's. If it is, set WORDPRESS_TABLE_PREFIX to that prefix instead"
 else
-  check OK "1. the site's database answers ($n tables start with ${p}, and no other WordPress is in it)"
+  check OK "1. the site's database answers ($n $([ "$n" = 1 ] && echo "table starts" || echo "tables start") with ${p}, and no other WordPress is in it)"
 fi
 
 users="$(count "SELECT COUNT(*) FROM \`${p}users\`")"
@@ -115,7 +115,7 @@ case "$custom/$users" in
 esac
 [[ "$users" != - || "$n" == 0 ]] || users=gone
 [[ "$custom" == 1 ]] && case "$users" in
-  gone) check REFUSED "2. the site has $n tables but no users table, which WordPress makes first, so this isn't a cut install" ;;
+  gone) check REFUSED "2. the site has $n $([ "$n" = 1 ] && echo table || echo tables) but no users table, which WordPress makes first, so this isn't a cut install" ;;
   - | 0 | 1) check OK "2. no user but the install's admin (${users/-/no users table})" ;;
   '') check REFUSED "2. the users table can't be read" ;;
   *) check REFUSED "2. the site has $users users, and a cut install has one" ;;

@@ -318,12 +318,16 @@ on_volume() {
   docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none --entrypoint sh -v "$RUN-gibbon_data:/v" \
     "$APP_IMAGE" -c "$1" 2>/dev/null
 }
+# record_state: the owner and mode of the gate's folder and its files. The scheduled tasks keep their records there too
+# (gibbon-cron.sh), and which ones are there depends on the hour, so one that is root's with mode 600 isn't listed.
 record_state() {
   # shellcheck disable=SC2016  # runs in the container
   on_volume 'if [ -d /v/.clouve-state ] && [ ! -L /v/.clouve-state ]; then
       printf "%s " "$(stat -c %u:%a /v/.clouve-state)"
       for f in /v/.clouve-state/*; do [ -e "$f" ] || continue
-        m="$(stat -c %u:%a "$f")"; printf "%s" "${f##*/}"; [ "$m" = 0:600 ] || printf "(%s)" "$m"; printf " "; done
+        m="$(stat -c %u:%a "$f")"
+        case "$m ${f##*/}" in "0:600 task-"* | "0:600 choice-"* | "0:600 tasks-site") continue ;; esac
+        printf "%s" "${f##*/}"; [ "$m" = 0:600 ] || printf "(%s)" "$m"; printf " "; done
     else printf none; fi'
 }
 note_keys() {

@@ -18,11 +18,11 @@ services:
       GIBBON_LASTNAME: '{user.lastName}'
       GIBBON_EMAIL: '{user.userEmail}'
       GIBBON_USERNAME: '{user.firstName}_{user.lastName}'
+      GIBBON_TIMEZONE: '{browser.timeZone}'
       GIBBON_PASSWORD: gibbon-password
       GIBBON_AUTOINSTALL: '1'
       DEMO_DATA: 'N'
       GIBBON_LOG_LEVEL: info
-      GIBBON_CRON_INTERVAL: '* * * * *'
     x-clouve-environment-types:
       GIBBON_HOST: containerReference
       DB_HOST: containerReference
@@ -37,11 +37,11 @@ services:
       GIBBON_LASTNAME: userConfigurable
       GIBBON_EMAIL: applicationUsername
       GIBBON_USERNAME: applicationUsername
+      GIBBON_TIMEZONE: userConfigurable
       GIBBON_PASSWORD: applicationPassword
       GIBBON_AUTOINSTALL: static
       DEMO_DATA: static
       GIBBON_LOG_LEVEL: static
-      GIBBON_CRON_INTERVAL: userConfigurable
     volumes:
       - gibbondata:/var/www/html
     x-clouve-metadata:

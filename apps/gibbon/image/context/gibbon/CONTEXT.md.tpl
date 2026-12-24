@@ -72,9 +72,11 @@ know, and exits 6 without printing anything.
 
 Use this channel for the things that actually need to run inside the
 target container: `sudo apachectl graceful`, reading
-`/var/log/gibbon-cron.log`, running Gibbon CLI scripts
-(`sudo php /var/www/html/cli/foo.php`), inspecting MySQL's files and disk
-use, etc. Apache's error log is the container's own output, which SSH
+`/var/log/gibbon-cron.log`, inspecting MySQL's files and disk use, etc.
+Never run one of Gibbon's scripts in `/var/www/html/cli` yourself: most of
+them write to parents or staff at once. The skill's
+`playbooks/scheduled-tasks.md` shows what they do and how a school turns
+one on. Apache's error log is the container's own output, which SSH
 can't read (the skill's `reference/shell-access.md` says what to do
 instead). Routine SQL still
 goes through the TCP `mysql` client from this container — faster and

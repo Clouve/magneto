@@ -737,7 +737,8 @@ assert_eq "... and a setpriv outside site-user.sh starts from an empty environme
   "$(for f in "$INSTALLER"/*.sh; do [ "${f##*/}" = site-user.sh ] || code "$f" | grep -nE '(^|[[:space:]/])setpriv[[:space:]]' |
        grep -vE 'env -i PATH="\$PATH" setpriv[[:space:]]' | sed "s|^|${f##*/}:|"; done)"
 check "... the uploads cache's chmod" grep -qF '&& as_site_user chmod -R 755 .' <<< "$ep"
-check "... the scheduled tasks" grep -qF 'if as_site_user /usr/local/bin/php "$script_file"' "$INSTALLER/gibbon-cron.sh"
+check "... the scheduled tasks" grep -qF '&& as_site_user timeout -k 60 "$TIME_LIMIT" /usr/local/bin/php "$task.php")' "$INSTALLER/gibbon-cron.sh"
+check "... and what they ask Gibbon" grep -qF '&& as_site_user timeout -k 10 300 /usr/local/bin/php "$here/gibbon-tasks.php"' "$INSTALLER/gibbon-cron.sh"
 assert_eq "... and each script that calls as_site_user sources site-user.sh" "" \
   "$(for f in "$INSTALLER"/*.sh; do
        [ "${f##*/}" = site-user.sh ] && continue
@@ -746,7 +747,7 @@ assert_eq "... and each script that calls as_site_user sources site-user.sh" "" 
      done)"
 # cron passes none of the start's variables, so a path built from one leaves every scheduled task failing (D503-1134).
 check "... and gibbon-cron.sh finds it beside itself, by no variable of the start's (D503-1134)" \
-  grep -qxF '. "$(dirname -- "${BASH_SOURCE[0]}")/site-user.sh"' "$INSTALLER/gibbon-cron.sh"
+  test "$(grep -cxF -e 'here="$(dirname -- "${BASH_SOURCE[0]}")"' -e '. "$here/site-user.sh"' "$INSTALLER/gibbon-cron.sh")" = 2
 # D503-1103: every stop that waits starts sshd with its password on stdin.
 assert_eq "every gate_wait of the entrypoint starts sshd through gibbon_sshd_start (D503-1103)" "" \
   "$(grep -E '(^|[[:space:]])gate_wait([[:space:]]|$)' <<< "$ep" | grep -vE 'gate_wait gibbon_sshd_start( ;;)?$')"
@@ -919,7 +920,7 @@ printf '%s\n' GIBBON_HOST=127.0.0.1 DB_HOST=127.0.0.1 DB_NAME=gibbon DB_USER=gib
   GIBBON_URL=http://localhost "GIBBON_TITLE=Test School" "GIBBON_SYSTEM_NAME=Test School" \
   "GIBBON_ORGANISATION_NAME=Test School" GIBBON_FIRSTNAME=Test GIBBON_LASTNAME=Admin GIBBON_EMAIL=admin@example.test \
   GIBBON_USERNAME=test_admin "GIBBON_PASSWORD=Aa1!-$(rand)" GIBBON_AUTOINSTALL=1 DEMO_DATA=N GIBBON_LOG_LEVEL=info \
-  "GIBBON_CRON_INTERVAL=* * * * *" "CLOUVE_OPS_PASSWORD=$OPS" > "$WORK/app.env"
+  "CLOUVE_OPS_PASSWORD=$OPS" > "$WORK/app.env"
 umask 022
 docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "$D" --network none --env-file "$WORK/db.env" -v "$RUN-dbdata:/var/lib/mysql" \
   "${IMAGE[gibbon-mysql]}" >/dev/null
