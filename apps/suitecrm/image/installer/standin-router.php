@@ -9,9 +9,10 @@
 // API reply. Every answer carries the header X-Clouve-Standin: suitecrm, which tells a tool that waits for
 // SuiteCRM itself that this is not it yet.
 //
-// The page says one of three things. The entrypoint chooses with two empty files in /run, which only root can
+// The page says one of three things. The entrypoint chooses with empty files in /run, which only root can
 // make: clouve-suitecrm-restoring while the AI Assistant's restore is under way, and clouve-suitecrm-attention
-// when it found a site that it must not start and that a person has to repair.
+// when it found a site that it must not start and that a person has to repair. A third, clouve-suitecrm-assistant, is
+// there when the deployment has the AI Assistant: only then does the page say to ask it (D503-1351, D503-1360).
 
 $uri = $_SERVER['REQUEST_URI'] ?? '';
 $method = $_SERVER['REQUEST_METHOD'] ?? '';
@@ -24,7 +25,8 @@ if (is_file('/run/clouve-suitecrm-restoring')) {
 } elseif (is_file('/run/clouve-suitecrm-attention')) {
     $title = 'SuiteCRM needs attention';
     $text = 'SuiteCRM was not started, because the site has to be repaired first. '
-        . 'Please contact support, or ask the AI Assistant to look at it.';
+        . 'Please contact support'
+        . (is_file('/run/clouve-suitecrm-assistant') ? ', or ask the AI Assistant to look at it.' : '.');
     $short = 'SuiteCRM needs attention and was not started.';
 } else {
     $title = 'SuiteCRM is starting';

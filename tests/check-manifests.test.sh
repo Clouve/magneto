@@ -1279,6 +1279,26 @@ db_app "      engine: mysql" | sed 's/containerName: db$/containerName: magneto-
 run_check
 refused "on the AI Assistant" "FAIL $DB_FILE [db]: $DBP_CONTAINER" 1
 
+echo "Arguments: -h or --help alone prints the header (0); any other argument checks nothing (2; D503-1306)"
+fresh
+for h in --help -h; do
+  rc=0
+  OUT="$(bash "$M/check-manifests.sh" "$h" 2>&1)" || rc=$?
+  assert_eq "$h: exits 0" "0" "$rc"
+  assert_contains "$h: prints the header" "$OUT" "Marketplace manifest checks"
+  assert_eq "$h: checks nothing" "0" "$(grep -c "manifests checked" <<< "$OUT")"
+done
+for a in x --all "--help x"; do
+  rc=0
+  # shellcheck disable=SC2086  # each case is its words
+  OUT="$(bash "$M/check-manifests.sh" $a 2>&1)" || rc=$?
+  assert_eq "$a: refused (2)" "2" "$rc"
+  assert_contains "$a: says nothing was checked" "$OUT" "Nothing was checked."
+  assert_eq "$a: checks nothing" "0" "$(grep -c "manifests checked" <<< "$OUT")"
+done
+run_check
+assert_eq "bare: checks the manifests as before (exit 0)" "0 1" "$RC $(grep -c "manifests checked" <<< "$OUT")"
+
 echo
 if [[ $FAILED -eq 0 ]]; then
   printf '%bAll check-manifests.sh tests passed.%b\n' "$GREEN" "$NC"; exit 0

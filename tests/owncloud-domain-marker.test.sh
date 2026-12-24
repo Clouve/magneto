@@ -21,10 +21,10 @@
 # Static cases, no Docker: the wrapper sources root-paths.sh (the same file as
 # the Gibbon image's), reads the marker only through safe_read, writes it only
 # with safe_write, prints the old domain only when it looks like a host name,
-# runs occ only without CLOUVE_OPS_PASSWORD and ends www-data's processes
-# after it (reap_www_data, the Gibbon image's www-data.sh functions), and the
-# Dockerfile copies the helpers; no script runs runuser or setpriv with
-# CLOUVE_OPS_PASSWORD in reach; Clouve's 20-config.sh and 45-php.sh write the
+# and runs no occ (it runs before ownCloud's own start links the config
+# folder, so occ there finds no installed ownCloud: D503-200); the image has
+# no www-data.sh, and the Dockerfile copies the helper; no script runs runuser
+# or setpriv with CLOUVE_OPS_PASSWORD in reach; Clouve's 20-config.sh and 45-php.sh write the
 # config folder's files only with safe_put, and the Dockerfile checks
 # upstream's two scripts against their checksums; Clouve's 25-chown.sh has chown only
 # with -h, no xargs, and find -P with -execdir; the Dockerfile checks
@@ -39,8 +39,15 @@
 # leaves its target as it was, safe_read and in_folder refuse a link, and a
 # folder reached through a link isn't written.
 # Docker cases: ownCloud, MariaDB and Redis from the three images with no
-# network (one network namespace), a new install, then the app container
-# restarts after each of these, planted by www-data:
+# network (one network namespace), a new install (its first start records the
+# domain it installs under in the marker), the app container made again with
+# another domain and then the first one (each change is seen, from the domain
+# before it, with no failed occ call and no line saying occ updated it, and
+# overwrite.cli.url follows), made again with the listing's
+# OWNCLOUD_PROTOCOL (D504-8: overwrite.cli.url and a link cron makes are
+# https, a page's address follows the request, and a changed domain keeps
+# https), then the app container restarts
+# after each of these, planted by www-data:
 #   - nothing: the marker holds the domain, no warning;
 #   - the marker a link to a root-only file holding a stand-in secret shaped
 #     like a host name: the secret isn't in the log, the file keeps its content
@@ -48,8 +55,8 @@
 #     names the marker;
 #   - the marker holding text that isn't a host name (a fake log line): the
 #     text isn't in the log, the log names the marker;
-#   - the marker holding an older domain: the domain change runs as before
-#     (the log shows the old domain, occ sets overwrite.cli.url);
+#   - the marker holding an older domain: the domain change is seen as before
+#     (the log shows the old domain, overwrite.cli.url is the domain's);
 #   - a file and a folder of root's in the volume, and links of www-data's to
 #     root's files and a folder in /etc, at the top and two levels down: the
 #     targets keep their owner, group and mode, and root's file and folder
@@ -65,8 +72,10 @@
 #   - the marker a pipe, and then a link to a folder: the start finishes, and
 #     the marker is a regular file again;
 #   - the config folder swapped for a link to a folder of root's outside the
-#     volume: nothing is written there, and the start stops with a line that
-#     names the folder (put back, the next start finishes).
+#     volume: nothing is written there, and the start stops at the install
+#     gate before it writes anything (config.php is never read through a
+#     link, so the gate's own test finds no 'installed' => true on a volume
+#     root's record says is installed); put back, the next start finishes.
 #
 # --image NAME=REF (owncloud, owncloud-mariadb, owncloud-redis) picks the
 # images; the default is r0.clv.zone/e2eorg/<name>:latest, as ./build.sh
@@ -82,6 +91,9 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# docker_log_caught_up: a restart's log is read once Docker has copied all the start printed (D503-2(c))
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 APPDIR="$REPO/apps/owncloud/image"
 ENTRYPOINT="$APPDIR/installer/entrypoint.sh"
@@ -201,31 +213,30 @@ check "20-config.sh writes overwrite.config.php with safe_put" \
   grep -qF 'safe_put "${OWNCLOUD_VOLUME_CONFIG}/overwrite.config.php"' "$APPDIR/installer/20-config.sh"
 check "45-php.sh writes objectstore.config.php with safe_put" \
   grep -qF 'safe_put "${OWNCLOUD_VOLUME_CONFIG}/objectstore.config.php"' "$APPDIR/installer/45-php.sh"
-assert_eq "the wrapper runs occ only without CLOUVE_OPS_PASSWORD" "" \
-  "$(grep -nE '/usr/bin/occ[[:space:]]' <<< "$ep" | grep -vE 'env -u CLOUVE_OPS_PASSWORD /usr/bin/occ ')"
-check "the wrapper ends www-data's processes after its occ calls, before ownCloud's own start" \
-  grep -qE '^[[:space:]]*reap_www_data "the domain update" \|\| exit 1[[:space:]]*$' <<< "$ep"
-assert_eq "every reap_www_data call of the image is a statement of its own: reap_www_data \"...\" || exit 1" "" \
-  "$(for f in "$APPDIR"/installer/*.sh; do [ "${f##*/}" = www-data.sh ] && continue; code "$f" |
-       grep -nE 'reap_www_data[[:space:]]+"' | grep -vE '^[0-9]+:[[:space:]]*reap_www_data "[^"$()|]*" \|\| exit 1[[:space:]]*$' |
-       sed "s|^|${f##*/}:|"; done)"
-assert_eq "the reap comes right after the last occ call" "" "$(awk '
-  /^[[:space:]]*(#|$)/ { next }
-  want { if ($0 !~ /^[[:space:]]*reap_www_data "/) print NR ": " $0; want = 0 }
-  /occ config:system:set trusted_domains 1 / { want = 1 }' "$ENTRYPOINT")"
+# The wrapper runs before ownCloud's own start links /var/www/owncloud/config to the volume's config folder
+# (20-config.sh), so occ there finds no installed ownCloud: its three domain calls failed at every change, behind
+# || true, and a success line followed (D503-200). ownCloud's own start writes the domain into overwrite.config.php.
+assert_eq "the wrapper runs no occ (before ownCloud's own start, occ finds no installed ownCloud)" "" \
+  "$(grep -nE '(^|[[:space:]/"])occ([[:space:]"]|$)' <<< "$ep")"
+assert_eq "the image has no www-data.sh: nothing runs as www-data before ownCloud's own start" "" \
+  "$(ls -- "$APPDIR/installer/www-data.sh" 2>/dev/null; grep -n 'www-data.sh' <<< "$ep"; code "$APPDIR/Dockerfile" | grep -n 'www-data.sh')"
 assert_eq "root-paths.sh's mode check takes what stat %a prints for any mode (1 to 4 digits)" "" \
   "$(grep -nE '\^\[0-7\]\{3,4\}\$' "$LIB")"
+# From 5.0.3 occ-install.sh's oc_www runs setpriv after it has unset every exported name that holds PASSWORD, SECRET or
+# TOKEN but ownCloud's own settings (D503-139), and the entrypoint took CLOUVE_OPS_PASSWORD out before any step.
 assert_eq "no script of the image runs runuser or setpriv with CLOUVE_OPS_PASSWORD in reach" "" \
   "$(for f in "$APPDIR"/installer/*.sh; do code "$f" |
        grep -nE '(^|[[:space:]/])(runuser|setpriv)[[:space:]]' | grep -vE 'env -(u CLOUVE_OPS_PASSWORD|i)[^|;]*(runuser|setpriv)' |
+       { if [ "${f##*/}" = occ-install.sh ] && grep -q 'done < <(compgen -e)' "$f"; then
+           grep -vE '^[0-9]+:[[:space:]]*exec setpriv --reuid=www-data --regid=www-data --init-groups -- "\$@"$'; else cat; fi; } |
        sed "s|^|${f##*/}:|"; done)"
-if [ -f "$APPDIR/installer/www-data.sh" ] &&
-    cmp -s <(sed -n '/^# _www_data_live UID:/,$p' "$APPDIR/installer/www-data.sh") \
-      <(sed -n '/^# _www_data_live UID:/,$p' "$REPO/apps/gibbon/image/installer/www-data.sh"); then
-  pass "www-data.sh's functions are the Gibbon image's, word for word"
-else
-  fail "www-data.sh's functions are the Gibbon image's, word for word"
-fi
+
+# The platform serves every site over https, so its listing says https (D504-8); local Compose serves plain http.
+listed="$(sed -n 's/^      OWNCLOUD_PROTOCOL: *//p' "$REPO/apps/owncloud/clv-docker-compose.yml" | head -n 1)"
+assert_eq "the listing gives ownCloud OWNCLOUD_PROTOCOL=https, as a fixed value" "https static" \
+  "$(sed -n 's/^      OWNCLOUD_PROTOCOL: *//p' "$REPO/apps/owncloud/clv-docker-compose.yml" | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "local Compose, which has no TLS, doesn't" "0" \
+  "$(grep -c 'OWNCLOUD_PROTOCOL' "$REPO/apps/owncloud/docker-compose.yml")"
 
 # ----------------------------------------------------------------------------
 if [ "$DOCKER" = true ]; then
@@ -239,7 +250,7 @@ done
 
 echo
 echo "Helper cases in the image (${IMAGE[owncloud]})"
-helper="$(docker run --rm --pull=never --network none --user 0 --entrypoint bash "${IMAGE[owncloud]}" -c '
+helper="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --pull=never --network none --user 0 --entrypoint bash "${IMAGE[owncloud]}" -c '
   [ -f /clouve/app/installer/root-paths.sh ] || { echo "no helper"; exit 0; }
   . /clouve/app/installer/root-paths.sh
   mkdir -p /srv/t/u /srv/t/real; cd /srv/t
@@ -266,7 +277,7 @@ echo "ownCloud's chown step in the image (${IMAGE[owncloud]})"
 # and links of www-data's to a file and a folder of root's outside it, and to a file inside it. Real files and folders
 # must end the same with both; the outside ones must be unchanged with Clouve's. Upstream's changes them (the control).
 want_sum="$(sed -n 's/^ARG UPSTREAM_CHOWN_SHA256=\([0-9a-f]\{64\}\)$/\1/p' "$APPDIR/Dockerfile")"
-chowns="$(docker run --rm --pull=never --network none --user 0 --entrypoint bash -e "T_SUM=$want_sum" \
+chowns="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --pull=never --network none --user 0 --entrypoint bash -e "T_SUM=$want_sum" \
   -v "$APPDIR/installer:/repo:ro" "${IMAGE[owncloud]}" -c '
   if cmp -s /repo/25-chown.sh /etc/owncloud.d/25-chown.sh; then echo "ours=installed"; else echo "ours=missing"; fi
   up=/clouve/app/upstream/25-chown.sh
@@ -316,7 +327,7 @@ echo "ownCloud's config steps in the image (${IMAGE[owncloud]})"
 # folder: both write the same two files (same content, owner and mode); with Clouve's, a link at either name leaves
 # its target as it was.
 cfg_sums="$(sed -n 's/^ARG UPSTREAM_\(CONFIG\|PHP\)_SHA256=\([0-9a-f]\{64\}\)$/\1=\2/p' "$APPDIR/Dockerfile" | tr '\n' ' ')"
-cfgs="$(docker run --rm --pull=never --network none --user 0 --entrypoint bash -e "T_SUMS=$cfg_sums" \
+cfgs="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --pull=never --network none --user 0 --entrypoint bash -e "T_SUMS=$cfg_sums" \
   -v "$APPDIR/installer:/repo:ro" "${IMAGE[owncloud]}" -c '
   for s in 20-config 45-php; do
     if cmp -s /repo/$s.sh /etc/owncloud.d/$s.sh; then echo "$s-ours=installed"; else echo "$s-ours=missing"; fi
@@ -365,11 +376,11 @@ printf '%s\n' 'OWNCLOUD_REDIS_HOST=127.0.0.1' 'OWNCLOUD_REDIS_ENABLED=true' 'OWN
   "OWNCLOUD_ADMIN_PASSWORD=pw$(rand)" 'OWNCLOUD_MYSQL_UTF8MB4=true' > "$WORK/app.env"
 umask 022
 A="${PREFIX}app" D="${PREFIX}db"
-docker run -d --pull=never --name "$D" --network none --env-file "$WORK/db.env" -v "${PREFIX}db:/var/lib/mysql" \
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "$D" --network none --env-file "$WORK/db.env" -v "${PREFIX}db:/var/lib/mysql" \
   "${IMAGE[owncloud-mariadb]}" >/dev/null
-docker run -d --pull=never --name "${PREFIX}redis" --network "container:$D" -e REDIS_DB=0 -v "${PREFIX}redis:/data" \
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "${PREFIX}redis" --network "container:$D" -e REDIS_DB=0 -v "${PREFIX}redis:/data" \
   "${IMAGE[owncloud-redis]}" >/dev/null
-docker run -d --pull=never --name "$A" --network "container:$D" --env-file "$WORK/app.env" \
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "$A" --network "container:$D" --env-file "$WORK/app.env" \
   -v "${PREFIX}data:/mnt/data" "${IMAGE[owncloud]}" >/dev/null
 
 # installed [SECONDS]: status.php says installed, within SECONDS (600); status 1 when the app stops or time runs out.
@@ -390,22 +401,113 @@ restart() {
   since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
   docker restart -t 15 "$A" >/dev/null
   installed "${1:-600}"; READY=$?
-  LOG="$(docker logs --since "$since" "$A" 2>&1)"
+  # status.php answering doesn't mean Docker has copied the start's last lines into the log yet (D503-2(c)).
+  if [ "$READY" -eq 0 ]; then
+    docker_log_caught_up "$A" "$since" || fail "the container's log is read whole before it's searched"
+    LOG="$DOCKER_LOG"
+  else
+    # docker logs: only when the start failed, for a look
+    LOG="$(docker logs --since "$since" "$A" 2>&1)"
+  fi
   if [ "$READY" -ne 0 ]; then
     echo "       the start didn't finish; the end of its log:"
     tail -n 15 <<< "$LOG" | sed 's/^/       | /'
   fi
 }
+# recreate DOMAIN [ENV]: makes the app container again on the same volumes with OWNCLOUD_DOMAIN (and the trusted domain)
+# set to DOMAIN, and ENV (NAME=value) when given, the way the platform starts a deployment again after its address changes, and waits for status.php; READY
+# and LOG as for restart (LOG is the whole new container's log).
+recreate() {
+  local since
+  docker rm -f "$A" >/dev/null 2>&1
+  since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "$A" --network "container:$D" --env-file "$WORK/app.env" \
+    -e "OWNCLOUD_DOMAIN=$1" -e "OWNCLOUD_TRUSTED_DOMAINS=$1" ${2:+-e "$2"} -v "${PREFIX}data:/mnt/data" "${IMAGE[owncloud]}" >/dev/null
+  installed; READY=$?
+  if [ "$READY" -eq 0 ]; then
+    docker_log_caught_up "$A" "$since" || fail "the container's log is read whole before it's searched"
+    LOG="$DOCKER_LOG"
+  else
+    # docker logs: only when the start failed, for a look
+    LOG="$(docker logs "$A" 2>&1)"
+  fi
+  if [ "$READY" -ne 0 ]; then
+    echo "       the start didn't finish; the end of its log:"
+    tail -n 15 <<< "$LOG" | sed 's/^/       | /'
+  fi
+}
+cli_url() { local u; u="$(docker exec "$A" occ config:system:get overwrite.cli.url 2>/dev/null | tr -d '\r')"; echo "${u%/}"; }
+# cron_link: the address of a link that ownCloud makes from the container's own cron, in the environment cron gives its
+# jobs (/etc/environment, which ownCloud's start writes); "none" when cron made none in 100 s.
+cron_link() {
+  local link=""
+  asroot 'rm -f /tmp/t-link; printf "* * * * * www-data occ user:resetpassword --output-link admin > /tmp/t-link 2>&1\n" > /etc/cron.d/t-link'
+  for _ in $(seq 1 50); do
+    link="$(asroot 'grep -oE "https?://[^/ ]+" /tmp/t-link 2>/dev/null | head -n 1')"
+    [ -n "$link" ] && break
+    sleep 2
+  done
+  asroot 'rm -f /etc/cron.d/t-link /tmp/t-link'
+  echo "${link:-none}"
+}
+# sent_to [CURL OPTION...]: where ownCloud sends a visitor of / who isn't signed in.
+sent_to() { docker exec "$A" curl -s -o /dev/null -w '%{redirect_url}' -H "Host: $H" "$@" http://localhost:8080/; }
 asroot() { docker exec -u 0 "$A" bash -c "$1"; }
 aswww() { docker exec -u www-data "$A" bash -c "cd /mnt/data && $1"; }
 M=/mnt/data/.owncloud_domain
 marker_state() { asroot "if [ -L $M ]; then echo link; elif [ -f $M ]; then echo \"file \$(cat $M)\"; else echo other; fi"; }
+# A start that found a new domain: no occ call failed before ownCloud's own start, no line says the domain was updated
+# then, and the log says where the new domain goes (D503-200).
+changed_start_quiet() {
+  assert_eq "... with no occ call that finds ownCloud not installed" "0" "$(grep -c 'ownCloud is not installed' <<< "$LOG")"
+  assert_eq "... and no line saying the wrapper updated the domain" "0" "$(grep -c 'domain updated successfully' <<< "$LOG")"
+  check "... and the log says ownCloud's own start puts it in overwrite.config.php" \
+    grep -qF "ownCloud's own start puts the new domain in overwrite.config.php" <<< "$LOG"
+}
 
 if ! installed; then
   fail "ownCloud installs within 600 s"
   docker logs --tail 30 "$A" 2>&1 | sed 's/^/       | /'
 else
   pass "ownCloud installs"
+
+  # The first start installs, and records the domain it installed under: before the fix it wrote the marker only on
+  # starts that found ownCloud installed, so the next start found none and took an address change for the first run.
+  echo " the first start, and an address change at the next one"
+  assert_eq "the first start recorded the domain it installs under" "file localhost" "$(marker_state)"
+  recreate first-change.example.test
+  check "the start finishes" test "$READY" -eq 0
+  check "the address change is seen" grep -qF 'URL has changed' <<< "$LOG"
+  check "... from the domain ownCloud installed under" grep -qF 'Old domain: localhost' <<< "$LOG"
+  changed_start_quiet
+  url="$(docker exec "$A" occ config:system:get overwrite.cli.url 2>/dev/null | tr -d '\r')"
+  assert_eq "overwrite.cli.url is the new domain's" "http://first-change.example.test" "${url%/}"
+  assert_eq "the marker holds the new domain" "file first-change.example.test" "$(marker_state)"
+  recreate localhost
+  check "back on the first domain: the start finishes" test "$READY" -eq 0
+  check "... and the change back is seen" grep -qF 'Old domain: first-change.example.test' <<< "$LOG"
+  changed_start_quiet
+
+  # On the platform a site is served over https, and the listing says so with OWNCLOUD_PROTOCOL (D504-8). ownCloud
+  # uses it only for overwrite.cli.url, the address of what it makes outside a web request; a page's links follow the
+  # request. This site was installed without it, as every site was before 5.0.4.
+  echo " an existing site gets the listing's OWNCLOUD_PROTOCOL"
+  assert_eq "before it, a link that cron makes starts with http://" "http://localhost" "$(cron_link)"
+  H=site.example.test
+  recreate "$H" "OWNCLOUD_PROTOCOL=$listed"
+  check "the start finishes" test "$READY" -eq 0
+  assert_eq "overwrite.cli.url is https" "https://$H" "$(cli_url)"
+  assert_eq "a link that cron makes starts with https://" "https://$H" "$(cron_link)"
+  assert_eq "a visitor over https stays on https" "https://$H/login" "$(sent_to -H 'X-Forwarded-Proto: https')"
+  assert_eq "a visitor over plain http stays on http" "http://$H/login" "$(sent_to)"
+  H=moved.example.test
+  recreate "$H" "OWNCLOUD_PROTOCOL=$listed"
+  check "a changed domain: the start finishes" test "$READY" -eq 0
+  check "... the change is seen" grep -qF 'Old domain: site.example.test' <<< "$LOG"
+  assert_eq "... and overwrite.cli.url is the new domain's, with https" "https://$H" "$(cli_url)"
+  recreate localhost
+  check "back to local Compose's settings: the start finishes" test "$READY" -eq 0
+  assert_eq "... and overwrite.cli.url is http again" "http://localhost" "$(cli_url)"
 
   echo " a restart with nothing planted"
   restart
@@ -438,7 +540,8 @@ else
   restart
   check "the start finishes" test "$READY" -eq 0
   check "the log shows the old domain, as before" grep -qF 'Old domain: old.example.test' <<< "$LOG"
-  check "the domain change runs, as before" grep -qF 'ownCloud domain updated successfully' <<< "$LOG"
+  check "the domain change is seen, as before" grep -qF 'URL has changed' <<< "$LOG"
+  changed_start_quiet
   url="$(docker exec "$A" occ config:system:get overwrite.cli.url 2>/dev/null | tr -d '\r')"
   assert_eq "overwrite.cli.url is the domain's (ownCloud's own start adds the slash)" "http://localhost" "${url%/}"
   assert_eq "the marker holds the domain" "file localhost" "$(marker_state)"
@@ -521,11 +624,12 @@ else
   restart 120
   assert_eq "nothing is written in the link's target" "" "$(docker exec -u 0 "$A" ls -A /srv/s3-cfgdir 2>/dev/null ||
     docker cp "$A:/srv/s3-cfgdir/." "$WORK/cfgdir" >/dev/null 2>&1; ls -A "$WORK/cfgdir" 2>/dev/null)"
-  check "the log says why the start stopped, naming the folder" \
-    grep -qF "can't write $C/overwrite.config.php: its folder is missing or there is a link on the way to it" <<< "$LOG"
+  check "the start stops at the install gate, before it writes anything" \
+    grep -qF "[clouve-start] STOPPED owncloud: config.php is gone, but this volume already holds a site" <<< "$LOG"
+  check "... and the wrapper's write step never ran" test "$(grep -cF "can't write" <<< "$LOG")" -eq 0
   # Put the folder back with a throwaway container on the same volume, then start again.
   docker stop -t 10 "$A" >/dev/null 2>&1
-  docker run --rm --pull=never --network none -u 0 -v "${PREFIX}data:/mnt/data" --entrypoint bash "${IMAGE[owncloud]}" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --pull=never --network none -u 0 -v "${PREFIX}data:/mnt/data" --entrypoint bash "${IMAGE[owncloud]}" \
     -c 'cd /mnt/data && rm -f config && mv config.s3 config' >/dev/null 2>&1
   docker start "$A" >/dev/null 2>&1
   check "with the folder put back, the start finishes again" installed

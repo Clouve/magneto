@@ -25,6 +25,8 @@
 installer=/clouve/limesurvey/installer
 # shellcheck source=/dev/null
 . "$installer/lib.sh" || exit 1
+# The database password, for ls_sql: on stdin from site.sh (lib.sh, ls_read_db_password).
+ls_read_db_password
 
 log() { printf '[demo-data] %s\n' "$*"; }
 

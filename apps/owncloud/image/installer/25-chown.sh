@@ -18,7 +18,8 @@
 
 # chown_tree DIR: gives what isn't www-data:root in DIR (DIR included) to www-data:root, never through a link.
 chown_tree() {
-  find -P "$1" \( \! -user www-data -o \! -group root \) -execdir chown -h www-data:root {} +
+  find -P "$1" -path "${OWNCLOUD_VOLUME_ROOT}/.clouve-state" -prune -o \
+    \( \! -user www-data -o \! -group root \) -execdir chown -h www-data:root {} +
 }
 
 if [[ ${OWNCLOUD_SKIP_CHOWN} == "true" ]]; then

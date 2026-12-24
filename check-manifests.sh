@@ -69,10 +69,24 @@
 #   goes on to the next manifest.
 #
 # Usage: ./check-manifests.sh     exit 0 = all manifests pass, 1 = violations
+#        It takes no argument: -h or --help, alone, prints this, and any other is refused with status 2,
+#        nothing checked (D503-1306).
 # Tests: bash tests/check-manifests.test.sh
 # ============================================================================
 
 set -euo pipefail
+case "$#:${1:-}" in
+  0:) ;;
+  1:-h | 1:--help)
+    awk 'NR > 1 && /^#/ { if ($0 !~ /^# =+$/) { sub(/^# ?/, ""); print }; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+    exit 0
+    ;;
+  *)
+    echo "check-manifests.sh takes no argument (only -h or --help, alone, which print what it checks);" \
+      "it was given: $*. Nothing was checked." >&2
+    exit 2
+    ;;
+esac
 cd "$(dirname "$0")"
 
 python3 - apps/*/clv-docker-compose*.yml bundles/*/clv-docker-compose*.yml <<'PY'

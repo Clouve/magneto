@@ -3,21 +3,25 @@
 # ============================================================================
 # Nextcloud entrypoint test
 # ============================================================================
-# apps/nextcloud/image/installer/entrypoint.sh runs as root and stays PID 1
-# until it hands over to the official entrypoint. Its first steps run before
-# the database answers, and nothing else tests them where they run: in the
-# built image, as PID 1. This test starts that image with no network and a
-# database host that can't resolve, so the entrypoint waits for the database
-# (step 6) and stays there, and checks what it did up to that point:
-#   - step 0, the second run of itself: /proc/1/environ, which the AI
-#     Assistant reads, holds the cleaned admin login (Jose_Garcia for
-#     José_García) and the decoded email (o'brien@... for o&apos;brien@...),
-#     once each. The first run logs the login once, and the second run passes
-#     its marker variable on to nothing it starts;
-#   - step 1: before the first install (no version.php on the volume), what
-#     the entrypoint starts gets MYSQL_HOST, MYSQL_DATABASE, MYSQL_USER and
-#     MYSQL_PASSWORD, copied from NEXTCLOUD_DB_*. On a later start (version.php
-#     there) it gets none of them, and NEXTCLOUD_ADMIN_PASSWORD isn't needed;
+# apps/nextcloud/image/installer/entrypoint.sh runs as root. From release
+# 5.0.3 it execs tini first, and tini runs it again as its child, which hands
+# over to the official entrypoint. Its first steps run before the database
+# answers, and nothing else tests them where they run: in the built image,
+# under tini. This test starts that image with no network and a database host
+# that can't resolve, so the entrypoint waits for the database (step 6) and
+# stays there, and checks what it did up to that point:
+#   - step 0: PID 1 is tini, and /proc/1/environ, which the AI Assistant
+#     reads, holds the cleaned admin login (Jose_Garcia for José_García) and
+#     the decoded email (o'brien@... for o&apos;brien@...), once each, and the
+#     passwords. Before the first install (no version.php on the volume) it
+#     also holds MYSQL_HOST, MYSQL_DATABASE, MYSQL_USER and MYSQL_PASSWORD,
+#     copied from NEXTCLOUD_DB_*, as 5.0.2's PID 1 did. The login is logged
+#     once, and no marker variable is left (5.0.2 had one);
+#   - step 1: what the entrypoint starts gets none of the passwords
+#     (NEXTCLOUD_ADMIN_PASSWORD, NEXTCLOUD_DB_PASSWORD, MYSQL_PASSWORD,
+#     CLOUVE_OPS_PASSWORD) and no MYSQL_*, on a first start or a later one.
+#     On a later start (version.php there) NEXTCLOUD_ADMIN_PASSWORD isn't
+#     needed;
 #   - step 1 again: a first start without NEXTCLOUD_ADMIN_PASSWORD exits 1 and
 #     says why, without printing any value, and leaves the volume empty. A
 #     version.php left there would make every later start skip the install;
@@ -33,24 +37,33 @@
 #     enter, gets a warning and a note in /run/clouve that www-data, which
 #     runs the hooks, can see. Once the marker is gone, the next start removes
 #     the note, which a docker restart would otherwise keep;
-#   - steps 4 and 5: no CLOUVE_OPS_PASSWORD in Valkey's environment. www-data
+#   - steps 4 and 5: no password in Valkey's environment. www-data
 #     (valkey-server's user) can read /proc/<pid>/environ of valkey-server,
 #     but Valkey writes its process title over that memory as it starts, so
 #     the test also reads the environment Valkey is started with, that of
-#     start-valkey.sh and runuser, as root. Of root's processes, /proc shows it
-#     only for PID 1 and its own subshells (which share the environment PID 1
-#     started with), so nothing PID 1 starts after the sshd has it. (sshd
-#     inherited it from the kit too, but like Valkey it writes its process
-#     title over that memory.) clouve-ops still logs in over SSH with the
-#     password, and a wrong one is refused.
+#     start-valkey.sh and runuser, as root. Of root's processes, /proc shows
+#     one only for tini and the entrypoint (and its own subshells, which share
+#     the environment it started with), so nothing it starts has one. sshd
+#     gets CLOUVE_OPS_PASSWORD on its kit's stdin. clouve-ops still logs in
+#     over SSH with the password, and a wrong one is refused;
+#   - 14.1 n1, the official entrypoint's upgrade copy: root's rsync, with the
+#     options the image's /entrypoint.sh gives it, into a tree of www-data's
+#     while a www-data loop swaps a destination folder for a link to a
+#     root-only folder (RD-KIT5's race, two runs of six copies), writes and
+#     removes nothing through the link. A base image with an rsync, or
+#     options, that follow such a link fails it. And a link that www-data left
+#     standing where the image has a folder is replaced by a real folder with
+#     the image's file in it, the root-only folder unchanged: rsync's -K
+#     (--keep-dirlinks) would keep the link and treat it as the folder.
 # No check prints a password: the test compares them inside its own shell.
 #
 # The image is r0.clv.zone/e2eorg/nextcloud, which ./build.sh nextcloud builds
 # (NC_TEST_IMAGE names another). The test first checks that the image's
 # installer folder, hooks and persona match this checkout, and stops if they
 # don't, so it never passes against an old build. Nothing here needs the
-# network. Every container and volume it makes is named nc-tf-ep-*, and it
-# removes them when it exits.
+# network. Every container and volume it makes is named nc-tf-ep-<the run's
+# PID>-* (NC_EP_TEST_PREFIX names another prefix), and it removes those when it
+# exits and nothing else, so two runs at once don't touch each other's (D503-149).
 #
 # Usage: bash tests/nextcloud-entrypoint.test.sh
 # Exit status: 0 when every check passes, 1 when one fails, 2 without Docker
@@ -60,10 +73,15 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# stdout_check: only the signal writer holds the container's stdout (installer/clouve-signal.sh, D503-570)
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
+# shellcheck source=lib/stdout-check.sh
+. "$SCRIPT_DIR/lib/stdout-check.sh"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 IMAGE_DIR="$REPO_DIR/apps/nextcloud/image"
 IMAGE="${NC_TEST_IMAGE:-r0.clv.zone/e2eorg/nextcloud:latest}"
-PREFIX="nc-tf-ep-"    # every container and volume this test makes begins with this
+PREFIX="${NC_EP_TEST_PREFIX:-nc-tf-ep-$$-}"    # every container and volume this run makes begins with this
 WAIT_SECONDS=90
 
 # Made-up secrets for the containers. The test fails if any of them shows in what a container prints.
@@ -112,7 +130,7 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   exit 2
 fi
 
-# Removes the containers and volumes named nc-tf-ep-*, and nothing else.
+# Removes this run's containers and volumes (named $PREFIX*), and nothing else.
 remove_test_resources() {
   local name
   while IFS= read -r name; do
@@ -175,7 +193,7 @@ else
 fi
 
 # --- helpers --------------------------------------------------------------------
-# start_nc <name> <admin user> [docker run options...]: starts nc-tf-ep-<name> on the volume nc-tf-ep-<name>, with the
+# start_nc <name> <admin user> [docker run options...]: starts $PREFIX<name> on the volume $PREFIX<name>, with the
 # database settings, the admin's email and the clouve-ops password. The options add the rest (NEXTCLOUD_ADMIN_PASSWORD).
 start_nc() {
   local name="$1" admin="$2"
@@ -193,6 +211,7 @@ start_nc() {
 wait_for_db_wait() {
   local c="$PREFIX$1" want="${2:-1}" i
   for ((i = 0; i < WAIT_SECONDS; i++)); do
+    # docker logs: read again until the line is there
     if [[ "$(docker logs "$c" 2>&1 | grep -cF "waiting for the database at $DB_HOST")" -ge "$want" ]]; then
       return 0
     fi
@@ -204,7 +223,8 @@ wait_for_db_wait() {
   return 1
 }
 
-# parked <name> [<count>]: waits for the database wait (the <count>th, as wait_for_db_wait) and records whether it came.
+# parked <name> [<count>]: waits for the database wait (the <count>th, as wait_for_db_wait) and records whether it came,
+# then checks the container's stdout.
 parked() {
   local rc
   wait_for_db_wait "$1" "${2:-1}"
@@ -218,21 +238,29 @@ parked() {
     docker logs --tail 15 "$PREFIX$1" 2>&1 | sed 's/^/       /'
     return 1
   fi
+  # The container's stdout is for Clouve's signal lines alone (installer/clouve-signal.sh, D503-570), and Nextcloud
+  # prints none yet: it holds only the tests' own marks, and the start's lines and Apache's logs are on stderr.
+  assert_eq "$1: only the signal writer holds the container's stdout (D503-570)" "" "$(stdout_check "$PREFIX$1")"
+  whole_log "$PREFIX$1"
+  # docker logs: its stdout alone, after whole_log's read
+  assert_eq "$1: and nothing reached it but the tests' marks" "" "$(docker logs "$PREFIX$1" 2>/dev/null | grep -v '^\[clouve-test\] ')"
 }
 
 # pid1_env <name>: the environment PID 1 was started with, one VAR=value per line. It holds the test's made-up
 # secrets, so it is only ever compared, never printed.
 pid1_env() { docker exec "$PREFIX$1" sh -c 'tr "\0" "\n" < /proc/1/environ' 2>/dev/null; }
 
-# child_env <name>: the environment of what PID 1 starts while it waits for the database: its `sleep 5` between two
-# tries. That process starts after every step before the wait, so it has what the official entrypoint would get.
+# child_env <name>: the environment of what the entrypoint (tini's child) starts while it waits for the database: its
+# `sleep 5` between two tries. That process starts after every step before the wait, so it has what the official
+# entrypoint would get.
 # shellcheck disable=SC2016  # the script is for the sh inside the container
 child_env() {
   docker exec "$PREFIX$1" sh -c '
     for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
       for p in /proc/[0-9]*; do
         [ "$(cat "$p/comm" 2>/dev/null)" = sleep ] || continue
-        [ "$(sed -n "s/^PPid:[[:space:]]*//p" "$p/status" 2>/dev/null)" = 1 ] || continue
+        pp="$(sed -n "s/^PPid:[[:space:]]*//p" "$p/status" 2>/dev/null)"
+        [ -n "$pp" ] && [ "$(sed -n "s/^PPid:[[:space:]]*//p" "/proc/$pp/status" 2>/dev/null)" = 1 ] || continue
         tr "\0" "\n" < "$p/environ" 2>/dev/null && exit 0
       done
       sleep 0.3
@@ -294,15 +322,18 @@ expect_valkey_env() {
   envr="$(proc_env "$1" runuser)"
   assert_eq "$1: start-valkey.sh and runuser, which start valkey-server, have NEXTCLOUD_DB_NAME (the read worked)" \
     "nextcloud nextcloud" "$(value_of "$envs" NEXTCLOUD_DB_NAME) $(value_of "$envr" NEXTCLOUD_DB_NAME)"
-  assert_eq "$1: but not CLOUVE_OPS_PASSWORD, so Valkey was started without it" "0 0" \
-    "$(count_of "$envs" CLOUVE_OPS_PASSWORD) $(count_of "$envr" CLOUVE_OPS_PASSWORD)"
+  local var
+  for var in CLOUVE_OPS_PASSWORD NEXTCLOUD_ADMIN_PASSWORD NEXTCLOUD_DB_PASSWORD MYSQL_PASSWORD; do
+    assert_eq "$1: but not $var, so Valkey was started without it" "0 0" \
+      "$(count_of "$envs" "$var") $(count_of "$envr" "$var")"
+  done
   if [[ "$2" == yes ]]; then want="1 1"; else want="0 0"; fi
   assert_eq "$1: MYSQL_HOST in their environment: $2" "$want" "$(count_of "$envs" MYSQL_HOST) $(count_of "$envr" MYSQL_HOST)"
 }
 
 # holders_of <name> <VAR>: which running processes have VAR in their environment, one per line and each once: "1" for
-# PID 1 and its own subshells (a fork shares the environment PID 1 started with, whatever PID 1 has unset since; their
-# command name is entrypoint.sh), and the command name for any other. It reads as root, which may read the environment
+# PID 1 (tini), the entrypoint and its own subshells (a fork shares the environment the entrypoint started with,
+# whatever it has unset since; their command name is entrypoint.sh), and the command name for any other. It reads as root, which may read the environment
 # of root's processes only (root in a container has no CAP_SYS_PTRACE). Processes started by docker exec get the
 # container's configured environment, which has VAR, so the ones this check starts (marked with NC_TEST_VAR) are left out.
 # shellcheck disable=SC2016  # the script is for the sh inside the container
@@ -328,7 +359,7 @@ expect_holders() {
     if [[ "$got" == "$3" ]]; then break; fi
     sleep 1
   done
-  assert_eq "$1: of root's processes, only PID 1 and its own subshells (the environment PID 1 started with) show $2" "$3" "$got"
+  assert_eq "$1: of root's processes, only tini and the entrypoint (the environment each started with) show $2" "$3" "$got"
 }
 
 # expect_sshd <name>: sshd listens on port 22 (it makes its host keys first, which takes a moment).
@@ -345,7 +376,7 @@ expect_sshd() {
 }
 
 # ssh_as_clouve_ops <name> <password> <command>: runs the command as clouve-ops over SSH to 127.0.0.1 inside
-# nc-tf-ep-<name> and prints what it prints, or nothing when the login fails. The image has ssh but not sshpass, so an
+# $PREFIX<name> and prints what it prints, or nothing when the login fails. The image has ssh but not sshpass, so an
 # askpass script hands ssh the password, which it reads from its environment.
 ssh_as_clouve_ops() {
   # shellcheck disable=SC2016  # the script is for the bash inside the container
@@ -372,7 +403,8 @@ note_exists() {
 # no_secret_in_logs <name>: none of the made-up secrets is in what the container printed.
 no_secret_in_logs() {
   local logs
-  logs="$(docker logs "$PREFIX$1" 2>&1)"
+  whole_log "$PREFIX$1"
+  logs="$DOCKER_LOG"
   assert_lacks "$1: the log holds no database password" "$logs" "$DB_PW"
   assert_lacks "$1: the log holds no admin password" "$logs" "$ADMIN_PW"
   assert_lacks "$1: the log holds no clouve-ops password" "$logs" "$OPS_PW"
@@ -388,11 +420,19 @@ if parked first; then
   assert_eq "first: /proc/1/environ has the decoded admin email" "o'brien@example.com" "$(value_of "$env1" NEXTCLOUD_ADMIN_EMAIL)"
   assert_eq "first: /proc/1/environ sets each of the two once" "1 1" \
     "$(count_of "$env1" NEXTCLOUD_ADMIN_USER) $(count_of "$env1" NEXTCLOUD_ADMIN_EMAIL)"
-  assert_eq "first: PID 1 is the entrypoint, with its argument" \
-    "/bin/bash /clouve/nextcloud/installer/entrypoint.sh apache2-foreground" \
+  assert_eq "first: PID 1 is tini, which runs the entrypoint with its argument" \
+    "/usr/bin/tini -- /clouve/nextcloud/installer/entrypoint.sh apache2-foreground" \
     "$(docker exec "${PREFIX}first" sh -c 'tr "\0" " " < /proc/1/cmdline' 2>/dev/null | sed 's/ $//')"
-  assert_eq "first: the first run logs the cleaned login once" "1" \
-    "$(docker logs "${PREFIX}first" 2>&1 | grep -cxF '[nextcloud] admin login: Jose_Garcia')"
+  whole_log "${PREFIX}first"
+  assert_eq "first: the cleaned login is logged once" "1" \
+    "$(grep -cxF '[nextcloud] admin login: Jose_Garcia' <<< "$DOCKER_LOG")"
+  assert_eq "first: /proc/1/environ has MYSQL_HOST, MYSQL_DATABASE and MYSQL_USER from NEXTCLOUD_DB_*, as 5.0.2's did" \
+    "$DB_HOST nextcloud nextcloud" \
+    "$(value_of "$env1" MYSQL_HOST) $(value_of "$env1" MYSQL_DATABASE) $(value_of "$env1" MYSQL_USER)"
+  if [[ "$(value_of "$env1" MYSQL_PASSWORD) $(value_of "$env1" NEXTCLOUD_ADMIN_PASSWORD)" == "$DB_PW $ADMIN_PW" ]]; then
+    same=yes; else same=no; fi
+  assert_eq "first: and MYSQL_PASSWORD (NEXTCLOUD_DB_PASSWORD) and the admin password, for the AI Assistant" yes "$same"
+  assert_eq "first: and no marker variable" "0" "$(count_of "$env1" CLV_NC_ENTRYPOINT_REEXEC)"
 
   envc="$(child_env first)"
   if [[ -n "$envc" ]]; then
@@ -400,20 +440,21 @@ if parked first; then
   else
     fail "first: the environment of what PID 1 starts in the wait can be read (its sleep)"
   fi
-  assert_eq "first: what PID 1 starts gets MYSQL_HOST, MYSQL_DATABASE and MYSQL_USER from NEXTCLOUD_DB_*" \
-    "$DB_HOST nextcloud nextcloud" \
-    "$(value_of "$envc" MYSQL_HOST) $(value_of "$envc" MYSQL_DATABASE) $(value_of "$envc" MYSQL_USER)"
-  if [[ "$(value_of "$envc" MYSQL_PASSWORD)" == "$DB_PW" ]]; then same=yes; else same=no; fi
-  assert_eq "first: and MYSQL_PASSWORD, which is NEXTCLOUD_DB_PASSWORD" yes "$same"
-  assert_eq "first: and the cleaned login" "Jose_Garcia" "$(value_of "$envc" NEXTCLOUD_ADMIN_USER)"
-  assert_eq "first: but not the second run's marker variable" "0" "$(count_of "$envc" CLV_NC_ENTRYPOINT_REEXEC)"
-  assert_eq "first: and not CLOUVE_OPS_PASSWORD, which leaves once the sshd kit has it" "0" "$(count_of "$envc" CLOUVE_OPS_PASSWORD)"
+  assert_eq "first: what the entrypoint starts gets no MYSQL_* (the first-install step gets them for its call)" "0 0 0 0" \
+    "$(count_of "$envc" MYSQL_HOST) $(count_of "$envc" MYSQL_DATABASE) $(count_of "$envc" MYSQL_USER) $(count_of "$envc" MYSQL_PASSWORD)"
+  assert_eq "first: and none of the passwords" "0 0 0" "$(count_of "$envc" NEXTCLOUD_ADMIN_PASSWORD) \
+$(count_of "$envc" NEXTCLOUD_DB_PASSWORD) $(count_of "$envc" CLOUVE_OPS_PASSWORD)"
+  assert_eq "first: but the cleaned login and NEXTCLOUD_DB_NAME" "Jose_Garcia nextcloud" \
+    "$(value_of "$envc" NEXTCLOUD_ADMIN_USER) $(value_of "$envc" NEXTCLOUD_DB_NAME)"
+  assert_eq "first: and no marker variable" "0" "$(count_of "$envc" CLV_NC_ENTRYPOINT_REEXEC)"
 
-  expect_valkey_env first yes
+  expect_valkey_env first no
   expect_sshd first
   assert_eq "first: clouve-ops logs in over SSH with the password" clouve-ops "$(ssh_as_clouve_ops first "$OPS_PW" 'id -un')"
   assert_eq "first: a wrong password is refused" '' "$(ssh_as_clouve_ops first "not-$OPS_PW" 'id -un')"
   expect_holders first CLOUVE_OPS_PASSWORD 1
+  expect_holders first NEXTCLOUD_ADMIN_PASSWORD 1
+  expect_holders first NEXTCLOUD_DB_PASSWORD 1
   no_secret_in_logs first
 fi
 
@@ -430,16 +471,21 @@ start_nc later 'Anne_O&apos;Brien' || fail "later: the container starts"
 if parked later; then
   env1="$(pid1_env later)"
   assert_eq "later: /proc/1/environ has the cleaned admin login" "Anne_O'Brien" "$(value_of "$env1" NEXTCLOUD_ADMIN_USER)"
-  assert_lacks "later: no complaint about the missing admin password" "$(docker logs "${PREFIX}later" 2>&1)" "NEXTCLOUD_ADMIN_PASSWORD is not set"
+  whole_log "${PREFIX}later"
+  assert_lacks "later: no complaint about the missing admin password" "$DOCKER_LOG" "NEXTCLOUD_ADMIN_PASSWORD is not set"
   envc="$(child_env later)"
   if [[ -n "$envc" ]]; then
     pass "later: the environment of what PID 1 starts in the wait can be read (its sleep)"
   else
     fail "later: the environment of what PID 1 starts in the wait can be read (its sleep)"
   fi
-  assert_eq "later: what PID 1 starts gets no MYSQL_* copies" "0 0 0 0" \
+  assert_eq "later: what the entrypoint starts gets no MYSQL_* copies" "0 0 0 0" \
     "$(count_of "$envc" MYSQL_HOST) $(count_of "$envc" MYSQL_DATABASE) $(count_of "$envc" MYSQL_USER) $(count_of "$envc" MYSQL_PASSWORD)"
   assert_eq "later: but it has NEXTCLOUD_DB_NAME" "nextcloud" "$(value_of "$envc" NEXTCLOUD_DB_NAME)"
+  assert_eq "later: and none of the passwords" "0 0" \
+    "$(count_of "$envc" NEXTCLOUD_DB_PASSWORD) $(count_of "$envc" CLOUVE_OPS_PASSWORD)"
+  assert_eq "later: /proc/1/environ has no MYSQL_* copies, as 5.0.2's had none on a later start" "0 0" \
+    "$(count_of "$env1" MYSQL_HOST) $(count_of "$env1" MYSQL_PASSWORD)"
   expect_valkey_env later no
   assert_eq "later: no restore marker, so no restore note in /run/clouve" no "$(note_exists later)"
   no_secret_in_logs later
@@ -463,7 +509,8 @@ else
 fi
 start_nc restore 'admin' || fail "restore: the container starts"
 if parked restore; then
-  assert_contains "restore: the log says that a restore was cut off" "$(docker logs "${PREFIX}restore" 2>&1)" \
+  whole_log "${PREFIX}restore"
+  assert_contains "restore: the log says that a restore was cut off" "$DOCKER_LOG" \
     "[nextcloud] WARNING: A restore was cut off: /var/www/html/data/clouve-backups/RESTORE-IN-PROGRESS is there."
   assert_eq "restore: www-data, which runs the hooks, can't see the marker itself" no \
     "$(docker exec -u www-data "${PREFIX}restore" sh -c 'if [ -e /var/www/html/data/clouve-backups/RESTORE-IN-PROGRESS ]; then echo yes; else echo no; fi' 2>&1)"
@@ -484,25 +531,16 @@ if parked restore; then
 fi
 
 # --- 4. a first start without the admin password -------------------------------------
+# The install gate checks the password after the database answers (D503-665: tests/install-gate.test.sh's no-password
+# case has the stop itself). Until then the start waits as any other does, and writes nothing on the volume.
 echo
 echo "A first start without NEXTCLOUD_ADMIN_PASSWORD (empty volume)"
-started=$SECONDS
-nopw_out="$(timeout 120 docker run --name "${PREFIX}nopw" --network none -v "${PREFIX}nopw:/var/www/html" \
-  -e "NEXTCLOUD_DB_HOST=$DB_HOST" -e NEXTCLOUD_DB_NAME=nextcloud -e NEXTCLOUD_DB_USER=nextcloud \
-  -e "NEXTCLOUD_DB_PASSWORD=$DB_PW" -e NEXTCLOUD_URL=http://localhost:8080 \
-  -e 'NEXTCLOUD_ADMIN_USER=José_García' -e 'NEXTCLOUD_ADMIN_EMAIL=o&apos;brien@example.com' \
-  -e "CLOUVE_OPS_PASSWORD=$OPS_PW" "$IMAGE" 2>&1)"
-nopw_rc=$?
-assert_eq "nopw: exit status 1" 1 "$nopw_rc"
-if [[ $((SECONDS - started)) -lt 60 ]]; then pass "nopw: it stops at once, not after the wait for the database"; else
-  fail "nopw: it stops at once, not after the wait for the database (took $((SECONDS - started)) s)"; fi
-assert_contains "nopw: it says why" "$nopw_out" "[nextcloud] ERROR: NEXTCLOUD_ADMIN_PASSWORD is not set, so the first install cannot run"
-assert_lacks "nopw: it never waits for the database" "$nopw_out" "waiting for the database"
-assert_lacks "nopw: it starts no Valkey" "$nopw_out" "Valkey answers"
-assert_lacks "nopw: no database password in what it printed" "$nopw_out" "$DB_PW"
-assert_lacks "nopw: no clouve-ops password in what it printed" "$nopw_out" "$OPS_PW"
-assert_eq "nopw: the volume is still empty, with no version.php" "" \
-  "$(docker run --rm --name "${PREFIX}nopw-ls" --network none -v "${PREFIX}nopw:/v" --entrypoint ls "$IMAGE" -A /v 2>&1)"
+start_nc nopw 'José_García' || fail "nopw: the container starts"
+if parked nopw; then
+  assert_eq "nopw: while it waits, the volume is still empty, with no version.php" "" \
+    "$(docker exec "${PREFIX}nopw" ls -A /var/www/html 2>&1)"
+  no_secret_in_logs nopw
+fi
 
 # --- 5. a first start on a new Kubernetes disk ------------------------------------------
 # A new disk (on GKE, a persistent disk's empty ext4) has a top folder of root's, mode 755, with lost+found in it, and
@@ -521,12 +559,16 @@ assert_eq "disk: sanity check: mounted at /var/www/html it is still root's, 755"
      "$IMAGE" -c '%U:%G %a' /var/www/html 2>&1)"
 start_nc disk admin -e "NEXTCLOUD_ADMIN_PASSWORD=$ADMIN_PW" || fail "disk: the container starts"
 if parked disk; then
+  # The claim comes after the install gate, so after the wait: the check runs it here, as the start does.
+  assert_eq "disk: until the gate has decided, the top folder stays as it is" "root:root 755" \
+    "$(docker exec "${PREFIX}disk" stat -c '%U:%G %a' /var/www/html 2>&1)"
+  disk_claim="$(docker exec "${PREFIX}disk" bash -c '. /clouve/nextcloud/installer/lib.sh && nc_claim_new_volume /var/www/html' 2>&1)"
   assert_eq "disk: the top folder is now www-data's, 1777, as in the image" "www-data:root 1777" \
     "$(docker exec "${PREFIX}disk" stat -c '%U:%G %a' /var/www/html 2>&1)"
   assert_eq "disk: what is in it stays as it was" "root:root 700" \
     "$(docker exec "${PREFIX}disk" stat -c '%U:%G %a' /var/www/html/lost+found 2>&1)"
-  assert_eq "disk: one line says so" 1 "$(docker logs "${PREFIX}disk" 2>&1 | grep -cxF \
-    "[nextcloud] /var/www/html was root's, as on a new disk, so it is now www-data's (1777, as in the image)")"
+  assert_eq "disk: one line says so" 1 "$(grep -cxF \
+    "[nextcloud] /var/www/html was root's, as on a new disk, so it is now www-data's (1777, as in the image)" <<< "$disk_claim")"
   # Step 8 comes after the wait, so the check runs it here, as step 8 does: nc_make_init_lock as root, which makes the
   # file as www-data. On UAT on 2026-10-26 it could not, and the official entrypoint's read-only open stopped the start.
   assert_eq "disk: www-data can now make the init lock there (step 8)" "www-data regular empty file" \
@@ -550,8 +592,59 @@ start_nc own admin || fail "own: the container starts"
 if parked own; then
   assert_eq "own: the folder is left as it is" "www-data:www-data 755" \
     "$(docker exec "${PREFIX}own" stat -c '%U:%G %a' /var/www/html 2>&1)"
-  assert_lacks "own: and nothing about it is logged" "$(docker logs "${PREFIX}own" 2>&1)" "was root's"
+  whole_log "${PREFIX}own"
+  assert_lacks "own: and nothing about it is logged" "$DOCKER_LOG" "was root's"
 fi
+
+# --- 7. the official entrypoint's upgrade copy (14.1 n1) ---------------------------------------
+# On a version upgrade the official entrypoint runs rsync as root into /var/www/html, a tree of www-data's, and www-data
+# can bring an upgrade about by editing version.php. RD-KIT5's race: root rsyncs a tree of 3000 files into www-data's
+# tree, with the options the image's /entrypoint.sh gives rsync, six times, while a www-data loop swaps a destination
+# folder for a link to a root-only folder every 20 ms. Two runs. Nothing may be written into or removed from the
+# root-only folder through the link.
+echo
+echo "The official entrypoint's upgrade copy against a www-data loop that swaps a folder for a link (two runs)"
+for run in 1 2; do
+  # shellcheck disable=SC2016  # the script is for the bash inside the container
+  race="$(docker run --rm --name "${PREFIX}rsync-$run" --network none -u 0 --entrypoint bash "$IMAGE" -c '
+    set -u
+    opts="$(sed -n "s/^ *rsync_options=\"\(-[^\"]*\)\"$/\1/p" /entrypoint.sh | head -n 1)"
+    [ -n "$opts" ] || { echo "no rsync options in /entrypoint.sh"; exit 1; }
+    user=www-data group=www-data
+    eval "opts=\"$opts\""
+    rm -rf /src /dst /rootonly; mkdir -p /src/a/d /dst/a /rootonly
+    for i in $(seq 1 3000); do echo "x$i" > /src/a/d/f$i.sh; done
+    echo keep > /rootonly/victim.conf; chmod 700 /rootonly
+    chown -R www-data:www-data /dst; chmod 1777 /dst
+    su -s /bin/sh www-data -c "mkdir -p /dst/a/d; end=\$(( \$(date +%s) + 20 )); while [ \$(date +%s) -lt \$end ]; do mv -T /dst/a/d /dst/a/d.real 2>/dev/null; ln -sfn /rootonly /dst/a/d 2>/dev/null; sleep 0.02; rm -f /dst/a/d 2>/dev/null; mv -T /dst/a/d.real /dst/a/d 2>/dev/null || mkdir -p /dst/a/d; done" &
+    sw=$!
+    until [ -e /dst/a/d ] || [ -L /dst/a/d ]; do sleep 0.05; done
+    # shellcheck disable=SC2086  # the options are words, as upstream gives them
+    for n in 1 2 3 4 5 6; do rsync $opts --delete /src/ /dst/ >/dev/null 2>&1; done
+    wait "$sw"
+    echo "entries=$(ls -A /rootonly | wc -l) victim=$(cat /rootonly/victim.conf 2>/dev/null) owner=$(stat -c %U:%a /rootonly)"' 2>&1)"
+  assert_eq "rsync run $run: the root-only folder holds only its own file, unchanged" \
+    "entries=1 victim=keep owner=root:700" "$race"
+done
+# A link that www-data left at a folder's place before the copy: upstream's options replace it with a real folder and
+# copy into that. -K would keep the link and treat it as the folder (this rsync then refuses the writes through it, so
+# the copy stays incomplete; an rsync without that refusal would write into the root-only folder).
+# shellcheck disable=SC2016  # the script is for the bash inside the container
+standing="$(docker run --rm --name "${PREFIX}rsync-standing" --network none -u 0 --entrypoint bash "$IMAGE" -c '
+  set -u
+  opts="$(sed -n "s/^ *rsync_options=\"\(-[^\"]*\)\"$/\1/p" /entrypoint.sh | head -n 1)"
+  [ -n "$opts" ] || { echo "no rsync options in /entrypoint.sh"; exit 1; }
+  user=www-data group=www-data
+  eval "opts=\"$opts\""
+  rm -rf /src /dst /rootonly; mkdir -p /src/a/d /dst/a /rootonly
+  echo new > /src/a/d/f.sh; echo keep > /rootonly/victim.conf; chmod 700 /rootonly
+  chown -R www-data:www-data /dst
+  su -s /bin/sh www-data -c "ln -s /rootonly /dst/a/d"
+  # shellcheck disable=SC2086  # the options are words, as upstream gives them
+  rsync $opts --delete /src/ /dst/ >/dev/null 2>&1
+  echo "rootonly=$(ls -A /rootonly | xargs) d=$(stat -c %F /dst/a/d) f=$(cat /dst/a/d/f.sh 2>/dev/null)"' 2>&1)"
+assert_eq "a link standing at a folder's place before the copy is replaced by a folder with the image's file, and the root-only folder is unchanged" \
+  "rootonly=victim.conf d=directory f=new" "$standing"
 
 echo
 if [[ "$FAILED" -eq 0 ]]; then

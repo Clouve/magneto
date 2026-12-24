@@ -18,7 +18,7 @@
 # MySQL starts, and they have no network (--network none).
 #
 # The images are the ones ./build.sh moodle tagged on this machine, at TAG
-# (default latest). Every container the test starts is named moodle-ssh-keys-t-*,
+# (default latest). Every container the test starts is named moodle-ssh-keys-t-<pid>-*,
 # and the test removes them when it exits. Needs Docker.
 #
 # Usage: bash tests/moodle-ssh-host-keys.test.sh [--tag TAG]
@@ -26,7 +26,7 @@
 
 set -uo pipefail
 
-PREFIX="moodle-ssh-keys-t-"
+PREFIX="moodle-ssh-keys-t-$$-"
 WAIT_SECONDS=60
 TAG=latest
 while [ $# -gt 0 ]; do
@@ -56,7 +56,7 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   exit 2
 fi
 
-# Removes the containers named moodle-ssh-keys-t-*, nothing else.
+# Removes the containers named moodle-ssh-keys-t-<pid>-*, nothing else.
 remove_test_containers() {
   local name
   while IFS= read -r name; do
@@ -70,11 +70,15 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 remove_test_containers    # leftovers of a run that was killed
 
-# start_sshd <container> <image> <script>: a container whose only process is the image's clouve-ops sshd.
+# start_sshd <container> <image> <script>: a container whose only process is the image's clouve-ops sshd. The script
+# gets the password both ways, as in ssh-host-keys.test.sh: Moodle's from 5.0.3 reads it on its stdin (the entrypoint
+# takes it out of the environment first), Moodle MySQL's reads CLOUVE_OPS_PASSWORD, so a small sh feeds the variable's
+# value to the script's stdin.
 start_sshd() {
+  # shellcheck disable=SC2016  # the script is for the sh in the container
   docker run -d --pull=never --name "$1" --network none \
     -e "CLOUVE_OPS_PASSWORD=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')" \
-    --entrypoint "$3" "$2" >/dev/null
+    --entrypoint sh "$2" -c 'printf "%s\n" "$CLOUVE_OPS_PASSWORD" | "$1"' sh "$3" >/dev/null
 }
 
 # fingerprints <container>: the SHA256 fingerprint of each host key, one per line, once sshd listens on port 22.

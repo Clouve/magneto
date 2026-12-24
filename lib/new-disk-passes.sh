@@ -10,6 +10,7 @@
 # and needs git and python3 (its standard library only).
 #
 #   nd_cache_base                     the base folder of magneto's test caches
+#   nd_lock_dir                       the folder of the tests' machine-local locks (made, mode 700, when missing)
 #   nd_pass_dir                       the folder of the records
 #   nd_source_hash APP_DIR            the hash of the app's source (status 1 outside a git work tree)
 #   nd_record_pass APP HASH SETTLE [IMAGE..]  records a pass for APP at that source, its settle and its images
@@ -32,6 +33,27 @@ nd_cache_base() {
     else
         printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}"
     fi
+}
+
+# nd_lock_dir: where magneto's tests keep the locks that make their runs on one machine take turns. The same chain for
+# locks: $CLOUVE_LOCAL/locks when CLOUVE_LOCAL is set; else devenv/.local/locks when a devenv checkout sits beside this
+# clone (Clouve's machine-local locks go there, never in /tmp); else $XDG_RUNTIME_DIR, or /tmp, for developers who have
+# only this repository. It makes a missing locks folder with mode 700. It prints the folder either way, and returns 1
+# when the folder isn't there and can't be made.
+nd_lock_dir() {
+    local dir
+    if [ -n "${CLOUVE_LOCAL:-}" ]; then
+        dir="$CLOUVE_LOCAL/locks"
+    elif [ -d "$_ND_CLONE/../devenv/.local" ]; then
+        # A folder it can't enter keeps its own name, so the mkdir below fails on it: never /locks
+        dir="$(cd "$_ND_CLONE/../devenv/.local" 2> /dev/null && pwd)" || dir="$_ND_CLONE/../devenv/.local"
+        dir="$dir/locks"
+    else
+        printf '%s\n' "${XDG_RUNTIME_DIR:-/tmp}"
+        return 0
+    fi
+    printf '%s\n' "$dir"
+    [ -d "$dir" ] || (umask 077 && mkdir -p "$dir") 2> /dev/null
 }
 
 # nd_pass_dir: the folder that holds one record per app.

@@ -29,7 +29,8 @@
 # release timestamp and the marker go through safe_write; both -gt operands are
 # checked to be 1 to 18 digits; stamp.sh checks a folder with /bin/pwd -P (the
 # kernel's answer), not bash's builtin pwd; stamp_folders runs before the first
-# use of clouve/installed/.
+# use of clouve/installed/ but a read through stamp_read (the gate's stop reads
+# the stamp before it, and changes nothing).
 #
 # Docker cases: the Moodle image installs a site on new-disk volumes with no
 # network (the app shares the database's network namespace, nothing published),
@@ -59,6 +60,10 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# docker_log_caught_up, docker_log_lines and docker_log_after: a log read once Docker has copied everything the
+# container printed so far (D503-146)
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 INSTALLER="$REPO/apps/moodle/image/installer"
 ENTRYPOINT="$INSTALLER/entrypoint.sh"
@@ -96,6 +101,14 @@ assert_eq() { if [[ "$2" == "$3" ]]; then pass "$1"; else
   fail "$1"; printf '       expected: %q\n       actual:   %q\n' "$2" "$3"; fi; }
 # check LABEL COMMAND...: passes when the command succeeds.
 check() { local label="$1"; shift; if "$@"; then pass "$label"; else fail "$label"; fi; }
+
+# The check for pipes into a grep that stops early (tests/lib/early-grep.sh says why; D503-146).
+# shellcheck source=lib/early-grep.sh
+. "$SCRIPT_DIR/lib/early-grep.sh"
+# apache_ready: when Apache serves (PID 1 up to 5.0.2, tini's apache2 child from 5.0.3), and APACHE_PID
+# shellcheck source=lib/apache-ready.sh
+. "$SCRIPT_DIR/lib/apache-ready.sh"
+early_grep_check pass fail "$SCRIPT_DIR/moodle-version-stamp.test.sh" || fail "tests/lib/early-grep.sh is there and runs"
 
 WORK="$(mktemp -d)"
 WORK="$(cd -P "$WORK" && pwd)"   # stamp_read and safe_write refuse a folder reached through a link
@@ -499,13 +512,16 @@ check "the release timestamp is written with safe_write" \
 check "the Gibbon integration's marker is written with safe_write" \
   grep -qE '^[[:space:]]*safe_write "\$INSTALLED_VERSIONS_PATH/\.gibbon-integration-setup" "\$TIMESTAMP"$' "$ENTRYPOINT"
 folders_line="$(grep -n -m 1 -E '^stamp_folders "\$MOODLE_INSTALL_PATH"$' "$ENTRYPOINT" | cut -d: -f1)"
-first_use="$(printf '%s\n' "$code" | grep -n -E '\$\{?INSTALLED_VERSION(S_PATH|_STAMP)' | grep -v -E ':[[:space:]]*export ' |
-  head -n 1 | cut -d: -f1)"
+# stamp_read is the one use allowed before stamp_folders: it reads only a regular file, in a folder with no link on
+# the way (in_folder), at most 20 bytes, digits only, and writes nothing. The install gate's stop reads the stamp
+# there, before stamp_folders, because a stop changes nothing on the site, links included.
+first_use="$(printf '%s\n' "$code" | sed -E 's/"\$\(stamp_read "\$INSTALLED_VERSION_STAMP"\)"/STAMP_READ/g' |
+  grep -n -E '\$\{?INSTALLED_VERSION(S_PATH|_STAMP)' | grep -v -E ':[[:space:]]*export ' | head -n 1 | cut -d: -f1)"
 check "both -gt operands are checked to be 1 to 18 digits first" grep -qF \
   '"$IMAGE_VERSION" =~ ^[0-9]{1,18}$ && "$INSTALLED_VERSION" =~ ^[0-9]{1,18}$ ]]' "$ENTRYPOINT"
 check "stamp.sh's folder check asks the kernel (/bin/pwd -P), not bash's builtin pwd" eval \
-  'grep -qF "\$(/bin/pwd -P" "$STAMP_LIB" && ! grep -E "^[^#]*[^/]pwd -P" "$STAMP_LIB" | grep -q .'
-check "stamp_folders runs before the first use of clouve/installed/" \
+  'grep -qF "\$(/bin/pwd -P" "$STAMP_LIB" && ! grep -qE "^[^#]*[^/]pwd -P" "$STAMP_LIB"'
+check "stamp_folders runs before the first use of clouve/installed/ (a read through stamp_read aside)" \
   test -n "$folders_line" -a -n "$first_use" -a "${folders_line:-0}" -lt "${first_use:-0}"
 
 # ----------------------------------------------------------------------------
@@ -543,13 +559,15 @@ APP_ENV=(-e DB_HOST=127.0.0.1 -e DB_NAME=moodle -e DB_USER=moodle -e DB_PASSWORD
   -e MOODLE_USERNAME=admin -e MOODLE_PASSWORD=Sample-Admin-1 -e CLOUVE_OPS_PASSWORD="$OPS_PW")
 
 # log_since SKIP: the app container's log after its first SKIP lines.
+# docker logs: its loop reads again until the line is there
 log_since() { docker logs "$APP" 2>&1 | tail -n +"$(($1 + 1))"; }
-# wait_started SKIP SECONDS: waits until the log after SKIP lines says DONE! and Apache (PID 1) answers; status 1 if the
+# wait_started SKIP SECONDS: waits until the log after SKIP lines says DONE! and Apache serves
+# (tests/lib/apache-ready.sh) and answers; status 1 if the
 # container stops or the time runs out.
 wait_started() {
   local end=$((SECONDS + $2))
   while (( SECONDS < end )); do
-    if grep -qx 'DONE!' <<< "$(log_since "$1")" && [ "$(docker exec "$APP" cat /proc/1/comm 2>/dev/null)" = apache2 ] &&
+    if grep -qx 'DONE!' <<< "$(log_since "$1")" && apache_ready "$APP" &&
        docker exec "$APP" curl -s -o /dev/null http://localhost/ 2>/dev/null; then
       return 0
     fi
@@ -562,7 +580,7 @@ wait_started() {
 # before the restart, so the checks can read only this start's log.
 restart_app() {
   local skip
-  skip="$(docker logs "$APP" 2>&1 | wc -l)"
+  skip="$(docker_log_lines "$APP")"
   docker restart -t 30 "$APP" >/dev/null || return 1
   if ! wait_started "$skip" 600; then
     log_since "$skip" | tail -n 20 | sed 's/^/       | /' >&2
@@ -592,7 +610,9 @@ in_app_listing() {
 # ran, and GET / answers 200.
 after_restart() {
   assert_eq "$1: the stamp holds the code's \$version" "regular $CODE_VERSION" "$(state "$STAMP")"
-  if grep -q 'UPGRADING Moodle' <<< "$(log_since "$2")"; then fail "$1: no upgrade ran"; else pass "$1: no upgrade ran"; fi
+  local log
+  log="$(docker_log_after "$APP" "$2")" || fail "$1: the start's log is read whole before it's searched"
+  if grep -q 'UPGRADING Moodle' <<< "$log"; then fail "$1: no upgrade ran"; else pass "$1: no upgrade ran"; fi
   assert_get_root "$1: GET / answers 200"
 }
 
@@ -605,7 +625,7 @@ docker run -d --pull=never --name "$DB" --network none "${DB_ENV[@]}" -v "$RUN-d
 docker run -d --pull=never --name "$APP" --network "container:$DB" "${APP_ENV[@]}" \
   -v "$RUN-moodle_data:$SITE" -v "$RUN-moodledata:/var/moodledata" "${IMAGE[moodle]}" >/dev/null || exit 2
 if ! wait_started 0 900; then
-  docker logs "$APP" 2>&1 | tail -n 20 | sed 's/^/       | /'
+  docker logs --tail 20 "$APP" 2>&1 | sed 's/^/       | /'
   fail "the site installs and Apache answers"
   exit 1
 fi
@@ -622,7 +642,7 @@ assert_eq "www-data can write the stamp" 'regular a[$(touch /tmp/pwned)]' "$(sta
 if ! skip="$(restart_app)"; then
   fail "the site starts again with a command in the stamp"
 else
-  log="$(log_since "$skip")"
+  log="$(docker_log_after "$APP" "$skip")" || fail "the container's log is read whole before it's searched"
   if docker exec "$APP" test -e /tmp/pwned; then fail "the command in the stamp did not run (/tmp/pwned exists)"; else
     pass "the command in the stamp did not run (no /tmp/pwned)"; fi
   check "the log names the stamp" grep -qF "$STAMP" <<< "$log"
@@ -638,7 +658,8 @@ assert_eq "www-data can make the stamp a link" "link" "$(state "$STAMP")"
 if ! skip="$(restart_app)"; then
   fail "the site starts again with the stamp a link to /proc/self/environ"
 else
-  if grep -qF -- "$OPS_PW" <<< "$(docker logs "$APP" 2>&1)"; then fail "the log holds no CLOUVE_OPS_PASSWORD value"
+  whole="$(docker_log_after "$APP" 0)" || fail "the container's log is read whole before it's searched"
+  if grep -qF -- "$OPS_PW" <<< "$whole"; then fail "the log holds no CLOUVE_OPS_PASSWORD value"
   else pass "the log holds no CLOUVE_OPS_PASSWORD value"; fi
   after_restart "a linked stamp" "$skip"
 fi
@@ -653,7 +674,7 @@ if ! skip="$(restart_app)"; then
 else
   assert_eq "a linked clouve/installed: nothing in the link's target changed" "$before" "$(in_app_listing /tmp/s1-installed)"
   assert_eq "a linked clouve/installed: a real folder again" "folder" "$(state "$SITE/clouve/installed")"
-  check "a linked clouve/installed: the log names the folder" grep -qF "$SITE/clouve/installed is a link" <<< "$(log_since "$skip")"
+  check "a linked clouve/installed: the log names the folder" grep -qF "$SITE/clouve/installed is a link" <<< "$(docker_log_after "$APP" "$skip")"
   after_restart "a linked clouve/installed" "$skip"
 fi
 
@@ -669,7 +690,7 @@ else
   assert_eq "a linked clouve: nothing in the link's target changed" "$before" "$(in_app_listing /tmp/s1-clouve)"
   assert_eq "a linked clouve: a real folder again" "folder folder" \
     "$(state "$SITE/clouve") $(state "$SITE/clouve/installed")"
-  check "a linked clouve: the log names the folder" grep -qF "$SITE/clouve is a link" <<< "$(log_since "$skip")"
+  check "a linked clouve: the log names the folder" grep -qF "$SITE/clouve is a link" <<< "$(docker_log_after "$APP" "$skip")"
   after_restart "a linked clouve" "$skip"
 fi
 
@@ -679,7 +700,7 @@ RELEASE_FILE="$SITE/clouve/installed/$(docker exec "$APP" printenv MOODLE_RELEAS
 if ! skip="$(restart_app)"; then
   fail "the site starts again with an older stamp"
 else
-  check "an older stamp: the upgrade runs, as before" grep -qF "UPGRADING Moodle $OLDER -> $CODE_VERSION" <<< "$(log_since "$skip")"
+  check "an older stamp: the upgrade runs, as before" grep -qF "UPGRADING Moodle $OLDER -> $CODE_VERSION" <<< "$(docker_log_after "$APP" "$skip")"
   assert_eq "an older stamp: the upgrade records the code's \$version" "regular $CODE_VERSION" "$(state "$STAMP")"
   check "an older stamp: the release's timestamp is a regular file" grep -qE '^regular [0-9]{4}(-[0-9]{2}){5}$' \
     <<< "$(state "$RELEASE_FILE")"

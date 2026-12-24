@@ -1,7 +1,8 @@
 #!/bin/bash
 # Builds and pushes images to the registry of this machine's local rig, in its e2eorg project: RIG_REGISTRY_HOST
 # from devenv's `devenv/rig --env` (r0.clv.zone on rig 0, r1.clv.zone on rig 1; docs
-# architecture/multi-rig.md). A machine that isn't a rig builds nothing.
+# architecture/multi-rig.md). A machine that isn't a rig builds nothing. e2eorg isn't Clouve's own project, so
+# build.sh sets the label io.clouve.signal=0 on what it pushes there.
 # NOT for local development — use build.sh directly for local builds.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RIG_CMD="$SCRIPT_DIR/../devenv/rig"

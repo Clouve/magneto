@@ -47,6 +47,9 @@
 # held to both rules like any other host.
 # build-e2e.sh pushes to the e2eorg project on the machine's own rig and builds
 # nothing on a machine that isn't a rig or has no devenv beside it.
+# A push to a project that isn't Clouve's own sets the label io.clouve.signal=0
+# on every image it builds (D503-1272); a push to Clouve's own projects or to
+# gcr.io, and a local build, set no label.
 #
 # Runs copies of build.sh and the four wrappers against three fake apps in a
 # temporary directory, with `docker` stubbed on PATH. Every docker call is
@@ -58,6 +61,7 @@
 # ============================================================================
 
 set -uo pipefail
+umask 022   # build.sh refuses the fake apps when a stricter one made them (D504-88)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${1:-$SCRIPT_DIR/..}"
@@ -534,6 +538,45 @@ assert_contains "... it looked rig 0's image up" "$CALLS_TXT" "imagetools inspec
 PUSH_NEEDS_DATED_TAG=1 refused_existing "PUSH_NEEDS_DATED_TAG=1 build-e2e.sh alpha --push --tag 2026.10.12" \
   build-e2e.sh alpha --push --tag 2026.10.12
 unset EXISTING
+
+echo "Clouve's own image label: 0 on a push to a project that isn't Clouve's own, untouched everywhere else (D503-1272)"
+# labels N WANT LABEL: the last run exited 0 and made N builds, WANT of them with the label at 0, and no other --label.
+labels() {
+  local builds
+  builds="$(grep -F -- "docker buildx build" <<< "$CALLS_TXT")"
+  assert_eq "$3: exits 0" 0 "$RC"
+  assert_eq "$3: $1 build(s)" "$1" "$(grep -c . <<< "$builds")"
+  assert_eq "$3: $2 with the label at 0" "$2" "$(grep -cF -- " --label io.clouve.signal=0 " <<< "$builds")"
+  assert_eq "$3: no other label" "$2" "$(grep -oF -- "--label" <<< "$builds" | grep -c .)"
+}
+T=2026.11.15
+run build-e2e.sh gamma --push
+labels 2 2 "build-e2e.sh gamma --push (an app and its db image)"
+assert_contains "... and says so" "$OUT_TXT" "io.clouve.signal=0: r0.clv.zone/e2eorg isn't one of Clouve's own projects"
+FAKE_RIG_REGISTRY="$R1" run build.sh gamma --push
+labels 2 2 "build.sh gamma --push with no REGISTRY, rig 1's machine"
+run build.sh --all --push
+labels 4 4 "build.sh --all --push with no REGISTRY"
+for reg in "$PROD_HOST/acme12" "$UAT_HOST/clouveinc80" "$UAT_HOST/clouveinc8x" "$UAT_HOST/acme/clouveinc8" \
+    clouveinc8 clouveinc8/x gcr.io.example/clouve-e2e xgcr.io/clouve-e2e; do
+  REGISTRY="$reg" run build.sh gamma --push --tag "$T"
+  labels 2 2 "REGISTRY=$reg"
+done
+for w in build-dev.sh build-uat.sh build-prod.sh; do
+  run "$w" gamma --push --tag "$T" --skip-new-disk-check
+  labels 2 0 "$w gamma --push (Clouve's own project)"
+  assert_lacks "... and says nothing about the label" "$OUT_TXT" "io.clouve.signal"
+done
+for reg in r0.clv.zone/clouveinc r0.clv.zone/clouveinc4 registry.clouve.com/clouveinc327 "https://$UAT_HOST:443/clouveinc8/" \
+    gcr.io/clouve-e2e GCR.IO/clouve-e2e us.gcr.io/clouve-e2e; do
+  REGISTRY="$reg" run build.sh gamma --push --tag "$T"
+  labels 2 0 "REGISTRY=$reg"
+done
+run build.sh gamma
+labels 2 0 "build.sh gamma (local, tagged r0.clv.zone/e2eorg)"
+run build-e2e.sh gamma
+labels 2 0 "build-e2e.sh gamma (local)"
+assert_lacks "... and says nothing about the label" "$OUT_TXT" "io.clouve.signal"
 
 echo ""
 if [[ "$FAILED" -eq 0 ]]; then

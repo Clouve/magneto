@@ -7,6 +7,15 @@
 # where sh is dash, so the script has to stay POSIX. It runs as root. Exit 0 means healthy and 1
 # means not. The checks, in order:
 #
+#   0. The install gate (installer/install-gate.sh), from its record in /var/www/html/.clouve-state, which counts only
+#      as a folder of root's with mode 700 (not a link), where www-data can write nothing:
+#      - a stop's note there (needs-attention, a plain file): healthy. The start stopped on purpose and waits for Clouve
+#        support with the stand-in's stopped page on port 80, sshd up and no Apache; a restart can't help, and a pod
+#        that is not Ready has no address, so neither support's checks nor the AI Assistant could reach it (design-kit
+#        14.2 "Stop and wait", d6 m3).
+#      - installing there and no installed: healthy. A first install or its redo runs, with the stand-in's set-up page
+#        for visitors; the redo first waits up to 180 s for the cut install's statements, and the set-up's own limit,
+#        not the probe, ends a set-up that hangs (D503-381; RD-KIT6 n2).
 #   1. A restore that was cut off: it is healthy whatever else is true. The AI Assistant's restore
 #      marker says so, when it passes the test of nc_marker_trusted in lib.sh (a plain file of
 #      root's, in a folder of root's that nobody else can write to). The root entrypoint's note in
@@ -36,13 +45,14 @@
 # the 15 s the manifest allows. When it says no, it says why on stderr, and kubelet shows that text
 # in the probe-failed event.
 #
-# NC_HEALTH_LOCK, NC_HEALTH_SOCK, NC_HEALTH_URL and NC_HEALTH_MARKER move the things it looks at.
+# NC_HEALTH_LOCK, NC_HEALTH_SOCK, NC_HEALTH_URL, NC_HEALTH_MARKER and NC_HEALTH_STATE move the things it looks at.
 # They are for tests/nextcloud-image.test.sh; nothing sets them in a deployment.
 
 lock=${NC_HEALTH_LOCK:-/var/www/html/nextcloud-init-sync.lock}
 sock=${NC_HEALTH_SOCK:-/run/clouve/valkey/valkey.sock}
 url=${NC_HEALTH_URL:-http://127.0.0.1/status.php}
 marker=${NC_HEALTH_MARKER:-/var/www/html/data/clouve-backups/RESTORE-IN-PROGRESS}
+state=${NC_HEALTH_STATE:-/var/www/html/.clouve-state}
 
 # marker_trusted FILE: succeeds when FILE is a plain file of root's (not a symlink) in a folder of root's (not a
 # symlink) that its group and others can't write to, as nc_marker_trusted in lib.sh.
@@ -56,6 +66,20 @@ marker_trusted() {
     esac
     [ $((0$mode & 022)) -eq 0 ]
 }
+
+# state_file NAME: succeeds when NAME is a plain file (not a symlink) in the gate's record, a folder of root's with mode
+# 700 (not a symlink).
+state_file() {
+    [ -d "$state" ] && [ ! -L "$state" ] && [ "$(stat -c %u:%a -- "$state" 2>/dev/null)" = 0:700 ] || return 1
+    [ -f "$state/$1" ] && [ ! -L "$state/$1" ]
+}
+
+if state_file needs-attention; then
+    exit 0
+fi
+if state_file installing && ! state_file installed; then
+    exit 0
+fi
 
 if marker_trusted "$marker"; then
     exit 0

@@ -1,0 +1,198 @@
+--- a/public/legacy/Api/V8/Service/ModuleService.php
++++ b/public/legacy/Api/V8/Service/ModuleService.php
+@@ -28,6 +28,12 @@
+ class ModuleService
+ {
+     /**
++     * Clouve: the user the Customer Kit's LimeSurvey link signs in as (link-setup.php makes it with this id). Through
++     * the V8 API it creates leads and cases, and reads, changes and deletes nothing.
++     */
++    private const CLOUVE_LINK_USER_ID = 'b4f0377e-0396-41c7-85ad-83a6a9ce37a8';
++
++    /**
+      * @var BeanManager
+      */
+     protected $beanManager;
+@@ -73,6 +79,7 @@
+      */
+     public function getRecord(GetModuleParams $params, $path)
+     {
++        $this->assertNotLinkUser();
+         $fields = $params->getFields();
+         $bean = $this->beanManager->getBeanSafe(
+             $params->getModuleName(),
+@@ -104,6 +111,7 @@
+      */
+     public function getRecords(GetModulesParams $params, Request $request)
+     {
++        $this->assertNotLinkUser();
+         $beanResult = [];
+         global $db, $current_user;
+         // this whole method should split into separated classes later
+@@ -123,6 +131,10 @@
+         if (!$bean->ACLAccess('view')) {
+             throw new AccessDeniedException();
+         }
++        // Clouve: a list needs the list right too.
++        if (!$bean->ACLAccess('list')) {
++            throw new AccessDeniedException();
++        }
+ 
+         if ($module === 'Users' && !$current_user->isAdmin()) {
+             $selfClause = $bean->table_name . '.id = ' . $db->quoted($current_user->id);
+@@ -134,9 +146,16 @@
+             $where = $where !== '' ? "($where) AND $visibleClause" : $visibleClause;
+         }
+ 
++        // Clouve: the count and the email filter's query get the access clause that the list query adds.
++        $accessWhere = $bean->buildAccessWhere('list');
++        $accessFilteredWhere = $where;
++        if ($accessWhere !== '') {
++            $accessFilteredWhere = $where !== '' ? "($where) AND ($accessWhere)" : "($accessWhere)";
++        }
++
+         // negative numbers are validated in params
+         $offset = $number !== 0 ? ($number - 1) * $size : $number;
+-        $realRowCount = $this->beanManager->countRecords($module, $where);
++        $realRowCount = $this->beanManager->countRecords($module, $accessFilteredWhere);
+         $limit = $size === BeanManager::DEFAULT_ALL_RECORDS ? BeanManager::DEFAULT_LIMIT : $size;
+         $deleted = $params->getDeleted();
+ 
+@@ -165,7 +184,7 @@
+                 . $selectedModule . ' ON ' . $selectedModule
+                 . '.id = email_addr_bean_rel.bean_id ';
+             $modifiedWhere = str_replace($selectedModule.'.email1',
+-                'email_addresses.email_address', $where);
++                'email_addresses.email_address', $accessFilteredWhere);
+             $where = $modifiedWhere;
+ 
+             // Sets and adds deleted to the query
+@@ -265,6 +284,7 @@
+         $id = $params->getData()->getId();
+         $attributes = $params->getData()->getAttributes();
+ 
++        $this->assertLinkUserCreates($module);
+         $this->assertAdmin($module);
+ 
+         if ($id !== null && $this->beanManager->getBean($module, $id, [], false) instanceof SugarBean) {
+@@ -441,6 +461,7 @@
+      */
+     public function updateRecord(UpdateModuleParams $params, Request $request)
+     {
++        $this->assertNotLinkUser();
+         $module = $params->getData()->getType();
+         $id = $params->getData()->getId();
+         $attributes = $params->getData()->getAttributes();
+@@ -540,6 +561,7 @@
+      */
+     public function deleteRecord(DeleteModuleParams $params)
+     {
++        $this->assertNotLinkUser();
+         $this->assertAdmin($params->getModuleName());
+ 
+         $bean = $this->beanManager->getBeanSafe(
+@@ -608,6 +630,36 @@
+             throw new AccessDeniedException();
+         }
+     }
++
++    /**
++     * Clouve: refuses the LimeSurvey link's user, which reads, changes and deletes nothing.
++     *
++     * @throws AccessDeniedException
++     */
++    private function assertNotLinkUser(): void
++    {
++        global $current_user;
++
++        if (isset($current_user->id) && $current_user->id === self::CLOUVE_LINK_USER_ID) {
++            throw new AccessDeniedException();
++        }
++    }
++
++    /**
++     * Clouve: the LimeSurvey link's user creates leads and cases, and nothing else.
++     *
++     * @param string $module
++     * @throws AccessDeniedException
++     */
++    private function assertLinkUserCreates(string $module): void
++    {
++        global $current_user;
++
++        if (isset($current_user->id) && $current_user->id === self::CLOUVE_LINK_USER_ID
++            && !in_array($module, ['Leads', 'Cases'], true)) {
++            throw new AccessDeniedException();
++        }
++    }
+ 
+     /**
+      * @param string $module
+--- a/public/legacy/Api/V8/Service/RelationshipService.php
++++ b/public/legacy/Api/V8/Service/RelationshipService.php
+@@ -44,6 +44,12 @@
+     protected $moduleAccessChecker;
+ 
+     /**
++     * Clouve: the user the Customer Kit's LimeSurvey link signs in as (link-setup.php makes it with this id). It reads,
++     * makes and removes no relationship through the V8 API.
++     */
++    private const CLOUVE_LINK_USER_ID = 'b4f0377e-0396-41c7-85ad-83a6a9ce37a8';
++
++    /**
+      * @param BeanManager $beanManager
+      * @param AttributeObjectHelper $attributeHelper
+      * @param PaginationObjectHelper $paginationHelper
+@@ -68,6 +74,7 @@
+      */
+     public function getRelationship(GetRelationshipParams $params, Request $request)
+     {
++        $this->assertNotLinkUser();
+         $response = new DocumentResponse();
+         $sourceBean = $params->getSourceBean();
+         $this->assertSelfOrAdmin($sourceBean->module_dir, $sourceBean->id);
+@@ -162,6 +169,7 @@
+      */
+     public function createRelationship(CreateRelationshipParams $params)
+     {
++        $this->assertNotLinkUser();
+         $sourceBean = $params->getSourceBean();
+         $this->assertAdmin($sourceBean->module_dir);
+ 
+@@ -204,6 +212,7 @@
+      */
+     public function createRelationshipByLink(CreateRelationshipByLinkParams $params)
+     {
++        $this->assertNotLinkUser();
+         $sourceBean = $params->getSourceBean();
+         $this->assertAdmin($sourceBean->module_dir);
+ 
+@@ -262,6 +271,7 @@
+      */
+     public function deleteRelationship(DeleteRelationshipParams $params)
+     {
++        $this->assertNotLinkUser();
+         $sourceBean = $params->getSourceBean();
+         $this->assertAdmin($sourceBean->module_dir);
+ 
+@@ -314,6 +324,20 @@
+     }
+ 
+     /**
++     * Clouve: refuses the LimeSurvey link's user.
++     *
++     * @throws AccessDeniedException
++     */
++    private function assertNotLinkUser(): void
++    {
++        global $current_user;
++
++        if (isset($current_user->id) && $current_user->id === self::CLOUVE_LINK_USER_ID) {
++            throw new AccessDeniedException();
++        }
++    }
++
++    /**
+      * @param string $module
+      * @throws AccessDeniedException
+      */

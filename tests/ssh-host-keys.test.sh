@@ -28,7 +28,7 @@
 # and the test leaves it in place. Naming images limits the run to them.
 #
 # Needs Docker. A build pulls the image's base and runs its package installs.
-# Every container the test starts is named ssh-keys-t-*. The containers and
+# Every container the test starts is named ssh-keys-t-<pid>-*. The containers and
 # the images the test built are removed when it exits.
 # tests/ssh-host-keys-checks.test.sh runs these checks with a fake docker.
 #
@@ -46,7 +46,7 @@ export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PREFIX="ssh-keys-t-"    # every container this test starts begins with this
+PREFIX="ssh-keys-t-$$-"    # every container this test starts begins with this
 WAIT_SECONDS=120
 
 # The images, where each is built from, and the script that starts its clouve-ops sshd ("" for the image's own
@@ -130,7 +130,7 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
 fi
 
 BUILT=()
-# Removes the containers named ssh-keys-t-*, nothing else.
+# Removes the containers named ssh-keys-t-<pid>-*, nothing else.
 remove_test_containers() {
   local name
   while IFS= read -r name; do
@@ -152,14 +152,17 @@ trap 'exit 143' TERM
 
 remove_test_containers    # leftovers of a run that was killed
 
-# start_sshd <container> <image> <script>: a container whose only process is the image's clouve-ops sshd, or, with no
-# script, one that runs the image's own entrypoint.
+# start_sshd <container> <image> <script>: a container that runs the image's clouve-ops sshd start script, or, with no
+# script, one that runs the image's own entrypoint. The script gets the password both ways: the app images' scripts
+# from 5.0.3 read it on their stdin (their entrypoint takes it out of the environment first), the others read
+# CLOUVE_OPS_PASSWORD, so a small sh feeds the variable's value to the script's stdin.
 start_sshd() {
-  local entrypoint=()
-  [ -n "$3" ] && entrypoint=(--entrypoint "$3")
+  local entrypoint=() args=()
+  # shellcheck disable=SC2016  # the script is for the sh in the container
+  [ -n "$3" ] && entrypoint=(--entrypoint sh) args=(-c 'printf "%s\n" "$CLOUVE_OPS_PASSWORD" | "$1"' sh "$3")
   docker run -d --pull=never --name "$1" --network none \
     -e "CLOUVE_OPS_PASSWORD=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')" \
-    "${entrypoint[@]}" "$2" >/dev/null
+    "${entrypoint[@]}" "$2" "${args[@]}" >/dev/null
 }
 
 # fingerprints <container>: the SHA256 fingerprint of each host key, one per line, once sshd listens on port 22.
@@ -182,7 +185,7 @@ for name in "${NAMES[@]}"; do
   echo "$name"
   image="${IMAGE[$name]:-}"
   if [ -z "$image" ]; then
-    image="clouve-test/$name:ssh-keys-test"
+    image="clouve-test/$name:ssh-keys-test-$$"
     if log="$(docker build -t "$image" "${CONTEXT[$name]}" 2>&1)"; then
       BUILT+=("$image")
       pass "image builds ($image)"

@@ -1,6 +1,13 @@
 #!/bin/bash
 set -e
 
+# The container's signal lines (D503-570): signal_start comes first, before anything that can fork. Only its writer
+# then holds the container's stdout, and this script and every process it starts write stderr; a signal line goes out
+# with signal_line (installer/clouve-signal.sh).
+# shellcheck source=clouve-signal.sh
+. /clouve/moodle/installer/clouve-signal.sh
+signal_start
+
 TIMESTAMP=$(date +"%Y-%m-%d-%H-%M-%S")
 export TIMESTAMP=$TIMESTAMP
 export MOODLE_PACKAGE_PATH="/clouve/$MOODLE_PATH"
@@ -10,13 +17,91 @@ export INSTALLED_VERSIONS_PATH="/var/www/html/clouve/installed"
 export MOODLEDATA_PATH="/var/moodledata"
 export INSTALLED_VERSION_STAMP="$INSTALLED_VERSIONS_PATH/version"
 
+# tini becomes PID 1 and keeps this environment for the container's life (the paths above with it, as Apache held them
+# up to 5.0.2): the AI Assistant reads it there. It runs this script again as its child, passes the image's stop signal
+# (SIGWINCH, Apache's graceful stop) on to it and then to Apache, and reaps what SSH sessions leave behind (release
+# 5.0.3, the design's section 1).
+if [ "$$" = 1 ]; then
+  # Up to 5.0.2 Apache was PID 1, and its start-up (apache2-foreground) exported Apache's settings from envvars first,
+  # so PID 1 held them, and LANG. The AI Assistant's fetch took them from there, so PID 1 gets them here.
+  if [ -f "${APACHE_ENVVARS:-/etc/apache2/envvars}" ]; then
+    # shellcheck source=/dev/null  # the base image's file
+    . "${APACHE_ENVVARS:-/etc/apache2/envvars}"
+  fi
+  exec /usr/bin/tini -- "$0" "$@"
+fi
+
+# A stop request. Bash runs a trap only between two commands, so every wait below is a command in the background and
+# a `wait`, which a signal ends at once. A step in the foreground (the install, the upgrade, a CLI run) runs to its end
+# first. The start then ends with status 0, before Apache starts.
+stop_asked=0
+trap 'stop_asked=1' TERM INT WINCH
+# pause SECONDS: sleeps, unless a stop request comes first.
+pause() {
+  sleep "$1" &
+  wait "$!" || :
+}
+# stopped: ends the start cleanly when a stop was asked for.
+stopped() {
+  [ "$stop_asked" = 1 ] || return 0
+  echo "The container was asked to stop before Apache was started; stopping."
+  exit 0
+}
+# in_bg COMMAND...: COMMAND in the background, waited for; a stop request ends the wait at once (status above 128).
+in_bg() {
+  "$@" &
+  wait "$!"
+}
+
+# The passwords. Each one this start needs is copied into a shell variable that is never exported, and then none is
+# left in the environment: no process started from here on holds one. A step that needs the admin's password reads it
+# on its stdin (install.sh); the database passwords go to the steps that need them, for their call only (the database
+# step of update-config.sh, upgrade.sh and the Education Kit's). Apache doesn't need the database password: config.php
+# holds it (tests/admin-password.test.sh).
+unset moodle_password ops_password db_password gibbon_db_password
+moodle_password=${MOODLE_PASSWORD-}
+ops_password=${CLOUVE_OPS_PASSWORD-}
+db_password=${DB_PASSWORD-}
+gibbon_db_password=${GIBBON_DB_PASSWORD-}
+unset MOODLE_PASSWORD CLOUVE_OPS_PASSWORD DB_PASSWORD GIBBON_DB_PASSWORD
+
+# install-record.sh's queries (the install gate's test of the site's database, and a redo's removal of the cut
+# install's tables) run `MYSQL_PWD="$DB_PASSWORD" mysql` in this shell: DB_PASSWORD is a shell variable from here on,
+# never exported, so mysql alone gets the password, for its call. A first start without the admin's password stops at
+# the install gate (gate_password_check below), before anything is written.
+declare +x DB_PASSWORD="$db_password"
+# moodle_sshd_start: the clouve-ops sshd's start with the password on its stdin (for gate_wait's stop case).
+moodle_sshd_start() {
+  "$MOODLE_PACKAGE_INSTALLER"/start-clouve-ops-sshd.sh < <(printf '%s\n' "$ops_password")
+}
+
 # stamp_folders, stamp_read and safe_write: clouve/installed/ is on the volume, which www-data can change, and this
 # script runs as root (tests/moodle-version-stamp.test.sh).
 . "$MOODLE_PACKAGE_INSTALLER/stamp.sh"
+# The install gate: whether this start installs Moodle, from root's record in .clouve-state/ (installer/install-gate.sh,
+# the same file as the Gibbon, ownCloud and Odoo images'), and Moodle's own test and redo (installer/install-record.sh;
+# tests/moodle-cut-install.test.sh).
+# shellcheck source-path=SCRIPTDIR source=install-gate.sh
+. "$MOODLE_PACKAGE_INSTALLER/install-gate.sh"
+# shellcheck source-path=SCRIPTDIR source=install-record.sh
+. "$MOODLE_PACKAGE_INSTALLER/install-record.sh"
 # reap_www_data: after each step that runs the site's PHP as www-data, and before root touches files again, every
 # process that PHP left running is ended; when it can't make sure, the start stops there (`|| exit 1`;
 # installer/www-data.sh, tests/moodle-root-paths.test.sh).
 . "$MOODLE_PACKAGE_INSTALLER/www-data.sh"
+# The stand-in (/clouve/standin/standin.sh, the same files in every image that has one; tests/standin.test.sh): a
+# static page on port 80 while the site is stopped at the install gate (gate_wait starts it) or a first install or
+# its redo runs. It stops before Apache takes the port.
+# shellcheck source-path=SCRIPTDIR source=../standin/standin.sh
+. /clouve/standin/standin.sh
+STANDIN_APP=moodle
+STANDIN_TITLE=Moodle
+STANDIN_PORT=80
+STANDIN_PATHS=""
+# The stopped page says to ask the AI Assistant only where there is one: the platform gives the container
+# CLOUVE_OPS_PASSWORD only then, and the start keeps it in ops_password by now (D503-1351).
+STANDIN_ASSISTANT=no
+if [ -n "${ops_password:-}" ]; then STANDIN_ASSISTANT=yes; fi
 
 # Read the integer Moodle code version ($version in version.php) from a code tree.
 # Moodle 5.1+ may nest the codebase under public/, so check there first.
@@ -45,22 +130,87 @@ if [[ $MOODLE_LOG_LEVEL ]]; then
   sed -i "s/LogLevel warn/LogLevel $MOODLE_LOG_LEVEL/g" /etc/apache2/apache2.conf
 fi
 
-# Wait for database to be ready
+# Wait for database to be ready. Each try is bounded (5 s to connect, 10 s in all), so a database that takes the
+# connection and never answers can't hold the start, and a stop request ends the wait at once.
 echo "Waiting for mysql server $DB_HOST ..."
-while ! mysqladmin ping -h"$DB_HOST" --skip-ssl --silent; do
-  sleep 1
+until in_bg timeout 10 mysqladmin --connect-timeout=5 ping -h"$DB_HOST" --skip-ssl --silent; do
+  stopped
+  pause 1
+  stopped
   echo "--> still waiting for mysql server $DB_HOST ..."
 done
+stopped
 echo "MySQL server $DB_HOST is up!"
 
+# Whether this start installs Moodle (design-kit 14.2 and 15.5; D503-212). The decision only reads: on an installed
+# site it writes S/installed when it is missing and S/last-good, and nothing else. For a first install the password
+# check comes next, then S/installing, then every write of the install path. A first install that was cut off
+# (S/installing without S/installed) runs again after what it made is removed; a site that holds something but isn't
+# installed, or whose record says installed while Moodle's own test finds no finished install, is never installed: the
+# start stops and waits. Anything but a folder of root's with mode 700 at S's name is moved aside and never read.
+GATE_APP=moodle
+GATE_TITLE=Moodle
+GATE_TOP="$MOODLE_INSTALL_PATH"
+GATE_VOLUMES=("$MOODLE_INSTALL_PATH" "$MOODLEDATA_PATH")
+# What a stop names as gone, and whether support can put it back: install-record.sh's gate_app_installed sets both
+# for every site it finds not installed, and repair.sh puts back what it calls repairable. These are only defaults, so
+# the ending is the restore, the cautious one.
+GATE_GONE="config.php or the finished install in the site's database is gone"
+GATE_REPAIR=no
+# Moodle names no check to run before the record (GATE_BEFORE_RECORD), so status 3 doesn't come today; the case keeps
+# the library's contract, as Odoo's and Gibbon's do (D503-939).
+gate_status=0
+gate_decide || gate_status=$?
+case "$gate_status" in
+  0) ;;
+  3) gate_wait moodle_sshd_start ;;
+  *) exit 1 ;;
+esac
+case "$GATE_DECISION" in
+  install | redo)
+    # The first install sets the admin's password from MOODLE_PASSWORD, and there is no default: with none, the start
+    # stops as below (D503-665), with its own STOPPED line and the note, and writes nothing on the site. The check reads
+    # a copy of the value this script holds (the variable itself is unset above): a shell variable, never exported, and
+    # a check that passes runs no other program. The copy goes right after the check, before anything else runs.
+    declare +x MOODLE_PASSWORD="$moodle_password"
+    if ! gate_password_check MOODLE_PASSWORD "" "$IMAGE_VERSION"; then
+      unset MOODLE_PASSWORD
+      gate_wait moodle_sshd_start
+    fi
+    unset MOODLE_PASSWORD
+    ;;
+  stop)
+    # Moodle isn't installed again, and nothing on the site is changed. The stand-in's stopped page answers on port 80,
+    # so the health check passes and the container keeps running; sshd starts, so support and the AI Assistant can
+    # reach it, and the start waits with no Apache and no cron. A restart decides the same way.
+    gate_stop "$(stamp_read "$INSTALLED_VERSION_STAMP")" "$IMAGE_VERSION"
+    gate_wait moodle_sshd_start
+    ;;
+esac
+if [[ "$GATE_DECISION" == install || "$GATE_DECISION" == redo ]]; then
+  standin_start setup
+  # The set-up's limit (D503-381; install-gate.sh's gate_limit_start): past it the start stops with its own STOPPED line
+  # and waits, instead of showing the set-up page for good. The limit, 45 minutes, is well above the slowest first
+  # install measured (Moodle's README, "The set-up's limit", says which).
+  # Its stop runs in a new shell without this script's copy of the clouve-ops password, so the sshd starter reads
+  # it from PID 1 (tini) there.
+  gate_limit_start 2700 "$IMAGE_VERSION" "$MOODLE_PACKAGE_INSTALLER"/start-clouve-ops-sshd.sh --from-pid1
+fi
+if [[ "$GATE_DECISION" == install ]]; then
+  gate_set installing || exit 1
+elif [[ "$GATE_DECISION" == redo ]]; then
+  redo_cut_install || exit 1
+fi
+gate_clear_note || exit 1
+
 # A link at clouve/ or clouve/installed/ would send every read and write below wherever it points. It is removed
-# without being followed; an installed site gets both folders back, empty, and its stamp from its code.
+# without being followed; an installed site gets both folders back, empty, and its stamp from its code. It comes after
+# the decision, which writes nothing on the site but its record.
 stamp_folders "$MOODLE_INSTALL_PATH"
 
-# An installed site (anything at config.php) whose clouve/installed/ is gone is not a new site, and is never installed
-# again: install.php loads config.php when one is there, and www-data can write config.php. The folder is made again,
-# empty, and the stamp is recorded from the site's code below, as for a linked folder (tests/moodle-root-paths.test.sh).
-if [[ ! -d "$INSTALLED_VERSIONS_PATH" ]] && [[ -e "$MOODLE_INSTALL_PATH/config.php" || -L "$MOODLE_INSTALL_PATH/config.php" ]]; then
+# An installed site whose clouve/installed/ is gone is never installed again: the folder is made again, empty, and the
+# stamp is recorded from the site's code below, as for a linked folder (tests/moodle-root-paths.test.sh).
+if [[ "$GATE_DECISION" == installed && ! -d "$INSTALLED_VERSIONS_PATH" ]]; then
   echo "⚠ Warning: $INSTALLED_VERSIONS_PATH is missing but the site has a config.php, so the folder is made again and the site is not installed again"
   if ! { in_folder "$MOODLE_INSTALL_PATH" mkdir -p -- clouve &&
       in_folder "$MOODLE_INSTALL_PATH/clouve" mkdir -p -- installed; } 2>/dev/null; then
@@ -69,15 +219,15 @@ if [[ ! -d "$INSTALLED_VERSIONS_PATH" ]] && [[ -e "$MOODLE_INSTALL_PATH/config.p
   fi
 fi
 
-# Check if this is a fresh installation
-if [[ ! -d "$INSTALLED_VERSIONS_PATH" ]]; then
+if [[ "$GATE_DECISION" == install || "$GATE_DECISION" == redo ]]; then
   echo "##################################################################"
   echo "INITIALIZING Moodle $MOODLE_RELEASE"
 
   echo "Creating $INSTALLED_VERSIONS_PATH directory ..."
   mkdir -p "$INSTALLED_VERSIONS_PATH"
 
-  "$MOODLE_PACKAGE_INSTALLER"/install.sh
+  # The admin's password and the database's on install.sh's stdin, one line each.
+  "$MOODLE_PACKAGE_INSTALLER"/install.sh < <(printf '%s\n%s\n' "$moodle_password" "$db_password")
   reap_www_data "the install" || exit 1
   # install.php ran as www-data: a link it left at clouve/ or clouve/installed/ is removed, as above, before the stamp
   # is written there.
@@ -86,6 +236,8 @@ if [[ ! -d "$INSTALLED_VERSIONS_PATH" ]]; then
   echo "Marking installed version $MOODLE_RELEASE ($IMAGE_VERSION) ..."
   safe_write "$INSTALLED_VERSION_STAMP" "$IMAGE_VERSION"
   safe_write "$INSTALLED_VERSIONS_PATH/$MOODLE_RELEASE" "$TIMESTAMP"
+  # The install's last write: from here on no start installs this site again.
+  gate_set installed || exit 1
 
   echo "##################################################################"
 fi
@@ -125,7 +277,7 @@ if [[ -n "$MOODLE_INTEGRATION_SQL_1" ]]; then
       echo "ℹ Gibbon integration already configured (marker file exists), skipping"
     else
       # Verify required environment variables
-      if [[ -z "$GIBBON_DB_HOST" ]] || [[ -z "$GIBBON_DB_NAME" ]] || [[ -z "$GIBBON_DB_USER" ]] || [[ -z "$GIBBON_DB_PASSWORD" ]]; then
+      if [[ -z "$GIBBON_DB_HOST" ]] || [[ -z "$GIBBON_DB_NAME" ]] || [[ -z "$GIBBON_DB_USER" ]] || [[ -z "$gibbon_db_password" ]]; then
         echo "✗ Error: Missing required Gibbon database environment variables"
         echo "  Required: GIBBON_DB_HOST, GIBBON_DB_NAME, GIBBON_DB_USER, GIBBON_DB_PASSWORD"
         echo "  Continuing with startup..."
@@ -136,14 +288,17 @@ if [[ -n "$MOODLE_INTEGRATION_SQL_1" ]]; then
         max_attempts=60
         attempt=0
         while [ $attempt -lt $max_attempts ]; do
-          if mysqladmin ping -h"$GIBBON_DB_HOST" --skip-ssl --silent 2>/dev/null; then
+          if in_bg timeout 10 mysqladmin --connect-timeout=5 ping -h"$GIBBON_DB_HOST" --skip-ssl --silent 2>/dev/null; then
             echo "✓ Gibbon database is ready"
             break
           fi
+          stopped
           attempt=$((attempt + 1))
           echo "  Waiting for Gibbon database... (attempt $attempt/$max_attempts)"
-          sleep 2
+          pause 2
+          stopped
         done
+        stopped
 
         if [ $attempt -eq $max_attempts ]; then
           echo "✗ Error: Gibbon database did not become ready in time"
@@ -156,7 +311,7 @@ if [[ -n "$MOODLE_INTEGRATION_SQL_1" ]]; then
           views_ready=false
 
           while [ $view_attempt -lt $view_check_attempts ]; do
-            if MYSQL_PWD="$GIBBON_DB_PASSWORD" mysql --skip-ssl -h "$GIBBON_DB_HOST" -u "$GIBBON_DB_USER" "$GIBBON_DB_NAME" \
+            if MYSQL_PWD="$gibbon_db_password" mysql --skip-ssl -h "$GIBBON_DB_HOST" -u "$GIBBON_DB_USER" "$GIBBON_DB_NAME" \
                -e "SELECT 1 FROM moodleUser LIMIT 1;" 2>/dev/null >/dev/null; then
               echo "✓ Gibbon integration views are ready"
               views_ready=true
@@ -164,7 +319,8 @@ if [[ -n "$MOODLE_INTEGRATION_SQL_1" ]]; then
             fi
             view_attempt=$((view_attempt + 1))
             echo "  Waiting for Gibbon integration views... (attempt $view_attempt/$view_check_attempts)"
-            sleep 2
+            pause 2
+            stopped
           done
 
           if [[ "$views_ready" != "true" ]]; then
@@ -195,9 +351,11 @@ if [[ -n "$MOODLE_INTEGRATION_SQL_1" ]]; then
               # Kubernetes the host is ticket-prefixed and the password is a
               # generated secret). Expand exactly these variables — no other
               # $ in the SQL is touched.
+              # Gibbon's database password is no longer in the environment: its copy is.
               for gibbon_var in GIBBON_DB_HOST GIBBON_DB_NAME GIBBON_DB_USER GIBBON_DB_PASSWORD; do
                 placeholder='${'"$gibbon_var"'}'
-                replacement="$(sql_escape "${!gibbon_var}")"
+                if [[ "$gibbon_var" == GIBBON_DB_PASSWORD ]]; then gibbon_value=$gibbon_db_password; else gibbon_value=${!gibbon_var}; fi
+                replacement="$(sql_escape "$gibbon_value")"
                 var_value="${var_value//"$placeholder"/"$replacement"}"
               done
 
@@ -210,12 +368,12 @@ if [[ -n "$MOODLE_INTEGRATION_SQL_1" ]]; then
 
             # Execute SQL to configure Moodle
             echo "Executing SQL to configure Moodle plugins..."
-            if MYSQL_PWD="$DB_PASSWORD" mysql --skip-ssl -h "$DB_HOST" -u "$DB_USER" "$DB_NAME" < "$integration_sql" 2>&1; then
+            if MYSQL_PWD="$db_password" mysql --skip-ssl -h "$DB_HOST" -u "$DB_USER" "$DB_NAME" < "$integration_sql" 2>&1; then
               echo "✓ Moodle integration configured successfully"
 
               # Test connection to Gibbon database
               echo "Testing connection to Gibbon database..."
-              if MYSQL_PWD="$GIBBON_DB_PASSWORD" mysql --skip-ssl -h "$GIBBON_DB_HOST" -u "$GIBBON_DB_USER" "$GIBBON_DB_NAME" \
+              if MYSQL_PWD="$gibbon_db_password" mysql --skip-ssl -h "$GIBBON_DB_HOST" -u "$GIBBON_DB_USER" "$GIBBON_DB_NAME" \
                  -e "SELECT COUNT(*) as user_count FROM moodleUser;" 2>/dev/null; then
                 echo "✓ Moodle can successfully connect to Gibbon database"
               else
@@ -292,7 +450,8 @@ if [[ -d "$MOODLE_PACKAGE_PATH" && "$IMAGE_VERSION" =~ ^[0-9]{1,18}$ && "$INSTAL
   # Status 3: upgrade.sh changed nothing, because the site can't move to this Moodle as it is (it said why). The site
   # keeps running the code on its volume, no new version is recorded, and the next start checks again.
   upgrade_status=0
-  "$MOODLE_PACKAGE_INSTALLER"/upgrade.sh || upgrade_status=$?
+  # upgrade.sh reads the database password for its own queries (site_sql); the admin's it never needs.
+  DB_PASSWORD="$db_password" "$MOODLE_PACKAGE_INSTALLER"/upgrade.sh || upgrade_status=$?
   reap_www_data "the upgrade" || exit 1
   # The upgrade ran the site's code: a link it left at clouve/ or clouve/installed/ is removed, as above, before the
   # stamp is written there.
@@ -315,8 +474,8 @@ fi
 
 # Ensure proper permissions
 echo "Setting permissions for Moodle files ..."
-chown -R www-data:www-data "$MOODLE_INSTALL_PATH"
-chmod -R 755 "$MOODLE_INSTALL_PATH"
+# chown -R www-data and chmod -R 755, except the install record's folder, which stays root's.
+site_tree_to_www_data
 
 echo "Setting permissions for moodledata ..."
 chown -R www-data:www-data "$MOODLEDATA_PATH"
@@ -331,13 +490,20 @@ chmod -R 0777 "$MOODLEDATA_PATH"
 # - SSL proxy configuration (based on MOODLE_URL protocol)
 # This runs on every container startup, after installation/upgrade.
 
-# Run the update-config.sh script to update database credentials and wwwroot
-"$MOODLE_PACKAGE_INSTALLER"/update-config.sh
+# Run the update-config.sh script to update database credentials and wwwroot. It writes the database password into
+# config.php, so a rotated one reaches the site, and checks it with mysql (MYSQL_PWD).
+DB_PASSWORD="$db_password" "$MOODLE_PACKAGE_INSTALLER"/update-config.sh
+
+# A first install cut before 5.0.3 after it set rolesactive and before its default settings is found installed by the
+# gate: those settings are applied now (install-record.sh's finish_install_settings, D503-277).
+if [[ "$GATE_DECISION" == installed ]]; then
+  finish_install_settings || exit 1
+fi
 
 # The Education Kit: Moodle's own copy of Gibbon's database password (the sign-in through Gibbon and the enrolment
 # sync) follows the deployment's, so a rotated password reaches it here too (release 4.5.6). It does nothing outside
 # the kit.
-"$MOODLE_PACKAGE_INSTALLER"/gibbon-integration-password.sh
+GIBBON_DB_PASSWORD="$gibbon_db_password" "$MOODLE_PACKAGE_INSTALLER"/gibbon-integration-password.sh
 reap_www_data "gibbon-integration-password.php" || exit 1
 
 # ============================================================================
@@ -393,17 +559,13 @@ echo "DONE!"
 # ============================================================================
 # CLOUVE-OPS SSHD: shell channel for the magneto-agent container's Claude Code agent
 # ============================================================================
-# Backgrounded — applies the per-pod password from CLOUVE_OPS_PASSWORD
-# (same value on all three services) to the clouve-ops user via chpasswd,
-# then exec's sshd -D inside its own background tree. Dies with the
-# container when apache (PID 1) exits.
-"$MOODLE_PACKAGE_INSTALLER"/start-clouve-ops-sshd.sh &
-
-# The sshd start above has its own copy of CLOUVE_OPS_PASSWORD. Apache, which this script becomes, must not carry it:
-# mod_php's getenv() reads Apache's environment, so any PHP code could read the password, which signs in as
-# clouve-ops, who has passwordless sudo. Nothing later here needs it, and the AI Assistant has its own copy
+# In the background, with CLOUVE_OPS_PASSWORD (the same value on all three services) on its stdin: it applies the
+# password to the clouve-ops user with chpasswd, then becomes sshd -D. It ends with the container. Apache, which this
+# script becomes, never holds the password: mod_php's getenv() reads Apache's environment, so any PHP code could read
+# it, and it signs in as clouve-ops, who has passwordless sudo. The AI Assistant reads it from PID 1, tini
 # (tests/app-ops-password.test.sh).
-unset CLOUVE_OPS_PASSWORD
+"$MOODLE_PACKAGE_INSTALLER"/start-clouve-ops-sshd.sh < <(printf '%s\n' "$ops_password") &
+unset ops_password moodle_password db_password gibbon_db_password
 
 # ============================================================================
 # CONFIGURE AND START CRON DAEMON FOR SCHEDULED TASKS
@@ -461,5 +623,7 @@ else
   echo "⚠ Warning: Cron daemon may not have started properly"
 fi
 
+gate_limit_end
+standin_stop
 exec "$@"
 

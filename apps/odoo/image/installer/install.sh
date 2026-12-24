@@ -35,7 +35,7 @@ ODOO_CONF="/etc/odoo/odoo.conf"
 # Odoo database configuration
 ODOO_DB_NAME="${ODOO_DB_NAME:-odoo}"
 ODOO_ADMIN_EMAIL="${ODOO_ADMIN_EMAIL:-admin@example.com}"
-ADMIN_PASSWORD="${ODOO_ADMIN_PASSWORD:-admin}"
+ADMIN_PASSWORD="${ODOO_ADMIN_PASSWORD:-}"
 ODOO_LANGUAGE="${ODOO_LANGUAGE:-en_US}"
 ODOO_COUNTRY="${ODOO_COUNTRY:-US}"
 
@@ -46,6 +46,13 @@ ODOO_COUNTRY="${ODOO_COUNTRY:-US}"
 # PGPASSWORD by itself (Odoo would take a PGPASSWORD over odoo.conf). The
 # copies above (DB_PASSWORD, ADMIN_PASSWORD) aren't exported, so they stay.
 odoo_unset_secrets
+
+# The admin's password has no default (D503-148). The entrypoint checks it
+# before it writes anything; this is the same check for a run by hand.
+if [ -z "$ADMIN_PASSWORD" ]; then
+    echo -e "${RED}[ERROR]${NC} ODOO_ADMIN_PASSWORD is empty, so Odoo isn't installed: there is no default"
+    exit 1
+fi
 
 # ============================================================================
 # STEP 1: Verify PostgreSQL connection
@@ -66,7 +73,7 @@ fi
 # ============================================================================
 
 # The entrypoint has made both folders and given them to odoo already (its
-# step 3), lost+found aside.
+# step 4), lost+found aside.
 mkdir -p "$ODOO_DATA_DIR" "$ODOO_ADDONS_DIR"
 
 # ============================================================================
@@ -75,12 +82,16 @@ mkdir -p "$ODOO_DATA_DIR" "$ODOO_ADDONS_DIR"
 
 echo -e "${YELLOW}[INFO]${NC} Checking if database '$ODOO_DB_NAME' already exists..."
 
-if PGPASSWORD="$DB_PASSWORD" psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -lqt | cut -d \| -f 1 | grep -qw "$ODOO_DB_NAME"; then
-    echo -e "${GREEN}[INFO]${NC} Database '$ODOO_DB_NAME' already exists. Skipping database initialization."
-    echo -e "${GREEN}[SUCCESS]${NC} Odoo is ready to use!"
-    echo -e "${GREEN}[INFO]${NC} Access Odoo at: http://localhost:8069"
-    echo -e "${GREEN}[INFO]${NC} The admin signs in with the address in ODOO_ADMIN_EMAIL"
-    exit 0
+# The entrypoint drops a database that a stopped install left before it runs
+# this script, so a database here was made by something else. Before 5.0.3
+# this step took any database for an installed Odoo, and a first install
+# stopped during odoo -i base left a site that answered 500 for good
+# (D503-213). Now the install stops, and the entrypoint's record makes the
+# next start drop the database and install again.
+db_list="$(PGPASSWORD="$DB_PASSWORD" psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -lqt)"
+if grep -qxF -- "$ODOO_DB_NAME" < <(cut -d '|' -f 1 <<< "$db_list" | sed 's/^ *//; s/ *$//'); then
+    echo -e "${RED}[ERROR]${NC} The database '$ODOO_DB_NAME' is there already, so Odoo isn't installed over it"
+    exit 1
 fi
 
 # ============================================================================
@@ -127,7 +138,7 @@ import os
 
 # Get environment variables
 admin_email = os.environ.get('ODOO_ADMIN_EMAIL', 'admin@example.com')
-admin_password = os.environ.get('ODOO_ADMIN_PASSWORD', 'admin')
+admin_password = os.environ['ODOO_ADMIN_PASSWORD']
 
 # Get the admin user (id=2)
 admin = env['res.users'].browse(2)
@@ -159,8 +170,12 @@ if grep -q "Admin user configuration completed successfully" /tmp/odoo_user_conf
     echo -e "${GREEN}[SUCCESS]${NC} Admin user configured!"
     rm -f /tmp/odoo_user_config.log
 else
-    echo -e "${YELLOW}[WARNING]${NC} Failed to configure admin user"
+    # A site whose admin step failed keeps Odoo's own admin login, admin with
+    # the password admin. The install stops instead, and the entrypoint's
+    # record makes the next start install again.
+    echo -e "${RED}[ERROR]${NC} Failed to configure admin user, so the install stops here; the next start installs again"
     echo -e "${YELLOW}[INFO]${NC} Check logs at /tmp/odoo_user_config.log for details"
+    exit 1
 fi
 
 # The entrypoint's odoo.conf pins this database with dbfilter at every

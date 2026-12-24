@@ -5,11 +5,20 @@
 # 1. Waits for PostgreSQL to be ready
 # 2. Writes /etc/odoo/odoo.conf, which holds the passwords: it is odoo's, and
 #    no other user can read it. It also locks Odoo's database manager
-# 3. Gives the volumes to the odoo user (a new disk, or files of root's that
+# 3. Decides whether this start installs Odoo, from a record only root can
+#    write (install-gate.sh), before anything is written to a volume
+# 4. Gives the volumes to the odoo user (a new disk, or files of root's that
 #    an older image left)
-# 4. Initializes the Odoo database if not already initialized
-# 5. Updates the URL and starts the clouve-ops sshd
-# 6. Starts Odoo as the odoo user, never as root
+# 5. Installs Odoo on a new site, or again after a first install was stopped
+# 6. Sets Odoo's own address and starts the clouve-ops sshd
+# 7. Starts Odoo as the odoo user, never as root
+
+# The container's signal lines (D503-570): signal_start comes first, before anything that can fork. Only its writer
+# then holds the container's stdout, and this script and every process it starts write stderr; a signal line goes out
+# with signal_line (installer/clouve-signal.sh).
+# shellcheck source=apps/odoo/image/installer/clouve-signal.sh
+. /clouve/odoo/installer/clouve-signal.sh
+signal_start
 
 # Color codes for output
 RED='\033[0;31m'
@@ -120,6 +129,15 @@ addons_path = /usr/lib/python3/dist-packages/odoo/addons,/mnt/extra-addons*
 list_db = False
 dbfilter = $ODOO_DBFILTER
 
+; The site's proxy (Traefik on the platform) ends TLS and says in X-Forwarded-*
+; headers which address, scheme and client a request came with. With
+; proxy_mode, Odoo takes them, but only from a request that has
+; X-Forwarded-Host, and only the last value of each. Traefik drops what a
+; visitor sends in them and writes its own. Without this, Odoo took the site
+; for http and every visitor for one client, the proxy, so ten wrong passwords
+; from one person closed the sign-in to everybody for a minute.
+proxy_mode = True
+
 ; Master password for database manager
 ; This password protects database management operations (create, delete, backup, restore)
 EOF
@@ -147,7 +165,88 @@ chown odoo:odoo "$ODOO_CONF"
 echo -e "${GREEN}[SUCCESS]${NC} Odoo configuration file created successfully"
 
 # ============================================================================
-# STEP 3: Give the volumes to the odoo user
+# STEP 3: Decide whether this start installs Odoo
+# ============================================================================
+# install-gate.sh has the rule (design-kit 14.2 and 15.5), install-state.sh
+# Odoo's test and redo. The decision only reads; then, for a first install,
+# the password check, then S/installing, then every write to a volume.
+# shellcheck source=apps/odoo/image/installer/install-gate.sh
+. /clouve/odoo/installer/install-gate.sh
+# shellcheck source=apps/odoo/image/installer/install-state.sh
+. /clouve/odoo/installer/install-state.sh
+# The stand-in (/clouve/standin/standin.sh, the same files in every image that has one; tests/standin.test.sh): a
+# static page on port 8069 while the site is stopped at the install gate (gate_wait starts it) or a first install or
+# its redo runs. It stops before Odoo takes the port.
+# shellcheck source=apps/odoo/image/standin/standin.sh
+. /clouve/standin/standin.sh
+STANDIN_APP=odoo
+STANDIN_TITLE=Odoo
+STANDIN_PORT=8069
+STANDIN_PATHS=/web/health
+# The stopped page says to ask the AI Assistant only where there is one: the platform gives the container
+# CLOUVE_OPS_PASSWORD only then (D503-1351).
+STANDIN_ASSISTANT=no
+if [ -n "${CLOUVE_OPS_PASSWORD:-}" ]; then STANDIN_ASSISTANT=yes; fi
+GATE_APP=odoo
+GATE_TITLE=Odoo
+GATE_TOP="$ODOO_DATA_DIR"
+GATE_VOLUMES=("$ODOO_DATA_DIR" "$ODOO_ADDONS_DIR")
+GATE_GONE="the installed Odoo in the database '$DB_NAME' is gone"
+# Odoo's fact is its database, which no image holds: support restores it from a backup.
+GATE_REPAIR=no
+# A site the gate is about to record (no record says it installed it, or that it is installing) may come from a first
+# install before 5.0.3 whose admin still has the password admin: one cut in its admin step (Odoo's own admin, login
+# admin; D503-274) or one that ran with ODOO_ADMIN_PASSWORD empty (D503-891). gate_decide closes it first: it runs
+# odoo_close_default_admin (GATE_BEFORE_RECORD) after its check of the record's folder and its own read of the
+# database, right before it writes the record, and records the site only when that returns 0 (D503-920). With
+# ODOO_ADMIN_PASSWORD empty the admin can't be closed, and the start stops as at the gate's other stops (D503-893,
+# status 3): the STOPPED line and the note are written, the stand-in's stopped page answers and sshd starts. A start
+# that can't tell or can't close it ends with one ERROR line and no record, and the next start checks again.
+GATE_BEFORE_RECORD=odoo_close_default_admin
+gate_status=0
+gate_decide || gate_status=$?
+case "$gate_status" in
+    0) ;;
+    3) gate_wait /clouve/odoo/installer/start-clouve-ops-sshd.sh ;;
+    *) exit 1 ;;
+esac
+
+case "$GATE_DECISION" in
+    install | redo)
+        # A first install sets the admin's password from ODOO_ADMIN_PASSWORD,
+        # and there is no default (D503-148): with none, the start stops as
+        # below (D503-665), with its own STOPPED line and the note, and writes
+        # nothing else, on any volume or in the database.
+        if ! gate_password_check ODOO_ADMIN_PASSWORD "" "${ODOO_VERSION:-}"; then
+            gate_wait /clouve/odoo/installer/start-clouve-ops-sshd.sh
+        fi
+        ;;
+    stop)
+        # Odoo isn't installed again, and nothing on the site is changed. The
+        # stand-in's stopped page answers on port 8069, so the health check
+        # passes and the container keeps running; sshd starts, so support and
+        # the AI Assistant can reach it, and the start waits, with no Odoo. A
+        # restart decides the same way.
+        gate_stop "" "${ODOO_VERSION:-}"
+        gate_wait /clouve/odoo/installer/start-clouve-ops-sshd.sh
+        ;;
+esac
+if [ "$GATE_DECISION" = install ] || [ "$GATE_DECISION" = redo ]; then
+    standin_start setup
+    # The set-up's limit (D503-381; install-gate.sh's gate_limit_start): past it the start stops with its own STOPPED
+    # line and waits, instead of showing the set-up page for good. The limit, 30 minutes, is well above the slowest
+    # first install measured (Moodle's README, "The set-up's limit", says which).
+    gate_limit_start 1800 "${ODOO_VERSION:-}" /clouve/odoo/installer/start-clouve-ops-sshd.sh
+fi
+# Before any other write to a volume: a start stopped from here on leaves the
+# record, and the next start installs again.
+if [ "$GATE_DECISION" = install ]; then
+    gate_set installing
+fi
+gate_clear_note
+
+# ============================================================================
+# STEP 4: Give the volumes to the odoo user
 # ============================================================================
 # Odoo runs as odoo, so its data folder has to be odoo's. Root sees to that
 # here, before anything runs as odoo:
@@ -164,7 +263,8 @@ echo -e "${GREEN}[SUCCESS]${NC} Odoo configuration file created successfully"
 #     copied in as root can be unreadable to odoo, so every file there that
 #     isn't odoo's goes to odoo, at every start: modules come and go between
 #     starts, and the folder is small.
-# lost+found belongs to the disk and stays as it is in both.
+# lost+found belongs to the disk and stays as it is in both, and so does the
+# install record's folder, .clouve-state: root's, mode 700.
 
 # claim_top_folder DIR: gives DIR to odoo while it is root's.
 claim_top_folder() {
@@ -178,13 +278,17 @@ claim_top_folder "$ODOO_DATA_DIR"
 claim_top_folder "$ODOO_ADDONS_DIR"
 
 # give_to_odoo DIR WHY: gives every file under DIR that isn't odoo's to odoo,
-# lost+found aside. find looks for one first, so a folder with nothing to fix
+# lost+found and the install record's folder aside. find looks for one first, so a folder with nothing to fix
 # costs one pass. -h: a symbolic link is given to odoo itself, and what it
-# points to is left alone (find never follows one).
+# points to is left alone (find never follows one). -execdir runs chown from inside each file's own folder on its bare
+# name: with -exec it got a path through odoo's folders, and a folder on it swapped for a link sent root's chown
+# wherever the link pointed (D503-278; no odoo process runs this early today, so this is a second guard).
 give_to_odoo() {
-    if [ -n "$(find "$1" -mindepth 1 -path "$1/lost+found" -prune -o ! -user odoo -print -quit)" ]; then
+    if [ -n "$(find "$1" -mindepth 1 \( -path "$1/lost+found" -o -path "$1/.clouve-state" \) -prune -o \
+        ! -user odoo -print -quit)" ]; then
         echo -e "${YELLOW}[INFO]${NC} Giving the files in $1 that aren't odoo's to odoo ($2)..."
-        find "$1" -mindepth 1 -path "$1/lost+found" -prune -o ! -user odoo -exec chown -h odoo:odoo {} +
+        find "$1" -mindepth 1 \( -path "$1/lost+found" -o -path "$1/.clouve-state" \) -prune -o \
+            ! -user odoo -execdir chown -h odoo:odoo -- {} +
     fi
 }
 
@@ -225,27 +329,36 @@ fi
 chmod 700 "$BACKUPS_DIR"
 
 # ============================================================================
-# STEP 4: Check if Odoo is already initialized
+# STEP 5: Install Odoo on a new site, or again after a stopped first install
 # ============================================================================
 
-if [ -f "$INSTALLED_MARKER" ]; then
-    echo -e "${GREEN}[INFO]${NC} Odoo appears to be already initialized. Skipping database initialization."
-    echo -e "${GREEN}[INFO]${NC} Marker file found: $INSTALLED_MARKER"
-else
-    echo -e "${YELLOW}[INFO]${NC} First-time initialization detected. Running setup..."
-
-    # Run the installation script
-    /clouve/odoo/installer/install.sh
-
-    # Create marker file to indicate initialization is complete. A dangling
-    # link at that path also lands here, since [ -f ] follows it;
-    # write_as_odoo removes it first.
-    write_as_odoo "$INSTALLED_MARKER"
-    echo -e "${GREEN}[SUCCESS]${NC} Odoo initialization completed!"
-fi
+case "$GATE_DECISION" in
+    installed)
+        echo -e "${GREEN}[INFO]${NC} Odoo appears to be already initialized. Skipping database initialization."
+        echo -e "${GREEN}[INFO]${NC} The database '$DB_NAME' holds an installed Odoo"
+        # .odoo_initialized is read only by images before 5.0.3, for the way
+        # back. A link or anything else there is replaced (write_as_odoo).
+        if [ ! -f "$INSTALLED_MARKER" ] || [ -L "$INSTALLED_MARKER" ]; then
+            write_as_odoo "$INSTALLED_MARKER"
+        fi
+        ;;
+    redo | install)
+        if [ "$GATE_DECISION" = redo ]; then
+            gate_redo_line
+            odoo_drop_leftover
+        fi
+        echo -e "${YELLOW}[INFO]${NC} First-time initialization detected. Running setup..."
+        /clouve/odoo/installer/install.sh
+        # The marker images before 5.0.3 read, for the way back; then root's
+        # record, which removes S/installing.
+        write_as_odoo "$INSTALLED_MARKER"
+        gate_set installed
+        echo -e "${GREEN}[SUCCESS]${NC} Odoo initialization completed!"
+        ;;
+esac
 
 # ============================================================================
-# STEP 5: Update configuration (runs on every startup)
+# STEP 6: Update configuration (runs on every startup)
 # ============================================================================
 
 # Run the configuration update script to handle URL changes and other dynamic config
@@ -265,7 +378,7 @@ fi
 ( /clouve/odoo/installer/start-clouve-ops-sshd.sh & )
 
 # ============================================================================
-# STEP 6: Start Odoo, as the odoo user
+# STEP 7: Start Odoo, as the odoo user
 # ============================================================================
 
 echo -e "${GREEN}[SUCCESS]${NC} Odoo is ready to use!"
@@ -291,6 +404,8 @@ odoo_unset_secrets
 # restart: Odoo re-executes itself, still as odoo) and docker stop's SIGTERM.
 # "odoo ARGS" and "-ARGS" start Odoo with ARGS (CMD is "odoo"). Any other
 # command runs as given, as root.
+gate_limit_end
+standin_stop
 [ $# -gt 0 ] || set -- odoo
 case "$1" in
     odoo) shift; exec /usr/local/bin/odoo "$@" -c "$ODOO_CONF" ;;

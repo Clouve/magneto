@@ -21,7 +21,7 @@ The plugin automatically:
 - Shows field labels and types in the dropdown
 - Keeps the mapping on the question (its attribute `suitecrm_mappings_json`), which is what a sync reads
 
-The plugin's own table, `lime_survey_crm_mappings`, holds a copy of mappings. A new Customer Kit's install fills it with the demo survey's mappings, and the AI Assistant's `crm-link.sh map` writes it. A mapping you change in the question editor doesn't update the copy, and a sync never reads it.
+The plugin's own table, `lime_survey_crm_mappings`, holds a copy of mappings. A new Customer Kit's install fills it with the demo survey's mappings, the AI Assistant's `crm-link.sh map` writes it, and the plugin updates it when you save a question in the question editor. A sync never reads it.
 
 The plugin writes to Leads and Cases only, and only to fields that SuiteCRM lists for them. It refuses a mapping to anything else, when the mapping is saved and again when a response is sent.
 
@@ -130,7 +130,9 @@ Example:
 
 ### Multiple Choice Questions
 
-For multiple choice (radio/dropdown) questions, the selected option's code or text is sent to SuiteCRM.
+For list questions (radio buttons or a dropdown), a list field gets the selected option's code, and a text field its
+text. A multiple choice question (check boxes) reaches only a multienum field or a text field, and an array only a
+text field: the plugin's README says what each field type takes.
 
 Example:
 - Question Type: Radio buttons
@@ -196,6 +198,7 @@ Enable email validation on email questions to ensure valid addresses are sent to
 - Is the survey enabled for SuiteCRM integration?
 - Are required fields mapped (last_name for Leads, name for Cases)?
 - Is the plugin enabled globally?
+- Is there a `partial` row in the sync log for that response? Then no answer of the lead or case arrived: a rule left nothing (split_middle of a name of two words, for example), or a field's type didn't read the answer (a multiple choice mapped to a list field). Its message says which. Map one more field of that module, change the rule, or map the question to a field of another type.
 - With debug mode on, read the debug log: `docker exec <container> cat /var/www/html/tmp/runtime/suitecrm_integration.log`
 
 ### Issue: Wrong data in CRM fields
@@ -210,6 +213,8 @@ Enable email validation on email questions to ensure valid addresses are sent to
 **Check:**
 - Are those questions required in the survey?
 - Are respondents actually filling them out?
+- Does the mapping's rule leave nothing of the answer? split_middle does so for one or two words, email_domain for an address that ends in @, email_local for one that starts with @, and trim for spaces only.
+- Does another question's auto-generate rule fill the field? Its value stands alone in the field, and no other answer arrives there.
 - Check the sync log table: `SELECT * FROM lime_survey_crm_sync_log ORDER BY id DESC LIMIT 5;`
 
 ## Database Tables (v2.1)
@@ -217,13 +222,13 @@ Enable email validation on email questions to ensure valid addresses are sent to
 The plugin uses two database tables:
 
 ### `lime_survey_crm_mappings`
-A copy of questions' mappings, filled at a new Customer Kit's install and by the AI Assistant's `crm-link.sh map`. A mapping changed in the question editor isn't copied here. A sync reads the question's own attribute, not this table:
+A copy of questions' mappings, filled at a new Customer Kit's install, by the AI Assistant's `crm-link.sh map`, and when a question is saved in the question editor. A sync reads the question's own attribute, not this table:
 ```sql
 SELECT * FROM lime_survey_crm_mappings WHERE survey_id = YOUR_SURVEY_ID;
 ```
 
 ### `lime_survey_crm_sync_log`
-Logs every sync attempt. A failed one keeps what was sent and the error message. One that worked keeps the record's id only. The plugin removes rows older than 90 days:
+Logs every sync attempt. A failed one keeps what was sent and the error message. One that worked keeps the record's id only. A `partial` row is a lead or a case that was not made, because none of its answers arrived in a field: a mapping's rule left nothing, or the field's type in SuiteCRM didn't take the answer. It names each question and field, and the rule or the type, and keeps no answer. The plugin removes rows older than 90 days:
 ```sql
 SELECT id, response_id, crm_module, crm_record_id, sync_status, synced_at
 FROM lime_survey_crm_sync_log ORDER BY id DESC LIMIT 10;

@@ -212,7 +212,7 @@ The `update-config.sh` script runs automatically on every startup:
 
 **Check container logs**:
 ```bash
-docker logs gibbon_app | grep -A 20 "UPDATING CONFIGURATION"
+docker logs gibbon_app 2>&1 | grep -A 20 "UPDATING CONFIGURATION"
 ```
 
 You should see:
@@ -271,16 +271,14 @@ docker exec gibbon_mysql mysql -u gibbon -pgibbon_password gibbon -sN -e \
 - `GIBBON_ORGANISATION_INITIALS` - Organization initials
 - `DEMO_DATA` - Include demo data (Y/N)
 - `GIBBON_LOG_LEVEL` - Apache log level (debug, info, warn, error)
-- `GIBBON_TIMEZONE` - The school's time zone (default `America/Los_Angeles`); it also sets the install date the school years are worked out from
+- `GIBBON_TIMEZONE` - The school's time zone (default `America/Los_Angeles`). Gibbon's attendance, timetable and scheduled tasks follow it, and it sets the install date the school years are worked out from. The launch form asks for it and shows the browser's own zone (`{browser.timeZone}`). An old name becomes today's (`Asia/Calcutta` is `Asia/Kolkata`), and a city is enough (`London` is `Europe/London`), in any letter case. A name that isn't on the list in Gibbon's System Settings falls back to the default, with a line in the container's log. Only the first install reads it: afterwards an administrator changes it in Gibbon, under Admin, System Admin, System Settings
 
 Gibbon's seed data marks 2025-2026 as the Current school year whatever the date. So after the first install,
 `installer/school-year.sh` sets the years from the install date: the year that contains the date is Current (in the
 summer gap between two years, the coming year is), earlier years are Past and later ones Upcoming. If the date is past
 every seeded year, the missing years are added, and one Upcoming year always follows Current, because Gibbon's rollover
 needs one. Added years have no terms. The step runs only on a fresh volume, so existing installs keep their years.
-
-### Scheduled Tasks Configuration
-- `GIBBON_CRON_INTERVAL` - Crontab schedule for the Gibbon scheduled-tasks runner (default: `* * * * *`). See [Scheduled Tasks](#scheduled-tasks).
+When it can't set them, the install ends there, before it is recorded, and the next start installs again (D503-938).
 
 ### Magneto Agent Companion Configuration
 
@@ -325,26 +323,44 @@ environment:
 
 ## Scheduled Tasks
 
-Gibbon ships a set of CLI scripts under `/var/www/html/cli/` that send attendance digests, parent summaries, behaviour letters, library overdue notices, and similar notifications. Upstream prescribes one crontab entry per script at per-task cadences; this image bundles a cron daemon and a dispatcher wrapper that runs them at those cadences.
+Gibbon ships a set of CLI scripts under `/var/www/html/cli/` that write attendance digests, parent summaries, behaviour letters, overdue library notices and similar mail, and that keep the accounts and notices tidy. It has no scheduler of its own, so this image runs cron, and `installer/gibbon-cron.sh` starts each script at its hour.
 
 ### How it works
 
-- The container installs `cron` and renders `/etc/cron.d/gibbon-cron` at startup, invoking `/clouve/gibbon/installer/gibbon-cron.sh` on the `GIBBON_CRON_INTERVAL` schedule (default: every minute).
-- The wrapper guards on the Gibbon install sentinel (`/var/www/html/config.php`) — no CLI script runs until installation finishes.
-- Each tick, the wrapper iterates Gibbon's known CLI scripts and runs those whose per-task interval has elapsed, tracked via `/var/log/gibbon-cron.state/<script>.lastrun`.
-- Output (including timestamped `Started`/`Completed`/`Failed` banners) is appended to `/var/log/gibbon-cron.log` inside the container.
+- At the container's start, `/etc/cron.d/gibbon-cron` is written to run `/clouve/gibbon/installer/gibbon-cron.sh` every minute. Nothing runs until Gibbon is installed (`/var/www/html/config.php` is there).
+- Each task has a fixed hour in the site's own time zone, which is the one in Gibbon's System Settings. The weekly ones run on the school's last school day of the week, from Gibbon's Days of the Week (Friday when those can't be read). A new site's first week counts as run, so the first weekly mail goes the week after; when the site first starts at a weekend, that is the week that has just ended, and the mail goes on the coming one's last day. The table is below, and at the head of the script.
+- By itself a task starts only when the school can turn it off in Gibbon, when it writes only to staff who asked for it, or when it is one of the parents' two summaries. The other six wait for the school's yes: `gibbon-cron.sh waiting` says what each would do today, by count, and `gibbon-cron.sh on TASK` turns one on.
+- A task that writes to people never writes twice on one day. When the container starts after the task's hour, the task counts as run that day, because the mail may have gone before the restart. When that can't be recorded, because the volume is full, nothing starts until it can. It doesn't start after 8 PM either.
+- A copy of a site (a clone) has its source's people, so every task waits there. The copy is known by its namespace. `gibbon-cron.sh moved` takes over the source's choices when the copy replaces it.
+- `gibbon-cron.sh status` lists each task with its hour, whether it's on, and its last run. For the four tasks with a switch of their own in Gibbon it says when that switch is off.
+- The runs and the choices are root's, in `/var/www/html/.clouve-state` on the site's volume (`task-*`, `choice-*`, `tasks-site`), so a new container knows them. The output and a line for each start and end go to `/var/log/gibbon-cron.log`.
 
-### Configuration
+| Task | When | Writes to | Starts |
+|---|---|---|---|
+| `userAdmin_statusCheckAndFix` | daily, 1 AM | the admin; sets people to Left or Full | after a yes |
+| `userAdmin_removeStaleNotifications` | daily, 1 AM | the admin; deletes notices over 3 months old | after a yes |
+| `behaviour_lettersNegative`, `behaviour_lettersPositive` | daily, 7 AM | parents | by itself; the switch is in Gibbon's Behaviour Settings, and off on a new site |
+| `library_overdueNotification` | daily, 7 AM | whoever has the item | after a yes |
+| `finance_studentPettyCashNotification`, `finance_staffPettyCashNotification` | daily, 7 AM | parents; staff | after a yes |
+| `staff_FirstAidExpiryNotification` | daily, 7 AM | staff who asked for it | by itself |
+| `attendance_dailyIncompleteEmail`, `attendance_dailyIncompleteEmail_byClass` | daily, 10 AM | tutors and teachers with attendance missing | by itself; the switches are in Gibbon's Attendance Settings |
+| `behaviour_dailySummaryEmail` | daily, 4 PM | staff who asked for it | by itself |
+| `schoolAdmin_parentDailyEmailSummary` | daily, 4 PM | every parent who gets mail | by itself |
+| `schoolAdmin_tutorDailyEmailSummary` | daily, 4 PM | tutors and heads of year | after a yes |
+| `attendance_weeklySummaryEmail` | weekly, 4 PM | staff who asked for it | by itself |
+| `schoolAdmin_parentWeeklyEmailSummary` | weekly, 4 PM | every parent who gets mail | by itself |
 
-```yaml
-environment:
-  # Every minute (default — wrapper decides per-task cadence)
-  GIBBON_CRON_INTERVAL: "* * * * *"
-  # Every 5 minutes instead
-  # GIBBON_CRON_INTERVAL: "*/5 * * * *"
-```
+The behaviour letters look at a student's records of the whole school year. When they haven't run the day before, or the school has changed their levels, `gibbon-tasks.php` first gives each student a starting line at today's number of records. So a parent gets a letter only after the student's next record.
 
-Malformed 5-field expressions fall back to the default with a warning at container start.
+`installer/gibbon-repairs.sh` repairs five lines of Gibbon 30.0.01's own code that these tasks need, in the image and on a site whose file is still Gibbon's own. The build fails when a new Gibbon version doesn't have those lines, so look at each repair when you upgrade Gibbon.
+
+`bash tests/gibbon-tasks.test.sh` tests the rules in the image, and then each task on a real Gibbon with a demo school.
+
+### The hours
+
+The hours in the table can't be changed one by one. They all follow the time zone in Gibbon's System Settings, so set that right first. A school that doesn't want a summary turns that one off: `gibbon-cron.sh off schoolAdmin_parentDailyEmailSummary`.
+
+`GIBBON_CRON_INTERVAL` no longer does anything. Until 5.0.4 it was cron's schedule, and a school could use it to choose the hour of the parents' summaries (`0 6 * * *`, in UTC). A site that still has one in its settings gets a line about it in its start's log.
 
 ### Verification
 
@@ -354,6 +370,12 @@ docker exec gibbon_app service cron status
 
 # Confirm the crontab was rendered
 docker exec gibbon_app cat /etc/cron.d/gibbon-cron
+
+# Each task: when it runs, whether it is on, and its last run
+docker exec gibbon_app /clouve/gibbon/installer/gibbon-cron.sh status
+
+# The tasks that wait for a yes, and what each would do today
+docker exec gibbon_app /clouve/gibbon/installer/gibbon-cron.sh waiting
 
 # Follow the scheduler log
 docker exec gibbon_app tail -F /var/log/gibbon-cron.log
@@ -432,7 +454,7 @@ The Gibbon image supports integration with Moodle through multi-part environment
 
 1. **Multi-Part SQL Collection**: The entrypoint script automatically detects and concatenates all `GIBBON_INTEGRATION_SQL_*` environment variables in sequential order (1, 2, 3, ...).
 
-2. **Idempotency**: Integration setup runs only once. A marker file is created at `$INSTALLED_VERSIONS_PATH/.moodle-integration-setup` to prevent re-execution on container restarts.
+2. **Idempotency**: Integration setup runs at every start until it succeeds, as Moodle's half does, so a site recorded without the views gets them and SQL that fails is tried again at the next start (D503-921). Once it succeeds, a marker file at `$INSTALLED_VERSIONS_PATH/.moodle-integration-setup` keeps later starts from running it again.
 
 3. **Database Views Created**:
    - `moodleUser` - Exposes Gibbon users (students and staff) for Moodle SSO authentication
@@ -535,7 +557,7 @@ Verifying integration views...
 
 Gibbon copies its code, `vendor/` included, onto the site's volume at install, and again only when its version
 changes. An image can carry newer PHP libraries than the ones a site of the same Gibbon version was installed with:
-Clouve's images carry twig/twig 3.31.1 and phpoffice/phpspreadsheet 1.30.8 (4.5.6's images had 3.30.0 and 1.30.7),
+Clouve's images carry twig/twig 3.32.1 and phpoffice/phpspreadsheet 1.30.8 (4.5.6's images had 3.30.0 and 1.30.7),
 for critical advisories in the bundle's 3.11.3 and 1.30.0. So at every start, before Apache,
 `installer/refresh-vendor.sh` puts the image's `vendor/` on a site that runs the image's Gibbon version, when the
 site's `vendor/` is still the one a Clouve image put there:
@@ -576,12 +598,19 @@ never reads or writes through such a link (`installer/root-paths.sh`, `tests/gib
   and write bits). A link, a folder or a pipe at `config.php` is left as it is, and the log says `⚠ Warning:
   /var/www/html/config.php is a link or not a regular file, so its database settings were not updated`. The URL update
   still runs. Such a site can't reach its database after a password rotation until `config.php` is a plain file again.
-- Gibbon's installer (`auto.php`) runs as www-data, without `CLOUVE_OPS_PASSWORD`, because it loads `config.php`, and
-  a site that is installed again (its `clouve/installed/` removed) still has its own. After a new install,
-  `config.php` belongs to www-data, as after any upgrade (an upgrade also gives it mode 755).
-- Nothing the start runs as www-data gets `CLOUVE_OPS_PASSWORD`: the installer, the `chmod` of an upgrade's copy and
-  of the cache cleanup, and cron's PHP all run under `env -u CLOUVE_OPS_PASSWORD`, and so does `update-config.sh`.
-  Any process of www-data's can read another one's environment in `/proc`.
+- Gibbon's installer (`auto.php`) runs as www-data, through `as_site_user` (`installer/site-user.sh`, the Moodle
+  image's function: every exported name but a keep-list of Gibbon's settings is unset first), because it loads
+  `config.php`, and a site that is installed again (its `clouve/installed/` removed) still has its own. It reads the
+  database's password and the admin's on its stdin. After a new install, `config.php` belongs to www-data, as after
+  any upgrade (an upgrade also gives it mode 755).
+- Nothing the start runs gets `CLOUVE_OPS_PASSWORD`, the owner's password (`GIBBON_PASSWORD`) or the database's
+  (`DB_PASSWORD`) in its environment, from 5.0.3 (D503-134): tini is PID 1 and keeps the container's environment for
+  the AI Assistant, and the start, its child, copies the three into shell variables it never exports and unsets them
+  before its first step. The install gets both passwords on its stdin; the database wait, `update-config.sh`,
+  `school-year.sh` and the Education Kit's checks get the database password for their call only; the clouve-ops sshd
+  gets its password on its stdin (or, after the set-up's limit stops the start, from PID 1's environment:
+  `start-clouve-ops-sshd.sh --from-pid1`). Apache is tini's child and holds none of them, nor does cron. Any process of
+  www-data's can read another one's environment in `/proc`. `tests/admin-password.test.sh gibbon` checks all of this.
 - After each step that runs something as www-data (the installer, an upgrade's copy, the cache cleanup,
   `update-config.sh`), the start ends every process of www-data's that is still running (`installer/www-data.sh`, the
   Moodle image's functions: one SIGKILL to all of them, sent by a process that www-data's processes can't signal, then
@@ -625,7 +654,7 @@ never reads or writes through such a link (`installer/root-paths.sh`, `tests/gib
 - ✅ **Data Persistence**: Across container restarts.
 - ✅ **PHP 8.3 with Apache**: All required PHP extensions pre-installed.
 - ✅ **Moodle Integration**: Optional database views for SSO and course synchronization.
-- ✅ **Scheduled Tasks**: In-container cron daemon dispatching Gibbon's CLI scripts at upstream cadences.
+- ✅ **Scheduled Tasks**: cron in the container runs Gibbon's CLI scripts, each at its hour in the school's time zone.
 
 ## Verification
 
@@ -640,7 +669,7 @@ docker-compose ps
 docker-compose logs -f gibbon
 
 # Configuration update logs
-docker logs gibbon_app | grep -A 20 "UPDATING CONFIGURATION"
+docker logs gibbon_app 2>&1 | grep -A 20 "UPDATING CONFIGURATION"
 ```
 
 ### Test Gibbon
@@ -760,7 +789,7 @@ docker-compose restart gibbon
 docker exec gibbon_app ls -la /clouve/gibbon/installer/update-config.sh
 
 # 3. Check container logs for errors
-docker logs gibbon_app | grep "UPDATING CONFIGURATION"
+docker logs gibbon_app 2>&1 | grep "UPDATING CONFIGURATION"
 
 # 4. Verify database connectivity
 docker exec gibbon_app mysqladmin ping -h"$DB_HOST" -u"$DB_USER" -p"$DB_PASSWORD"
@@ -896,11 +925,15 @@ The `clv-docker-compose.yml` file contains Clouve-specific extensions for market
 
 - `image/Dockerfile` - Custom Gibbon Docker image definition. Now also installs `openssh-server` + `sudo` and creates the `clouve-ops` operator account.
 - `image/installer/entrypoint.sh` - Container entrypoint (install/upgrade/config-update + cron + clouve-ops sshd bring-up).
-- `image/installer/gibbon-cron.sh` - Scheduled-tasks dispatcher (invoked by cron).
+- `image/installer/gibbon-cron.sh` - The scheduled tasks' runner, started by cron, and its commands (`status`, `waiting`, `on`, `off`, `moved`).
+- `image/installer/gibbon-tasks.php` - What the runner asks Gibbon: the time, the counts and the letters' starting line.
+- `image/installer/gibbon-repairs.sh` - Repairs of five lines of Gibbon's own that the tasks need.
+- `image/installer/time-zone.php` - The time zone typed at the launch, as Gibbon writes it.
 - `image/installer/update-config.sh` - Configuration update script.
 - `image/installer/root-paths.sh` - The checks the entrypoint uses for its reads and writes on the site's volume
   (see "What the start does on the site's volume"). The ownCloud image has the same file.
-- `image/installer/start-clouve-ops-sshd.sh` - Applies the per-pod `CLOUVE_OPS_PASSWORD` to the `clouve-ops` user via `chpasswd`, then `exec`s `sshd -D`.
+- `image/installer/start-clouve-ops-sshd.sh` - Applies the per-pod clouve-ops password, read on its stdin (or with `--from-pid1` from PID 1's environment, where tini keeps `CLOUVE_OPS_PASSWORD`), to the `clouve-ops` user via `chpasswd`, then `exec`s `sshd -D`.
+- `image/installer/site-user.sh` - `as_site_user`: runs a command as www-data with a keep-list environment (the Moodle image's function).
 - `image/installer/clouve-ops-sshd.conf` - sshd_config drop-in (password-only auth, no root login, only `clouve-ops` allowed).
 
 **`gibbon-mysql` image (Oracle Linux 9 + MySQL 8.0)**

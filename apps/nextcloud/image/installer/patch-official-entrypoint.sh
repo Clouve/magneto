@@ -1,7 +1,8 @@
 #!/bin/bash
-# Two edits to the official entrypoint (/entrypoint.sh of nextcloud:35.0.2-apache), made at build time: the Dockerfile
-# runs this as root on that file. Each edit replaces one whole line. The script makes both on a copy, and writes the
-# file only when each line was there exactly once, so an upstream change fails the build instead of shipping unpatched.
+# Three edits to the official entrypoint (/entrypoint.sh of nextcloud:35.0.2-apache), made at build time: the Dockerfile
+# runs this as root on that file. Each edit replaces one whole line. The script makes all three on a copy, and writes
+# the file only when each line was there exactly once, so an upstream change fails the build instead of shipping
+# unpatched.
 #
 #   1. The init lock is opened read-only. Upstream opens /var/www/html/nextcloud-init-sync.lock as root with `9>`, which
 #      creates, truncates and follows a symlink. The file and its folder are www-data's, so www-data could put a symlink
@@ -11,9 +12,12 @@
 #      root, and version.php is www-data's: any code www-data put in it would run as root at the next start. The edit
 #      runs it through upstream's own run_as, as upstream runs occ, with PHP's messages on stderr, and stops the start
 #      unless what it prints is a version number (digits and dots), since the value goes on into version comparisons.
+#   3. The install runs Clouve's occ-install.sh. Upstream runs `occ maintenance:install` with the admin's and the
+#      database's passwords on its command line, which every process in the container can read (D503-139).
+#      occ-install.sh gives them to occ on its stdin instead (release 5.0.3). The retry loop around it stays.
 #
 # Usage: patch-official-entrypoint.sh FILE
-# Exit status: 0 when both edits are made; 1 when a line is missing or there more than once (the file is unchanged);
+# Exit status: 0 when all three edits are made; 1 when a line is missing or there more than once (the file is unchanged);
 # 64 without FILE.
 
 set -euo pipefail
@@ -59,6 +63,11 @@ IFS= read -r -d '' new_version <<'EOF' || :
             esac
 EOF
 replace "${old_version%$'\n'}" "${new_version%$'\n'}"
+
+# 3. The install, through occ-install.sh. Upstream's line ends with a space.
+# shellcheck disable=SC2016  # upstream's sh code, kept as it is
+replace '                        until  [ "$try" -gt "$max_retries" ] || run_as "php /var/www/html/occ maintenance:install $install_options" ' \
+    '                        until  [ "$try" -gt "$max_retries" ] || /clouve/nextcloud/installer/occ-install.sh'
 
 # The file keeps its owner and mode: its content is written over, it is not replaced.
 cat -- "$copy" >"$file"

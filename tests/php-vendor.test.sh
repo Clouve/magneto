@@ -50,7 +50,7 @@ OLD_REF=0a9c049
 
 declare -A PKG_DIR=([gibbon]=/clouve/gibbon/gibbon-30.0.01 [moodle]=/clouve/moodle/moodle-5.3)
 declare -A EXPECT=(
-  [gibbon]="twig/twig=v3.31.1 phpoffice/phpspreadsheet=1.30.8"
+  [gibbon]="twig/twig=v3.32.1 phpoffice/phpspreadsheet=1.30.8"
   [moodle]="mtdowling/jmespath.php=2.9.2"
 )
 # Packages that may differ from the old image: the updated ones and the dependencies Composer had to move with them.
@@ -100,7 +100,12 @@ fail() { printf '  %sFAIL%s %s\n' "$RED" "$RESET" "$1"; FAILED=1; }
 
 # The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
 # shellcheck source=lib/early-grep.sh
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
 . "$SCRIPT_DIR/lib/early-grep.sh"
+# apache_ready: when Apache serves (PID 1 up to 5.0.2, tini's apache2 child from 5.0.3), and APACHE_PID
+# shellcheck source=lib/apache-ready.sh
+. "$SCRIPT_DIR/lib/apache-ready.sh"
 early_grep_check pass fail "$SCRIPT_DIR/php-vendor.test.sh" || fail "tests/lib/early-grep.sh is there and runs"
 
 assert_eq() { if [[ "$2" == "$3" ]]; then pass "$1"; else
@@ -224,7 +229,7 @@ volume_args() {
 }
 
 # start APP SUFFIX: the database and the app from IMAGE[db SUFFIX] and IMAGE[app SUFFIX] on the app's volumes, then
-# waits until Apache is PID 1 and answers. SUFFIX is "" or "-old".
+# waits until Apache serves (tests/lib/apache-ready.sh) and answers. SUFFIX is "" or "-old".
 start() {
   local app="$1" sfx="$2" db="${DB_OF[$1]}" D="${PREFIX}$1-db" A="${PREFIX}$1" deadline
   local -a dbv appv
@@ -239,7 +244,7 @@ start() {
 wait_ready() {
   local deadline=$((SECONDS + READY_SECONDS))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if [ "$(docker exec "$1" cat /proc/1/comm 2>/dev/null)" = apache2 ] &&
+    if apache_ready "$1" &&
        docker exec "$1" curl -s -o /dev/null http://localhost/ 2>/dev/null; then
       return 0
     fi
@@ -303,7 +308,8 @@ for app in "${APPS[@]}"; do
   if ! start "$app" ""; then fail "the new image starts on the old site's volumes"; stop "$app"; remove_test_things; continue; fi
   pass "the new image starts on the old site's volumes"
   A="${PREFIX}$app"
-  assert_eq "the log says once that vendor/ was refreshed" 1 "$(docker logs "$A" 2>&1 | grep -cxF -- "$vendor_line")"
+  whole_log "$A"
+  assert_eq "the log says once that vendor/ was refreshed" 1 "$(grep -cxF -- "$vendor_line" <<< "$DOCKER_LOG")"
   site_list="$(docker exec "$A" php -n -r "$read_packages" -- /var/www/html/vendor/composer/installed.json | sort)"
   for want in ${EXPECT[$app]}; do
     assert_eq "the site's vendor/ has ${want%%=*} ${want#*=}" "$want" "$(grep -x -- "${want%%=*}=.*" <<< "$site_list")"
@@ -313,7 +319,8 @@ for app in "${APPS[@]}"; do
     "$(docker exec "$A" cut -d' ' -f1 /var/www/html/clouve/installed/vendor-id 2>/dev/null)"
   docker restart "$A" >/dev/null
   if wait_ready "$A"; then pass "a restart starts"; else fail "a restart starts"; fi
-  assert_eq "a restart doesn't copy vendor/ again" 1 "$(docker logs "$A" 2>&1 | grep -cxF -- "$vendor_line")"
+  whole_log "$A"
+  assert_eq "a restart doesn't copy vendor/ again" 1 "$(grep -cxF -- "$vendor_line" <<< "$DOCKER_LOG")"
 
   # The site still works.
   if [ "$app" = gibbon ]; then
@@ -356,7 +363,8 @@ for app in "${APPS[@]}"; do
     esac
     assert_eq "PhpSpreadsheet reads the exported file back (its readers, as Import From File uses them)" "read ok" \
       "$(grep '^read ' <<< "$out")"
-    if grep -qE 'PHP (Fatal|Parse) error|Twig\\Error' < <(docker logs "$A" 2>&1); then
+    whole_log "$A"
+    if grep -qE 'PHP (Fatal|Parse) error|Twig\\Error' <<< "$DOCKER_LOG"; then
       fail "the container's log has no PHP fatal or Twig error"
     else
       pass "the container's log has no PHP fatal or Twig error"

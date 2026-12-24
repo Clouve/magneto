@@ -8,6 +8,8 @@
 #   2. From parent directory with path: ./stop.sh <relative-path> [--cleanup]
 #   3. From app/bundle directory: ../stop.sh [--cleanup]
 #   4. From app/bundle directory: ../../stop.sh [--cleanup]
+#   -h or --help, alone, prints this. Any other argument it doesn't take, or a second app or bundle, is
+#   refused with status 2 before Compose runs (D503-1306).
 #
 # Options:
 #   --cleanup, -v    Also remove volumes (deletes all data)
@@ -20,6 +22,27 @@
 #   cd apps/wordpress && ../../stop.sh   # Stop from within app directory
 
 set -e
+
+refuse_argument() {
+    echo "✗ stop.sh doesn't take $1 there. Nothing was changed." >&2
+    echo "Usage: $0 [app-or-bundle-name] [--cleanup|-v] ($0 --help says more)" >&2
+    exit 2
+}
+case "$#:${1:-}" in
+    1:-h | 1:--help)
+        awk 'NR > 1 && /^#/ { s = 1; sub(/^# ?/, ""); print; next } s { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+esac
+arg_at=0
+for arg in "$@"; do
+    arg_at=$((arg_at + 1))
+    case "$arg" in
+        --cleanup | -v) ;;
+        -*) refuse_argument "$arg" ;;
+        *) [ "$arg_at" -eq 1 ] || refuse_argument "$arg" ;;
+    esac
+done
 
 # ============================================================================
 # Determine working directory
@@ -112,9 +135,7 @@ for arg in "$@"; do
             REMOVE_VOLUMES=true
             ;;
         *)
-            echo "Unknown argument: $arg"
-            echo "Usage: $0 [app-or-bundle-name] [--cleanup|-v]"
-            exit 1
+            refuse_argument "$arg"
             ;;
     esac
 done

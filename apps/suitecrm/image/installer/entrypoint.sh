@@ -1,26 +1,30 @@
 #!/bin/bash
 # Entrypoint of the SuiteCRM image. It runs as root, gets the volume and SuiteCRM ready, and then becomes Apache,
-# which is PID 1 from then on. In order:
+# tini's child, with tini PID 1 for the container's life (release 5.0.3). In order:
 #
 #   0. It checks the variables it can't work without, and runs itself a second time with the database settings
 #      under the names the AI Assistant's persona uses: SUITECRM_DB_HOST, _PORT, _NAME, _USER and _PASSWORD.
 #      The AI Assistant reads this container's environment once, from /proc/1/environ, as soon as sshd answers,
 #      and /proc/1/environ shows what a program was started with, not what it exported later. So only a new
-#      exec puts the names there.
+#      exec puts the names there. Then, as PID 1, it execs tini, which keeps that environment (the passwords
+#      included) and runs this script again as its child. The child sets its trap, keeps each password it needs
+#      in a shell variable it never exports, and takes every password out of its environment: the owner's
+#      (SUITECRM_ADMIN_PASSWORD), CLOUVE_OPS_PASSWORD, CLV_CRM_LINK_SECRET and the database's. Nothing it starts
+#      inherits one. A step that needs one gets it on its stdin: the sshd start, install.sh (and through it
+#      SuiteCRM's installer), settings.php. Under Docker's own --init this script isn't PID 1 and goes on at once.
 #   1. The clouve-ops sshd for the AI Assistant, when the platform set CLOUVE_OPS_PASSWORD. It answers during an
-#      install and an upgrade too. Then CLOUVE_OPS_PASSWORD leaves this environment, so nothing started later
-#      has it: not Apache (PHP's getenv() reads Apache's environment), not the background jobs.
+#      install and an upgrade too.
 #   2. Apache's worker limit follows the container's memory limit.
-#   3. The volume's top folder becomes www-data's when it is root's, as on a new cluster disk.
+#   3. An earlier start's note for the AI Assistant goes. Nothing else on the volume changes before step 5.
 #   4. It starts the stand-in for the health check and waits for the database, up to 5 minutes. The stand-in
 #      answers the platform's probe from here until Apache takes the port, at every start, so a slow database,
 #      an install or an upgrade never gets the container restarted in the middle.
 #   5. It decides what the volume holds, from VERSION on the volume, the image's version, the version row in
 #      the database and the state an earlier start left in root's state folder:
 #        the AI Assistant's restore is under way   it waits until the restore's marker is gone
-#        no SuiteCRM, no tables                    a new install (install.sh)
-#        no SuiteCRM, but tables                   it stops. SuiteCRM's installer would drop that database
+#        a new volume and no tables                a new install (install.sh)
 #        an install that was cut off               it clears what that install left and installs again
+#        no SuiteCRM, on any other volume          the install gate stops the start (below)
 #        the image's version, finished             nothing to do
 #        an older version                          the in-place upgrade (upgrade.sh)
 #        an upgrade that was cut off               upgrade.sh picks it up, from its state file or its backup
@@ -28,6 +32,8 @@
 #        a newer version                           it stops. This image can't run it
 #        between two versions, nothing to go by    it waits for a person (below)
 #        SuiteCRM, but a database without tables   it waits for a person
+#      An install needs the owner's password, and the record says installing before the first write. A volume's top
+#      folder that is root's, as on a new cluster disk, becomes www-data's only once the start goes on.
 #   6. It writes the database settings and the site address from the environment into SuiteCRM's own files,
 #      makes www-data an allowed cron user, removes config_si.php wherever one is left, and closes the OAuth2
 #      keys, the key that encrypts stored passwords and the settings files to others.
@@ -43,6 +49,11 @@
 # waits for staff or the AI Assistant. To the platform such a container looks healthy, so that line is what an
 # alert has to look for. When what it waits for has changed, the start goes on by itself.
 #
+# The install gate (install-gate.sh, and "the install gate" in lib.sh). SuiteCRM is installed on a volume once: root's
+# record in the state folder says so, and no start installs there again, whatever is gone. Such a start logs one
+# [clouve-start] STOPPED line, leaves the note and waits like the starts above (README.md, "When a start stops at the
+# install gate").
+#
 # A stop request (SIGTERM, or SIGWINCH, which is this image's stop signal) ends the start within seconds, with
 # status 0. An install or an upgrade under way is told to stop too, and the next start picks it up.
 #
@@ -51,11 +62,14 @@
 set -u
 
 installer=/clouve/suitecrm/installer
+# The signal writer comes first, before anything that can fork (D503-570, installer/clouve-signal.sh): from here on
+# this shell's stdout, and that of everything it starts, is the container's stderr, and only signal_line reaches the
+# container's stdout. The run again through exec below, and tini's child, find the writer alive and only move stdout.
+# shellcheck source=clouve-signal.sh
+. "$installer/clouve-signal.sh" || { printf '[suitecrm] ERROR: cannot read %s\n' "$installer/clouve-signal.sh" >&2; exit 1; }
+signal_start
 # shellcheck source=lib.sh
 . "$installer/lib.sh" || { printf '[suitecrm] ERROR: cannot read %s\n' "$installer/lib.sh" >&2; exit 1; }
-# A copy of the database password for www-data's database client that a cut-off way back left behind (upgrade.sh
-# removes its own on every exit). /run outlives a restart of the same container.
-sc_db_cnf_www_drop
 
 # --- 0. the variables, and the names the AI Assistant reads ----------------------------------------------------------
 
@@ -81,6 +95,18 @@ for name in HOST PORT NAME USER PASSWORD; do
         exec "$0" "$@"
     fi
 done
+# tini becomes PID 1 and keeps this environment for the container's life: the AI Assistant reads it there. It runs
+# this script again as its child, passes the image's stop signal on to it (and then to Apache), and reaps what SSH
+# sessions leave behind.
+if [ "$$" = 1 ]; then
+    # Up to 5.0.2 Apache was PID 1, and its start-up (apache2-foreground) exported Apache's settings from envvars
+    # first, so PID 1 held them, and LANG. The AI Assistant's fetch took them from there, so PID 1 gets them here.
+    if [ -f "${APACHE_ENVVARS:-/etc/apache2/envvars}" ]; then
+        # shellcheck source=/dev/null  # the base image's file
+        . "${APACHE_ENVVARS:-/etc/apache2/envvars}"
+    fi
+    exec /usr/bin/tini -- "$0" "$@"
+fi
 
 # --- a stop request ---------------------------------------------------------------------------------------------------
 
@@ -89,9 +115,28 @@ done
 # session of their own (run_job), so a stop request can be passed on to them and to everything they started,
 # and to nothing else.
 stop_asked=0
+gate_stopped=''
 job_pid=''
 job_rc=0
 trap 'stop_asked=1' TERM INT WINCH
+
+# --- the passwords ----------------------------------------------------------------------------------------------------
+
+# Each password this start needs, in a shell variable that is never exported, and then none left in the environment:
+# no process started from here on holds one (tests/admin-password.test.sh). install.sh gets the owner's and the
+# database's on stdin (run_job --feed), sshd's start gets CLOUVE_OPS_PASSWORD on stdin, and every step that needs
+# the database's gets it from sc_db_password: the database wait, settings.php (on stdin) and the upgrade's dumps
+# (the options file in /run/clouve, root's).
+unset sc_admin_password sc_ops_password SC_DB_PW sc_link_secret
+sc_admin_password=${SUITECRM_ADMIN_PASSWORD-}
+sc_ops_password=${CLOUVE_OPS_PASSWORD-}
+sc_link_secret=${CLV_CRM_LINK_SECRET-}
+SC_DB_PW=$DATABASE_PASSWORD
+unset SUITECRM_ADMIN_PASSWORD CLOUVE_OPS_PASSWORD CLV_CRM_LINK_SECRET DATABASE_PASSWORD SUITECRM_DB_PASSWORD
+# A copy of the database password for www-data's database client that a cut-off way back left behind (upgrade.sh
+# removes its own on every exit). /run outlives a restart of the same container. Removed after the unset: the
+# rm, started before it, would hold the passwords (I2). Nothing of www-data's has run yet.
+sc_db_cnf_www_drop
 
 # pause SECONDS: sleeps, unless a stop request comes first.
 pause() {
@@ -110,15 +155,21 @@ stopped() {
         done
     fi
     [ -z "$SC_STANDIN_PID" ] || kill "$SC_STANDIN_PID" 2> /dev/null
-    # A container that stops is not waiting any more.
-    sc_attention_clear
+    # A container that stops is not waiting any more. The install gate's note stays: the next start keeps its since.
+    [ -n "$gate_stopped" ] || sc_attention_clear
     sc_log "stopped"
     exit 0
 }
 
-# run_job COMMAND...: runs install.sh or upgrade.sh and waits for it. Sets job_rc to its exit status.
+# run_job [--feed] COMMAND...: runs install.sh or upgrade.sh and waits for it. Sets job_rc to its exit status. With
+# --feed the command reads the owner's password and the database password on its stdin, one line each.
 run_job() {
-    setsid "$@" &
+    if [ "$1" = --feed ]; then
+        shift
+        setsid "$@" < <(printf '%s\n%s\n' "$sc_admin_password" "$SC_DB_PW") &
+    else
+        setsid "$@" &
+    fi
     job_pid=$!
     while :; do
         job_rc=0
@@ -138,14 +189,17 @@ sc_log "SuiteCRM image $image_version (build $(sc_image_build))"
 
 # --- 1. the clouve-ops sshd ------------------------------------------------------------------------------------------
 
-if [ -n "${CLOUVE_OPS_PASSWORD-}" ]; then
-    "$installer/start-clouve-ops-sshd.sh" &
+sc_has_assistant=no
+if [ -n "$sc_ops_password" ]; then
+    # shellcheck disable=SC2034  # lib.sh's sc_standin_page reads it
+    sc_has_assistant=yes
+    # On its stdin: the password signs in as clouve-ops, who has passwordless sudo, so no process but tini holds it
+    # in its environment (tests/app-ops-password.test.sh, tests/admin-password.test.sh).
+    "$installer/start-clouve-ops-sshd.sh" < <(printf '%s\n' "$sc_ops_password") &
 else
     sc_log "CLOUVE_OPS_PASSWORD is not set, so the clouve-ops sshd is not started (a deployment without the AI Assistant)"
 fi
-# The sshd start has its own copy. Nothing started from here on may have it: the password signs in as clouve-ops,
-# who has passwordless sudo (tests/app-ops-password.test.sh).
-unset CLOUVE_OPS_PASSWORD
+unset sc_ops_password
 
 # --- 2. Apache's worker limit ----------------------------------------------------------------------------------------
 
@@ -160,10 +214,11 @@ else
     sc_warn "could not write $mpm_conf, so Apache keeps its default of 150 workers"
 fi
 
-# --- 3. the volume's top folder --------------------------------------------------------------------------------------
+# --- 3. the note of an earlier start ---------------------------------------------------------------------------------
 
-sc_claim_new_volume "$SC_ROOT" || exit 1
-# The note of an earlier start that waited no longer holds: this start looks at the site anew.
+# It no longer holds: this start looks at the site anew. When it stops again, its line and note give the time the first
+# stop began. Nothing else on the volume changes before the decision (step 5), the top folder's owner included.
+SC_STOP_SINCE=$(sc_stop_since)
 sc_attention_clear
 
 # --- 4. the stand-in and the database --------------------------------------------------------------------------------
@@ -215,7 +270,7 @@ stop() {
 
 # failed_line FROM REASON: the line staff and alerts look for.
 failed_line() {
-    printf '[clouve-upgrade] FAILED suitecrm %s -> %s: %s\n' "$1" "$image_version" "$2" >&2
+    signal_line "[clouve-upgrade] FAILED suitecrm $1 -> $image_version: $2"
 }
 
 # restore_wait: the AI Assistant's restore writes tmp/clouve-backup/restore-in-progress before it changes anything
@@ -254,12 +309,21 @@ facts() {
     } > "$1" 2>&1
 }
 
-# wait_for_staff: the start found a site that it must not start and that a person has to repair. Its FAILED
+# wait_for_staff [WHAT]: the start found a site that it must not start and that a person has to repair. Its FAILED
 # line says what. The container stays up, and the start looks again as soon as something has changed. Every
 # read here runs in the background with a wait, so that a stop request never has to wait for the database.
+# WHAT stopped: the install gate stopped the start, and its STOPPED line is the one line that Clouve's site-stopped
+# alert counts, so this logs the rest beside it, not as a signal line. limit: the same for an install that ran past its
+# limit, which only a restart (or a restore) ends: what the hung install's last statement still changes in the database
+# must not start the install over.
 wait_for_staff() {
+    gate_stopped=${1:-}
     sc_standin_page attention
-    sc_log "SuiteCRM is not started. The container stays up so that the site can be repaired: the page says that it needs attention, and the clouve-ops sshd is up. The line above says what was found, and README.md, \"Staff runbook\", says what to do. The start goes on by itself once that is done. A restart does the same."
+    if [ -n "${1:-}" ]; then
+        sc_log "the container stays up: the page says that SuiteCRM needs attention, and the clouve-ops sshd is up. README.md, \"When a start stops at the install gate\", says what to do."
+    else
+        sc_signal "SuiteCRM is not started. The container stays up so that the site can be repaired: the page says that it needs attention, and the clouve-ops sshd is up. The line above says what was found, and README.md, \"Staff runbook\", says what to do. The start goes on by itself once that is done. A restart does the same."
+    fi
     facts "$SC_RUN/facts.seen" &
     wait "$!" 2> /dev/null
     stopped
@@ -267,6 +331,7 @@ wait_for_staff() {
         pause 10
         stopped
         if sc_state_has restore-in-progress; then break; fi
+        if [ "${1:-}" = limit ]; then continue; fi
         # A command staff run by hand (upgrade.sh --finish-as-is) holds this lock until it is done.
         if ! flock -n "$SC_RUN/upgrade.lock" true 2> /dev/null; then continue; fi
         facts "$SC_RUN/facts.now" &
@@ -275,15 +340,41 @@ wait_for_staff() {
         cmp -s "$SC_RUN/facts.seen" "$SC_RUN/facts.now" || break
     done
     rm -f -- "$SC_RUN/facts.seen" "$SC_RUN/facts.now"
+    gate_stopped=''
     sc_attention_clear
     sc_standin_page starting
     sc_log "the volume or the database has changed, so the start looks at the site again"
 }
 
-# decide: sets action (install, reinstall, upgrade, hold, ready or wait) from the state folder and the site's
-# own facts. For wait it sets wait_from and wait_why. It changes nothing but a backup that was cut off.
+# gate_stops REASON: the install gate stops this start: the STOPPED line and the note (install-gate.sh), and action
+# stopped. gate_stops_gone WHAT: the same for a site that is recorded or can be seen, with WHAT gone. The reason ends
+# with the restore from a backup, because only a backup has it.
+gate_stops() {
+    SC_STOP_SINCE=$(_gate_stop_since)
+    _gate_stop_log "$1" "$SC_STOP_SINCE" none "$image_version" "$(gate_time last-good)"
+    action=stopped
+}
+gate_stops_gone() {
+    SC_STOP_SINCE=$(_gate_stop_since)
+    # shellcheck disable=SC2034  # gate_stop reads it
+    GATE_GONE=$1
+    gate_stop none "$image_version"
+    action=stopped
+}
+
+# password_there: status 0 when the deployment gives the owner's password. Otherwise the start stops, with nothing
+# written but the note (gate_password_check, which names the setting).
+password_there() {
+    local SUITECRM_ADMIN_PASSWORD=$sc_admin_password
+    SC_STOP_SINCE=$(_gate_stop_since)
+    gate_password_check SUITECRM_ADMIN_PASSWORD none "$image_version"
+}
+
+# decide: sets action (install, reinstall, upgrade, hold, ready, wait or stopped) from the state folder and the site's
+# own facts. For wait it sets wait_from and wait_why; for stopped the line and the note are out already. It changes
+# nothing but a backup that was cut off and a stamp that an installed site no longer needs.
 decide() {
-    local stamp_database phase tables volume_version database_version untrusted from
+    local stamp_database phase tables volume_version database_version untrusted from people
     action=''
     wait_from=''
     wait_why=''
@@ -291,15 +382,29 @@ decide() {
     untrusted=$(sc_untrusted_dirs | head -n 1)
     untrusted=${untrusted#"$SC_ROOT"/}
     phase=$(sc_state_get phase)
-    if [ -n "$stamp_database" ]; then
-        if [ "$stamp_database" != "$DATABASE_HOST/$DATABASE_NAME" ]; then
-            stop "an install into another database ($stamp_database) was cut off on this volume, and this container is set to $DATABASE_HOST/$DATABASE_NAME. Nothing was changed. Start it with the database it was installing into, or remove $SC_INSTALL_STAMP once you are sure this database may be dropped and made again."
+    if gate_has installed; then
+        # The install finished here, so a stamp says nothing any more (www-data can move root's file away and back).
+        if [ -n "$stamp_database" ]; then
+            sc_log "$SC_INSTALL_STAMP is left over: the record says the install finished. It is removed."
+            rm -f -- "$SC_INSTALL_STAMP"
+        fi
+    elif [ -z "$stamp_database" ] && sc_present "$SC_INSTALL_STAMP"; then
+        gate_stops "$SC_INSTALL_STAMP is not a file of root's, so it is not this image's install stamp. Nothing was changed. Remove it to go on."
+        return 0
+    elif [ -n "$stamp_database" ] || gate_has installing; then
+        if [ -n "$stamp_database" ] && [ "$stamp_database" != "$DATABASE_HOST/$DATABASE_NAME" ]; then
+            gate_stops "an install into another database ($stamp_database) was cut off on this volume, and this container is set to $DATABASE_HOST/$DATABASE_NAME. Nothing was changed. Start it with the database it was installing into, or remove $SC_INSTALL_STAMP once you are sure this database may be dropped and made again."
+            return 0
+        fi
+        if ! people=$(sc_people_count); then
+            stop "could not read the database's users, so it is not safe to install again. Nothing was changed."
+        fi
+        if [ "$people" -gt 1 ]; then
+            gate_stops "an install was cut off on this volume, but the database $DATABASE_NAME holds $people users besides SuiteCRM's demo users, and a cut-off install has one. Installing again would drop that database, so nothing was changed. Clouve support looks at which of the two is right."
+            return 0
         fi
         action=reinstall
         return 0
-    fi
-    if [ -e "$SC_INSTALL_STAMP" ] || [ -L "$SC_INSTALL_STAMP" ]; then
-        stop "$SC_INSTALL_STAMP is not a file of root's, so it is not this image's install stamp. Nothing was changed. Remove it to go on."
     fi
     case $phase in
         backup)
@@ -332,15 +437,25 @@ decide() {
         if ! tables=$(sc_table_count); then
             stop "could not read the database's table list, so it is not safe to install. Nothing was changed."
         fi
-        if [ "$tables" != 0 ]; then
-            stop "the volume holds no SuiteCRM, but the database $DATABASE_NAME already has $tables table(s). SuiteCRM's installer would drop that database, so this container is not installing and has changed nothing. If the volume was lost or swapped, put it back or restore it from a backup. If the database really is to be made again, empty it first."
+        if gate_has installed; then
+            if [ "$tables" = 0 ]; then
+                gate_stops_gone "SuiteCRM's files and its database tables are gone"
+            else
+                gate_stops_gone "SuiteCRM's files are gone"
+            fi
+        elif [ "$tables" != 0 ]; then
+            gate_stops "the volume holds no SuiteCRM, but the database $DATABASE_NAME already has $tables $([ "$tables" = 1 ] && echo table || echo tables). SuiteCRM's installer would drop that database, so SuiteCRM isn't installed and nothing was changed. If the volume was lost or swapped, put it back or restore it from a backup. If the database really is to be made again, empty it first.$(sc_moved_state_note)"
+        elif ! sc_volume_new; then
+            gate_stops "SuiteCRM isn't installed on this volume, but the volume isn't new: it already holds other files, and an install could run them with the owner's password. Nothing was changed. Clouve support restores the deployment from a backup, or empties the volume if there never was a site on it.$(sc_moved_state_note)"
+        else
+            action=install
         fi
-        action=install
         return 0
     fi
     volume_version=$(sc_read_version "$SC_ROOT/VERSION")
     if [ -z "$volume_version" ]; then
-        stop "the volume holds SuiteCRM's files but no readable VERSION, so this image can't tell which SuiteCRM it is. Nothing was changed.$(sc_moved_state_note)"
+        gate_stops "the volume holds SuiteCRM's files but no readable VERSION, so this image can't tell which SuiteCRM it is. Nothing was changed. Clouve support puts VERSION back or restores the deployment from a backup.$(sc_moved_state_note)"
+        return 0
     fi
     sc_has_config_table
     case $? in
@@ -410,6 +525,9 @@ done < <(sc_odd_dirs)
 
 # The decision runs again whenever a wait ends: after the restore's marker has gone, and after a person changed
 # what the start was waiting for.
+# site_code_ran: this start has run the site's own code (upgrade.sh and the settings before it), as www-data. It may have
+# left a process behind, so this start installs nothing any more: a restart ends every process and decides again.
+site_code_ran=no
 while :; do
     restore_wait
     sc_state_dir_vet || :
@@ -417,25 +535,57 @@ while :; do
 
     # config_si.php holds the admin's and the database's passwords in clear text. It goes wherever one is left,
     # before a backup can copy it.
-    if sc_code_present; then
+    if [ "$action" != stopped ] && sc_code_present; then
         sc_as_www find "$SC_ROOT" -maxdepth 3 \( -path "$SC_ROOT/vendor" -o -path "$SC_ROOT/tmp" -o -path "$SC_ROOT/cache" \
             -o -path "$SC_ROOT/lost+found" \) -prune -o -name config_si.php -type f -exec rm -f -- {} + 2> /dev/null
     fi
 
+    # The order (design-kit 15.5): the decision, the owner's password, the record's installing, and only then the
+    # first write to the volume, the top folder's new owner included.
     case $action in
-        install)
-            run_job "$installer/install.sh"
-            [ "$job_rc" -eq 0 ] || exit 1
+        install | reinstall)
+            if [ "$site_code_ran" = yes ]; then
+                stop "the site is gone since this start ran its code, so this start doesn't install SuiteCRM. The next start decides again."
+            fi
+            if ! password_there; then
+                wait_for_staff stopped
+                continue
+            fi
+            clear_first=''
+            if [ "$action" = reinstall ]; then
+                gate_redo_line
+                clear_first=--clear-first
+            fi
+            gate_set installing || exit 1
+            sc_claim_new_volume "$SC_ROOT" || exit 1
+            run_job --feed "$installer/install.sh" ${clear_first:+"$clear_first"}
+            case $job_rc in
+                0) ;;
+                "$SC_STOPPED")
+                    wait_for_staff limit
+                    continue
+                    ;;
+                *) exit 1 ;;
+            esac
+            gate_set installed || exit 1
             break
             ;;
-        reinstall)
-            run_job "$installer/install.sh" --clear-first
-            [ "$job_rc" -eq 0 ] || exit 1
-            break
+        stopped)
+            wait_for_staff stopped
+            continue
             ;;
+        upgrade | hold | ready)
+            sc_claim_new_volume "$SC_ROOT" || exit 1
+            # The site is there, so its record comes before any of its code runs: a site from before 5.0.3 has none yet,
+            # and code of its own that empties the volume and the database must find a volume that says installed.
+            sc_record_installed || sc_warn "the install record in $SC_STATE_DIR couldn't be written. SuiteCRM starts all the same."
+            ;;
+    esac
+    case $action in
         upgrade)
+            site_code_ran=yes
             # The database settings first: SuiteCRM's own upgrade commands read them from its files.
-            sc_as_www php "$installer/settings.php" database "$SC_ROOT" > /dev/null || :
+            sc_db_password | sc_as_www php "$installer/settings.php" database "$SC_ROOT" > /dev/null || :
             # Status 0: SuiteCRM is ready to start, upgraded or on the version it had. 3: it must not start, and
             # a person has to repair the site (upgrade.sh has logged what it found and left the note for the AI
             # Assistant). Anything else: it must not start, and a restart tries again.
@@ -467,7 +617,7 @@ done
 installed_version=$(sc_read_version "$SC_ROOT/VERSION")
 cd "$SC_ROOT" || exit 1
 
-if changed=$(sc_as_www php "$installer/settings.php" sync "$SC_ROOT"); then
+if changed=$(sc_db_password | sc_as_www php "$installer/settings.php" sync "$SC_ROOT"); then
     case $changed in
         *database*) sc_log "the database settings in SuiteCRM's files now match the environment" ;;
     esac
@@ -496,6 +646,20 @@ if [ "$(sc_as_www php "$installer/settings.php" cron "$SC_ROOT" 2> /dev/null)" =
     fi
 fi
 
+# SuiteCRM's own files that the image fixes (legacy-fixes/FIXES): a site on the image's version that an earlier image
+# installed still has SuiteCRM's, so the start puts the fixed copy in place, as www-data. A file that is neither is
+# left as it is, with a warning.
+if [ "$installed_version" = "$image_version" ]; then
+    fixes=$(sc_as_www bash "$installer/legacy-fixes.sh" "$SC_ROOT" "$SC_PACKAGE" "$installer/legacy-fixes/FIXES") ||
+        sc_warn "could not put every fixed file of the image in place; the next start tries again"
+    while read -r what rel; do
+        case $what in
+            fixed) sc_log "$rel is now the image's fixed copy of SuiteCRM $image_version's file" ;;
+            other) sc_warn "$rel is not SuiteCRM $image_version's own file, so the start left it as it is, without the image's fix" ;;
+        esac
+    done <<< "$fixes"
+fi
+
 # The OAuth2 keys and the files that hold the database password are closed to others. The earlier image reset
 # every file to 755 at each start.
 for file in public/legacy/Api/V8/OAuth2/private.key public/legacy/Api/V8/OAuth2/public.key; do
@@ -509,11 +673,26 @@ if [ -d public/legacy/custom/blowfish ] && [ ! -L public/legacy/custom/blowfish 
     sc_as_www chmod -R o-rwx public/legacy/custom/blowfish
 fi
 
+# The Customer Kit's link (design-kit sections 3 and 4, and 15.1): in a kit (CLV_CRM_LINK_SECRET set) the start makes
+# the link's own SuiteCRM user, role, OAuth2 client and hooks, or puts them right, as www-data with the secret on
+# stdin, and removes the link's own tokens that ended or expired. The standalone SuiteCRM listing has no secret, and
+# the step does nothing there.
+if [ -n "$sc_link_secret" ]; then
+    if link=$(printf '%s\n' "$sc_link_secret" |
+        sc_as_www php "$installer/link-setup.php" "$SC_ROOT" "$installer/link-hooks/LinkRecordOwner.php") &&
+        [[ $link =~ ^ok\ ([0-9]+)$ ]]; then
+        sc_log "the Customer Kit's link is set up: its own SuiteCRM user, role and OAuth2 client, and its hooks (${BASH_REMATCH[1]} ended $([ "${BASH_REMATCH[1]}" = 1 ] && echo token || echo tokens) of its own removed)"
+    else
+        sc_warn "the Customer Kit's link is not set up, so LimeSurvey can't sign in to SuiteCRM until a start sets it up"
+    fi
+fi
+unset sc_link_secret link
+
 # --- 7. the background jobs and Apache -----------------------------------------------------------------------------
 
 stopped
 sc_standin_stop || exit 1
-rm -f "$SC_DB_CNF"
+rm -f "$SC_DB_CNF" "$SC_DB_PW_FILE"
 sc_db_cnf_www_drop
 
 # Each loop is a small shell of root's, because it reads root's state folder. What it starts is SuiteCRM's own

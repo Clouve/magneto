@@ -344,6 +344,18 @@ section_lib_entities() {
   eq '&bogus; &#0;' "$(nc_decode_entities '&bogus; &#0;')" 'an unknown entity and a NUL reference stay as they are'
   eq 'plain text' "$(nc_decode_entities 'plain text')" 'text without & comes back unchanged'
   eq '' "$(nc_decode_entities '')" 'empty in, empty out'
+  # The start calls these before it unsets the passwords (pid1_environment runs again in tini's child), so the php
+  # that _nc_php starts gets no variable named for a password, secret or token (I2's rule), and keeps the rest.
+  # shellcheck disable=SC2030,SC2031  # each case exports its own made-up values in its own subshell
+  eq 'none' "$(export CLOUVE_OPS_PASSWORD=ops-x NEXTCLOUD_ADMIN_PASSWORD=adm-x NEXTCLOUD_DB_PASSWORD=db-x MYSQL_PASSWORD=m-x \
+      SMTP_PASSWORD=s-x smtp_password=l-x OBJECTSTORE_S3_SECRET=o-x CLV_TOKEN=t-x
+    _nc_php '$n = preg_grep("/PASSWORD|SECRET|TOKEN/i", array_keys(getenv())); echo $n ? implode(" ", $n) : "none";')" \
+    '_nc_php: php gets no variable named for a password, secret or token (I2)'
+  # shellcheck disable=SC2030,SC2031  # as above
+  eq "in ${PHP_MEMORY_LIMIT:-512M}" "$(export CLOUVE_OPS_PASSWORD=ops-x NC_PHP_IN=in
+    _nc_php 'echo getenv("NC_PHP_IN"), " ", ini_get("memory_limit");' 2>"$WORK/php.err")" \
+    "_nc_php: ... and keeps the rest: NC_PHP_IN, and the image's memory limit, which php's ini reads from PHP_MEMORY_LIMIT"
+  eq '' "$(cat "$WORK/php.err")" '_nc_php: php warns of nothing'
   eq 'a@b.example' "$(nc_decode_entities 'a@b.example')" 'an email address is not touched'
   eq '$HOME & `id` $(id)' "$(nc_decode_entities '$HOME &amp; `id` $(id)')" 'shell syntax in the text stays text'
   eq '--version &' "$(nc_decode_entities '--version &amp;')" 'text that looks like a php option stays text'
@@ -661,6 +673,12 @@ section_lib_memory() {
   echo ' nc_memory_limit_mb, basic cases'
   eq 1024 "$(cg2 1073741824; nc_memory_limit_mb)"                'cgroup v2, 1 GiB'
   eq ""   "$(cg2 max; nc_memory_limit_mb)"                       'cgroup v2, max is no limit'
+  # bash reads the file itself: a cat started before the start unsets the passwords would hold them (I2)
+  mkdir -p "$WORK/catstub" && printf '#!/bin/sh\n: > "%s/cat-ran"\nexec /bin/cat "$@"\n' "$WORK" > "$WORK/catstub/cat" &&
+    chmod +x "$WORK/catstub/cat" && rm -f "$WORK/cat-ran"
+  # shellcheck disable=SC2031  # PATH changes only for this case's subshell
+  eq '1024 no cat' "$(cg2 1073741824; PATH="$WORK/catstub:$PATH" nc_memory_limit_mb) $([ -e "$WORK/cat-ran" ] && echo cat || echo no cat)" \
+    'nc_memory_limit_mb runs no program (I2)'
   eq 2048 "$(cg1 2147483648; nc_memory_limit_mb)"                'cgroup v1, 2 GiB'
   eq ""   "$(cg1 9223372036854771712; nc_memory_limit_mb)"       "cgroup v1, the kernel's no-limit number"
 
@@ -974,12 +992,13 @@ section_lib_repair() {
   local stale='{"instanceid":"oc1234abcd","passwordsalt":"salty","secret":"keep-me","version":"35.0.2.2","installed":true,"dbtype":"mysql","dbhost":"tkt-7-nextcloud-mariadb","dbname":"nextcloud","dbuser":"nextcloud","dbpassword":"old-pass","overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"],"nested":{"a":[1,2,{"b":true}],"c":null,"d":1.5}}'
   nc_world "$WORK/w-lib-repair"
   f="$NCW_CONF"
-  # The four settings as plain shell variables, not exported: the function has to pass them on itself.
+  # The four settings as plain shell variables, not exported: the function passes the three it reads from its
+  # environment on itself, and gets the password on its stdin (from 5.0.3), as the root entrypoint gives it.
   # shellcheck disable=SC2034  # nc_repair_db_config reads these
   NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb NEXTCLOUD_DB_NAME=nextcloud NEXTCLOUD_DB_USER=nextcloud NEXTCLOUD_DB_PASSWORD=s3cret
   # repair ARGS...: runs nc_repair_db_config; leaves RP_RC, RP_OUT and RP_ERR.
   repair() {
-    nc_repair_db_config "$@" >"$WORK/rp.out" 2>"$WORK/rp.err"
+    nc_repair_db_config "$@" <<<"${NEXTCLOUD_DB_PASSWORD-}" >"$WORK/rp.out" 2>"$WORK/rp.err"
     RP_RC=$?
     RP_OUT="$(cat "$WORK/rp.out")"
     RP_ERR="$(cat "$WORK/rp.err")"
@@ -1025,7 +1044,7 @@ section_lib_repair() {
   chown www-data:www-data "$wd/config.php"
   chmod 640 "$wd/config.php"
   rc="$(runuser -u www-data -- env NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb NEXTCLOUD_DB_NAME=nextcloud NEXTCLOUD_DB_USER=nextcloud NEXTCLOUD_DB_PASSWORD=s3cret \
-        bash -c '. "$1"; nc_repair_db_config "$2"; echo "rc=$?"' _ "$LIB" "$wd/config.php" 2>"$WORK/rp.err")"
+        bash -c '. "$1"; nc_repair_db_config "$2"; echo "rc=$?"' _ "$LIB" "$wd/config.php" <<<s3cret 2>"$WORK/rp.err")"
   eq $'[nextcloud] database settings in config.php updated to match the environment\nrc=0' "$rc" 'status 0, and the same line on stdout'
   eq '' "$(cat "$WORK/rp.err")" 'nothing on stderr'
   eq 'www-data:www-data 640' "$(stat -c '%U:%G %a' "$wd/config.php")" 'owner and mode are kept'
@@ -1038,7 +1057,7 @@ section_lib_repair() {
   chown www-data:www-data "$wd/config.php"
   chmod 640 "$wd/config.php"
   rc="$(runuser -u www-data -- env TMPDIR=/nonexistent NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb NEXTCLOUD_DB_NAME=nextcloud NEXTCLOUD_DB_USER=nextcloud NEXTCLOUD_DB_PASSWORD=s3cret \
-        bash -c '. "$1"; nc_repair_db_config "$2"; echo "rc=$?"' _ "$LIB" "$wd/config.php" 2>"$WORK/rp.err")"
+        bash -c '. "$1"; nc_repair_db_config "$2"; echo "rc=$?"' _ "$LIB" "$wd/config.php" <<<s3cret 2>"$WORK/rp.err")"
   eq $'[nextcloud] database settings in config.php updated to match the environment\nrc=0' "$rc" 'TMPDIR=/nonexistent: status 0 all the same'
   eq 'config.php' "$(ls -A "$wd")" 'TMPDIR=/nonexistent: no temporary file is left'
 
@@ -1051,7 +1070,7 @@ section_lib_repair() {
   chmod 644 "$wd/config.php"
   same="$(md5sum < "$wd/config.php")"
   rc="$(runuser -u www-data -- env NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb NEXTCLOUD_DB_NAME=nextcloud NEXTCLOUD_DB_USER=nextcloud NEXTCLOUD_DB_PASSWORD=s3cret \
-        bash -c '. "$1"; nc_repair_db_config "$2"; echo "rc=$?"' _ "$LIB" "$wd/config.php" 2>"$WORK/rp.err")"
+        bash -c '. "$1"; nc_repair_db_config "$2"; echo "rc=$?"' _ "$LIB" "$wd/config.php" <<<s3cret 2>"$WORK/rp.err")"
   eq 'rc=2' "$rc" 'status 2: it could not'
   eq "[nextcloud] WARNING: could not check the database settings in config.php: cannot replace $wd/config.php" "$(cat "$WORK/rp.err")" 'the warning is the function'"'"'s own, with no PHP message in it'
   eq "$same" "$(md5sum < "$wd/config.php")" 'config.php is untouched'
@@ -1066,7 +1085,7 @@ section_lib_repair() {
   chmod 640 "$wd/config.php"
   same="$(md5sum < "$wd/config.php")"
   rc="$(runuser -u www-data -- env NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb NEXTCLOUD_DB_NAME=nextcloud NEXTCLOUD_DB_USER=nextcloud NEXTCLOUD_DB_PASSWORD=s3cret \
-        bash -c '. "$1"; nc_repair_db_config "$2"; echo "rc=$?"' _ "$LIB" "$wd/config.php" 2>"$WORK/rp.err")"
+        bash -c '. "$1"; nc_repair_db_config "$2"; echo "rc=$?"' _ "$LIB" "$wd/config.php" <<<s3cret 2>"$WORK/rp.err")"
   eq 'rc=2' "$rc" 'status 2: it could not'
   contains "cannot write next to $wd/config.php" "$(cat "$WORK/rp.err")" 'the warning says where it could not write'
   eq "$same" "$(md5sum < "$wd/config.php")" 'config.php is untouched'
@@ -1074,20 +1093,32 @@ section_lib_repair() {
   chmod 600 "$wd/config.php"
   chown root:root "$wd/config.php"
   rc="$(runuser -u www-data -- env NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb NEXTCLOUD_DB_NAME=nextcloud NEXTCLOUD_DB_USER=nextcloud NEXTCLOUD_DB_PASSWORD=s3cret \
-        bash -c '. "$1"; nc_repair_db_config "$2"; echo "rc=$?"' _ "$LIB" "$wd/config.php" 2>"$WORK/rp.err")"
+        bash -c '. "$1"; nc_repair_db_config "$2"; echo "rc=$?"' _ "$LIB" "$wd/config.php" <<<s3cret 2>"$WORK/rp.err")"
   eq 'rc=2' "$rc" 'a config.php that www-data cannot read: status 2'
   contains "cannot read $wd/config.php" "$(cat "$WORK/rp.err")" 'and the warning says so'
   rm -rf "$wd"
+
+  echo ' the password comes on stdin only (release 5.0.3): NEXTCLOUD_DB_PASSWORD in the environment is not read'
+  cfg_reset "$stale"
+  same="$(md5sum < "$f")"
+  ( export NEXTCLOUD_DB_HOST NEXTCLOUD_DB_NAME NEXTCLOUD_DB_USER NEXTCLOUD_DB_PASSWORD
+    nc_repair_db_config "$f" </dev/null >"$WORK/rp.out" 2>"$WORK/rp.err"; echo $? > "$WORK/rp.rc" )
+  eq 2 "$(cat "$WORK/rp.rc")" 'the password exported and nothing on stdin: status 2'
+  eq '[nextcloud] WARNING: could not check the database settings in config.php: NEXTCLOUD_DB_PASSWORD is not set' \
+    "$(cat "$WORK/rp.err")" 'and the warning names NEXTCLOUD_DB_PASSWORD'
+  eq "$same" "$(md5sum < "$f")" 'and config.php is untouched'
+  repair "$f"
+  eq '0|"s3cret"' "$RP_RC|$(cfg_get dbpassword)" 'the same on stdin: status 0, and dbpassword is the one it read'
 
   echo ' the four variables'
   cfg_reset "$stale"
   same="$(md5sum < "$f")"
   for var in NEXTCLOUD_DB_HOST NEXTCLOUD_DB_NAME NEXTCLOUD_DB_USER NEXTCLOUD_DB_PASSWORD; do
-    ( unset "$var"; nc_repair_db_config "$f" >"$WORK/rp.out" 2>"$WORK/rp.err"; echo $? > "$WORK/rp.rc" )
+    ( unset "$var"; nc_repair_db_config "$f" <<<"${NEXTCLOUD_DB_PASSWORD-}" >"$WORK/rp.out" 2>"$WORK/rp.err"; echo $? > "$WORK/rp.rc" )
     eq 2 "$(cat "$WORK/rp.rc")" "$var unset: status 2"
     contains "$var is not set" "$(cat "$WORK/rp.err")" "$var unset: the warning names it"
     eq '' "$(cat "$WORK/rp.out")" "$var unset: nothing on stdout"
-    ( printf -v "$var" ''; nc_repair_db_config "$f" >"$WORK/rp.out" 2>"$WORK/rp.err"; echo $? > "$WORK/rp.rc" )
+    ( printf -v "$var" ''; nc_repair_db_config "$f" <<<"${NEXTCLOUD_DB_PASSWORD-}" >"$WORK/rp.out" 2>"$WORK/rp.err"; echo $? > "$WORK/rp.rc" )
     eq 2 "$(cat "$WORK/rp.rc")" "$var empty: status 2"
     eq "$same" "$(md5sum < "$f")" "$var missing: config.php is untouched, so no empty value is written"
   done
@@ -1168,7 +1199,7 @@ section_lib_repair() {
 
   echo ' leftovers of an interrupted run'
   cfg_reset "$stale"
-  nc_repair_db_config "$f" >/dev/null 2>&1
+  nc_repair_db_config "$f" <<<"${NEXTCLOUD_DB_PASSWORD-}" >/dev/null 2>&1
   : > "$NCW/conf/.config.php.0123456789ab"
   mkdir -p "$NCW/tmp"
   : > "$NCW/tmp/db.AbC123"
@@ -1181,7 +1212,7 @@ section_lib_repair() {
   cfg_reset "$stale"
   same="$(md5sum < "$f")"
   mkdir -p "$WORK/empty-path"
-  with_only_path "$WORK/empty-path" nc_repair_db_config "$f" >"$WORK/rp.out" 2>"$WORK/rp.err"
+  with_only_path "$WORK/empty-path" nc_repair_db_config "$f" <<<"${NEXTCLOUD_DB_PASSWORD-}" >"$WORK/rp.out" 2>"$WORK/rp.err"
   eq 2 "$?" 'status 2'
   eq "$same" "$(md5sum < "$f")" 'config.php is untouched'
 }
@@ -2766,16 +2797,15 @@ section_config_urls() {
   # shellcheck disable=SC2016  # PHP code, not shell
   eq "$(awk '$1 == "unixsocket" { print $2 }' "$INSTALLER/valkey.conf")" "$(php -n -r '$CONFIG = []; include $argv[1]; echo $CONFIG["redis"]["host"] ?? "";' -- "$NCW_CONF")" 'the redis host is the socket that valkey.conf makes'
   eq '<unset>' "$(cfg_get preview_concurrency_new)" 'config.php: no preview concurrency without the environment variables'
-  eq '"tkt-7-nextcloud-mariadb"' "$(cfg_get dbhost)" 'config.php: dbhost'
-  eq '"s3cret"' "$(cfg_get dbpassword)" 'config.php: dbpassword'
-  logged_in_order 'the steps run in order: database, URL, scheme, trusted domains, proxies, cache' \
-    'status --output=json' 'config:system:get dbpassword' 'config:import .*' 'config:system:get overwrite.cli.url' \
+  eq '<unset> <unset>' "$(cfg_get dbhost) $(cfg_get dbpassword)" 'config.php: no database settings (the root entrypoint writes them, from 5.0.3)'
+  logged_in_order 'the steps run in order: URL, scheme, trusted domains, proxies, cache' \
+    'status --output=json' 'config:system:get overwrite.cli.url' \
     'config:system:set overwrite.cli.url .*' 'config:system:set overwriteprotocol .*' 'config:system:get trusted_domains --output=json' \
     'config:system:set trusted_domains 1 .*' 'config:system:set trusted_proxies 0 .*' \
     'config:system:set redis host --value=/run/clouve/valkey/valkey.sock' 'config:system:set redis port --type=integer --value=0' \
     'config:system:set memcache.distributed .*' 'config:system:set memcache.locking .*'
   eq '' "$(cat "$NCW_LOG.nclog" 2>/dev/null)" 'the Valkey socket is set before the cache classes: no occ call starts with the cache on Redis and no socket (the real one logs "Connection refused" errors then)'
-  contains '[nextcloud] database settings updated' "$NC_OUT" 'stdout says the database settings were updated'
+  lacks 'database settings' "$NC_OUT" 'stdout says nothing about the database settings'
   contains '[nextcloud] trusted_domains: added abc.clouve.app at index 1' "$NC_OUT" 'stdout says which host was added, and where'
   no_secret s3cret 's3cret appears in no output and no argument'
 
@@ -2921,245 +2951,54 @@ section_config_urls() {
 }
 
 # --- nextcloud-config.sh: the database settings ------------------------------------
-# The password reaches occ only inside a private file that config:import reads and the script deletes right after.
-# shellcheck disable=SC2016  # test data: shell syntax in a password has to stay text
+# From release 5.0.3 the script has none: no read, no config:import, no warning about a missing password.
 section_config_database() {
-  local weird got var pid i n
   need_script "$CONFIG_SH" || return 0
   nc_world "$WORK/w-db"
-  cfg_reset '{"overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
-
-  echo ' no database settings in config.php: all four are imported through a private file'
-  nc_run "$CONFIG_SH"
+  # From release 5.0.3 the settings script has no database step: the root entrypoint makes config.php's database
+  # settings match NEXTCLOUD_DB_* at every start, before the hooks, and the hooks get no database password.
+  echo ' config.php names another host and password: the script reads and writes neither'
+  cfg_reset '{"dbhost":"tkt-7-nextcloud-mariadb","dbname":"nextcloud","dbuser":"nextcloud","dbpassword":"old-pass","overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
+  nc_run "$CONFIG_SH" NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb
   eq 0 "$NC_RC" 'exit status 0'
-  logged_re 'config:import .*/tmp/db\.[A-Za-z0-9]+' 'config:import is called with a file in NC_TMP_DIR'
-  eq '{"system":{"dbhost":"tkt-7-nextcloud-mariadb","dbname":"nextcloud","dbuser":"nextcloud","dbpassword":"s3cret"}}' "$(cat "$NCW_LOG.import")" 'the file holds the four settings as JSON, and nothing else'
-  eq 600 "$(cat "$NCW_LOG.import.mode")" 'the file is mode 600 while occ reads it'
-  eq '' "$(ls -A "$NCW/tmp")" 'the file is gone afterwards: NC_TMP_DIR is empty'
-  n="$(grep -n '^config:import' "$NCW_LOG" | head -n 1 | cut -d: -f1)"
-  eq 1 "$(sed -n "${n}p" "$NCW_LOG.tmp")" 'sanity check: the file existed when occ imported it'
-  eq 0 "$(sed -n "$((n + 1)),\$p" "$NCW_LOG.tmp" | grep -vc '^0$')" 'and no occ call after the import found it: it is deleted right after'
-  eq yes "$([[ "$(sed -n "$((n + 1)),\$p" "$NCW_LOG.tmp" | wc -l)" -gt 0 ]] && echo yes || echo no)" 'sanity check: there were occ calls after the import'
-  contains '[nextcloud] database settings updated' "$NC_OUT" 'stdout says so, with no value'
-  no_secret s3cret 's3cret appears in no output and no argument'
-  lacks 'tkt-7-nextcloud-mariadb' "$NC_OUT" 'no value is logged, the host included'
-  logged 'config:system:get dbpassword' 'the password is read with config:system:get, by its key name only'
-  eq 1 "$(grep -c '^config:import' "$NCW_LOG")" 'one config:import'
-
-  echo ' one setting differs: all four are written again'
-  cfg_reset '{"dbhost":"tkt-7-nextcloud-mariadb","dbname":"nextcloud","dbuser":"nextcloud","dbpassword":"old-password","overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
-  nc_run "$CONFIG_SH"
-  eq 0 "$NC_RC" 'exit status 0'
-  eq 1 "$(grep -c '^config:import' "$NCW_LOG")" 'only the password differs: one config:import'
-  eq '"s3cret"' "$(cfg_get dbpassword)" 'config.php: the password is the environment'"'"'s'
-  contains '"dbhost":"tkt-7-nextcloud-mariadb"' "$(cat "$NCW_LOG.import")" 'the file still holds all four settings'
-  no_secret old-password 'the old password appears in no output and no argument'
-  no_secret s3cret 's3cret appears in no output and no argument'
-
-  echo ' each of the four on its own'
-  for var in dbhost dbname dbuser dbpassword; do
-    cfg_reset "{\"dbhost\":\"tkt-7-nextcloud-mariadb\",\"dbname\":\"nextcloud\",\"dbuser\":\"nextcloud\",\"dbpassword\":\"s3cret\",\"$var\":\"different\",\"overwrite.cli.url\":\"https://abc.clouve.app\",\"trusted_domains\":[\"localhost\",\"abc.clouve.app\"]}"
-    nc_run "$CONFIG_SH"
-    eq 1 "$(grep -c '^config:import' "$NCW_LOG")" "only $var differs: one config:import"
-    eq "$(php -n -r '$m = ["dbhost" => "tkt-7-nextcloud-mariadb", "dbname" => "nextcloud", "dbuser" => "nextcloud", "dbpassword" => "s3cret"]; echo json_encode($m[$argv[1]]);' -- "$var")" "$(cfg_get "$var")" "only $var differs: config.php has the environment's $var again"
-  done
-
-  echo ' a setting that cannot be read is not a setting that differs'
-  cfg_reset '{"dbhost":"keep-host","dbname":"keep-name","dbuser":"keep-user","dbpassword":"keep-pass","overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
-  for var in dbhost dbname dbuser dbpassword; do
-    nc_run "$CONFIG_SH" "FAKE_FAIL=config:system:get $var"
-    eq 0 "$NC_RC" "reading $var fails: exit status 0"
-    contains "$var" "$NC_ERR" "reading $var fails: the warning names it"
-    not_logged 'config:import' "reading $var fails: no config:import over settings that could not be read"
-  done
-  eq '"keep-pass"' "$(cfg_get dbpassword)" 'config.php: dbpassword is as it was'
-
-  echo ' every setting is the same: nothing is written'
-  cfg_reset '{"dbhost":"tkt-7-nextcloud-mariadb","dbname":"nextcloud","dbuser":"nextcloud","dbpassword":"s3cret","overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
-  nc_run "$CONFIG_SH"
   not_logged 'config:import' 'no config:import'
-  eq 4 "$(grep -c '^config:system:get db' "$NCW_LOG")" 'all four settings are read'
+  eq 0 "$(grep -c '^config:system:get db' "$NCW_LOG")" 'no database setting is read'
+  eq '"tkt-7-nextcloud-mariadb" "old-pass"' "$(cfg_get dbhost) $(cfg_get dbpassword)" 'config.php: dbhost and dbpassword as they were'
+  lacks 'database settings' "$NC_OUT" 'stdout says nothing about the database settings'
   eq '' "$(ls -A "$NCW/tmp")" 'NC_TMP_DIR is empty'
-
-  echo ' a password with characters that quoting would get wrong'
-  weird='p"a\ss/w$ord'"'"'é<>& `x` $(y) %s'
-  cfg_reset '{"overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
-  nc_run "$CONFIG_SH" "NEXTCLOUD_DB_PASSWORD=$weird"
-  eq 0 "$NC_RC" 'exit status 0'
-  got="$(php -n -r 'echo json_decode(file_get_contents($argv[1]), true)["system"]["dbpassword"];' -- "$NCW_LOG.import")"
-  eq "$weird" "$got" 'the JSON file decodes to exactly the password'
-  eq "$(php -n -r 'echo json_encode($argv[1], JSON_UNESCAPED_SLASHES);' -- "$weird")" "$(cfg_get dbpassword)" 'config.php: the stored password is exactly the password'
-  no_secret "$weird" 'the password appears in no output and no argument'
-  nc_run "$CONFIG_SH" "NEXTCLOUD_DB_PASSWORD=$weird"
-  not_logged 'config:import' 'the same password again: no config:import'
-
-  echo ' the umask does not matter'
-  cfg_reset '{"overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
-  nc_run "umask 000; $CONFIG_SH"
-  eq 600 "$(cat "$NCW_LOG.import.mode")" 'umask 000: the file is still mode 600'
-
-  echo ' an incomplete environment never overwrites config.php'
-  cfg_reset '{"dbhost":"keep-host","dbname":"keep-name","dbuser":"keep-user","dbpassword":"keep-pass","overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
-  for var in NEXTCLOUD_DB_HOST NEXTCLOUD_DB_NAME NEXTCLOUD_DB_USER NEXTCLOUD_DB_PASSWORD; do
-    nc_run "$CONFIG_SH" "-$var"
-    eq 0 "$NC_RC" "$var unset: exit status 0"
-    contains "$var" "$NC_ERR" "$var unset: the warning names the variable"
-    not_logged 'config:import' "$var unset: no config:import"
-    nc_run "$CONFIG_SH" "$var="
-    not_logged 'config:import' "$var empty: no config:import"
-  done
-  eq '"keep-host"' "$(cfg_get dbhost)" 'config.php: dbhost is as it was'
-  eq '"keep-pass"' "$(cfg_get dbpassword)" 'config.php: dbpassword is as it was'
-
-  echo ' no private directory: the password is not written anywhere else'
-  cfg_reset '{"overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
-  nc_run "$CONFIG_SH" "NC_TMP_DIR=$NCW/no-such-dir"
-  eq 0 "$NC_RC" 'NC_TMP_DIR missing: exit status 0'
-  contains 'WARNING' "$NC_ERR" 'NC_TMP_DIR missing: a warning'
-  contains "$NCW/no-such-dir" "$NC_ERR" 'NC_TMP_DIR missing: the warning names the directory'
-  not_logged 'config:import' 'NC_TMP_DIR missing: no config:import'
-  eq '<unset>' "$(cfg_get dbpassword)" 'NC_TMP_DIR missing: config.php has no password'
-  no_secret s3cret 'NC_TMP_DIR missing: s3cret appears in no output and no argument'
-  eq '' "$(find "$NCW" /tmp -name 'db.*' -newer "$NCW/bin/occ.php" 2>/dev/null)" 'NC_TMP_DIR missing: no db.* file anywhere else'
-  : > "$NCW/a-file"
-  nc_run "$CONFIG_SH" "NC_TMP_DIR=$NCW/a-file"
-  eq 0 "$NC_RC" 'NC_TMP_DIR is a file: exit status 0'
-  not_logged 'config:import' 'NC_TMP_DIR is a file: no config:import'
-  nc_run "$CONFIG_SH" -NC_TMP_DIR
-  contains '/run/clouve/tmp' "$NC_ERR" 'NC_TMP_DIR unset: the default is /run/clouve/tmp'
-
-  echo ' config:import fails'
-  nc_run "$CONFIG_SH" FAKE_FAIL=config:import
-  eq 0 "$NC_RC" 'exit status 0'
-  contains 'WARNING' "$NC_ERR" 'a warning'
-  lacks 'database settings updated' "$NC_OUT" 'stdout does not claim the settings were updated'
-  eq '' "$(ls -A "$NCW/tmp")" 'the private file is deleted all the same'
-  no_secret s3cret 'config:import fails: s3cret appears in no output and no argument'
-  logged_re 'config:system:set memcache.locking .*' 'the later steps still run'
-
-  echo ' php fails while the private file is written'
-  fake_cmd "$NCW/phpfail" php <<EOF
-case " \$* " in *" -r "*) echo 'Fatal error: Uncaught Error: boom'; exit 255 ;; esac
-exec $(command -v php) "\$@"
-EOF
-  cfg_reset '{"overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
-  # shellcheck disable=SC2031  # as above: this shell's PATH is what is extended
-  nc_run "$CONFIG_SH" "PATH=$NCW/phpfail:$NCW/bin:$PATH"
-  eq 0 "$NC_RC" 'exit status 0'
-  contains 'WARNING' "$NC_ERR" 'a warning'
-  lacks 'database settings updated' "$NC_OUT" 'stdout does not claim the settings were updated'
-  not_logged 'config:import' 'occ is not asked to import a file that was not written'
-  eq '' "$(ls -A "$NCW/tmp")" 'the private file is deleted'
   no_secret s3cret 's3cret appears in no output and no argument'
+  no_secret old-pass 'the old password appears in no output and no argument'
 
-  echo ' the script is stopped while occ reads the private file'
-  # The fake occ waits 5 s after it has read the file. SIGTERM, which is how a stopped container ends the hook, has to
-  # leave no file behind either.
-  : > "$NCW_LOG"
-  env -i "${NCW_ENV[@]}" FAKE_IMPORT_HANGS=1 sh -c "exec $CONFIG_SH" </dev/null >"$NCW/out" 2>"$NCW/err" &
-  pid=$!
-  for ((i = 0; i < 50; i++)); do
-    if [[ -n "$(ls -A "$NCW/tmp")" ]]; then break; fi
-    sleep 0.1
+  echo ' no database password in the environment, as the hooks run from 5.0.3: no warning about it (I10)'
+  for var in NEXTCLOUD_DB_PASSWORD NEXTCLOUD_DB_HOST; do
+    nc_run "$CONFIG_SH" "$var="
+    eq 0 "$NC_RC" "$var empty: exit status 0"
+    lacks 'is not set' "$NC_ERR" "$var empty: no 'is not set' warning"
   done
-  eq 1 "$(find "$NCW/tmp" -mindepth 1 | wc -l)" 'the private file exists while occ reads it'
-  kill -TERM "$pid" 2>/dev/null
-  wait "$pid" 2>/dev/null
-  eq '' "$(ls -A "$NCW/tmp")" 'SIGTERM: the private file is deleted'
-  no_secret s3cret 'SIGTERM: s3cret appears in no output and no argument'
 }
 
-# --- nextcloud-config.sh: occ that cannot start, and a database host that moved ----
-# A clone gets new host names, and its config.php (copied with the volume) keeps the old ones. occ cannot start with an
-# unreachable database, not even for config:system:set, so config:import can never repair that. The script then edits
-# config.php itself.
-# shellcheck disable=SC2016  # test data: PHP code and PHP syntax have to stay text
+# --- nextcloud-config.sh: occ that cannot start -------------------------------------------------------------------
 section_config_repair() {
-  local sum before
   need_script "$CONFIG_SH" || return 0
   nc_world "$WORK/w-repair"
-  # A config.php as a clone leaves it: the old host and the old password, and keys the repair must keep.
-  local stale='{"instanceid":"oc1234abcd","passwordsalt":"salty","secret":"keep-me","version":"35.0.2.2","installed":true,"dbtype":"mysql","dbhost":"tkt-7-nextcloud-mariadb","dbname":"nextcloud","dbuser":"nextcloud","dbpassword":"old-pass","overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"],"nested":{"a":[1,2,{"b":true}],"c":null,"d":1.5}}'
+  # A config.php as a clone leaves it: the old host and the old password. The root entrypoint repairs it before the
+  # hooks run (from 5.0.3); the script itself only stops.
+  local stale='{"instanceid":"oc1234abcd","installed":true,"dbtype":"mysql","dbhost":"tkt-7-nextcloud-mariadb","dbname":"nextcloud","dbuser":"nextcloud","dbpassword":"old-pass","overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
 
-  echo ' a clone: the host and the password in config.php are the old ones, and occ cannot start'
+  echo ' a clone that nothing repaired: occ cannot start, and the script stops without touching config.php'
   cfg_reset "$stale"
   chmod 640 "$NCW_CONF"
   chown nobody:nogroup "$NCW_CONF"
-  before="$(php -n -r '$CONFIG = []; include $argv[1]; unset($CONFIG["dbhost"], $CONFIG["dbpassword"]); echo json_encode($CONFIG);' -- "$NCW_CONF")"
+  before="$(md5sum < "$NCW_CONF")"
   nc_run "$CONFIG_SH" NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb FAKE_DB_HOST_OK=tkt-9-nextcloud-mariadb
-  eq 0 "$NC_RC" 'exit status 0'
-  eq '"tkt-9-nextcloud-mariadb"' "$(cfg_get dbhost)" 'config.php: dbhost is the new host'
-  eq '"s3cret"' "$(cfg_get dbpassword)" 'config.php: dbpassword is the environment'"'"'s'
-  eq '' "$(php -n -r '$CONFIG = []; include $argv[1]; $d = []; foreach (json_decode($argv[2], true) as $k => $v) { if (!array_key_exists($k, $CONFIG) || $CONFIG[$k] !== $v) { $d[] = $k; } } echo implode(",", $d);' -- "$NCW_CONF" "$before")" 'every other key is exactly as it was, nested values and types too (keys that differ: none)'
-  eq 'nobody:nogroup 640' "$(stat -c '%U:%G %a' "$NCW_CONF")" 'config.php keeps its owner and mode'
-  eq 'config.php' "$(ls -A "$NCW/conf")" 'no temporary file is left next to it'
-  contains 'config.php' "$NC_OUT" 'stdout says that config.php was updated'
-  lacks 'tkt-9-nextcloud-mariadb' "$NC_OUT" 'stdout names no host'
+  eq 1 "$NC_RC" 'exit status 1'
+  contains 'occ does not start, so the settings were not applied' "$NC_ERR" 'an ERROR line says why'
+  eq "$before" "$(md5sum < "$NCW_CONF")" 'config.php is byte for byte as it was'
+  eq 'nobody:nogroup 640' "$(stat -c '%U:%G %a' "$NCW_CONF")" 'and keeps its owner and mode'
+  eq 1 "$(grep -c '^status --output=json' "$NCW_LOG")" 'occ status is asked once'
+  not_logged 'config:system:set' 'no setting is applied'
   no_secret s3cret 's3cret appears in no output and no argument'
   no_secret old-pass 'the old password appears in no output and no argument'
-  eq 2 "$(grep -c '^status --output=json' "$NCW_LOG")" 'occ status is called again after the repair'
-  logged_re 'config:system:set trusted_proxies 0 .*' 'the settings are applied after the repair'
-  not_logged 'config:import' 'the repair needed no config:import'
-
-  echo ' only the host is stale'
-  cfg_reset '{"installed":true,"dbhost":"tkt-7-nextcloud-mariadb","dbname":"nextcloud","dbuser":"nextcloud","dbpassword":"s3cret","overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"]}'
-  nc_run "$CONFIG_SH" NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb FAKE_DB_HOST_OK=tkt-9-nextcloud-mariadb
-  eq 0 "$NC_RC" 'exit status 0'
-  eq '"tkt-9-nextcloud-mariadb"' "$(cfg_get dbhost)" 'config.php: dbhost is the new host'
-  eq '"s3cret"' "$(cfg_get dbpassword)" 'config.php: dbpassword is the same'
-
-  echo ' occ is down for another reason: nothing is written, and the script stops'
-  cfg_reset "$stale"
-  sum="$(md5sum < "$NCW_CONF")"
-  nc_run "$CONFIG_SH" NEXTCLOUD_DB_HOST=tkt-7-nextcloud-mariadb NEXTCLOUD_DB_NAME=nextcloud NEXTCLOUD_DB_USER=nextcloud NEXTCLOUD_DB_PASSWORD=old-pass FAKE_OCC_DEAD=1
-  eq 1 "$NC_RC" 'config.php already matches the environment: exit status 1'
-  contains 'ERROR' "$NC_ERR" 'an ERROR line on stderr'
-  contains 'Failed to connect to the database' "$NC_ERR" 'it shows what occ said'
-  lacks '#0 ' "$NC_ERR" 'but not the stack trace'
-  eq "$sum" "$(md5sum < "$NCW_CONF")" 'config.php is untouched'
-  eq 1 "$(grep -c '^status' "$NCW_LOG")" 'occ status is not retried when nothing was repaired'
-  not_logged 'config:system:set' 'no setting is applied'
-  no_secret old-pass 'the password appears in no output and no argument'
-
-  echo ' what occ said is cut short'
-  local long
-  long="$(printf 'h%.0s' {1..600})"
-  cfg_reset "{\"dbhost\":\"$long\",\"dbname\":\"nextcloud\",\"dbuser\":\"nextcloud\",\"dbpassword\":\"s3cret\"}"
-  nc_run "$CONFIG_SH" "NEXTCLOUD_DB_HOST=$long" FAKE_OCC_DEAD=1
-  eq 1 "$NC_RC" 'exit status 1'
-  eq yes "$([[ "${#NC_ERR}" -lt 800 ]] && echo yes || echo no)" "the message holds two lines of occ's output cut to 300 characters each (it is ${#NC_ERR} long)"
-
-  echo ' no NC_CONFIG_FILE: the repair looks at /var/www/html/config/config.php'
-  nc_run "$CONFIG_SH" -NC_CONFIG_FILE FAKE_OCC_DEAD=1
-  eq 1 "$NC_RC" 'exit status 1'
-  contains '/var/www/html/config/config.php' "$NC_ERR" 'the warning names that file'
-
-  echo ' occ is down, and the environment is incomplete'
-  cfg_reset "$stale"
-  sum="$(md5sum < "$NCW_CONF")"
-  nc_run "$CONFIG_SH" -NEXTCLOUD_DB_PASSWORD FAKE_DB_HOST_OK=tkt-9-nextcloud-mariadb NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb
-  eq 1 "$NC_RC" 'exit status 1'
-  eq "$sum" "$(md5sum < "$NCW_CONF")" 'config.php is untouched: no empty value is written'
-  contains 'NEXTCLOUD_DB_PASSWORD' "$NC_ERR" 'the message names the variable'
-
-  echo ' occ is down, and config.php is missing or broken'
-  rm -f "$NCW_CONF"
-  nc_run "$CONFIG_SH" FAKE_OCC_DEAD=1
-  eq 1 "$NC_RC" 'no config.php: exit status 1'
-  contains "cannot read $NCW_CONF" "$NC_ERR" 'no config.php: the warning says which file it cannot read'
-  eq 'no' "$([[ -e "$NCW_CONF" ]] && echo yes || echo no)" 'no config.php: none is made'
-  printf '<?php\nthis is not php (\n' > "$NCW_CONF"
-  sum="$(md5sum < "$NCW_CONF")"
-  nc_run "$CONFIG_SH" FAKE_OCC_DEAD=1
-  eq 1 "$NC_RC" 'a config.php that is not PHP: exit status 1'
-  eq "[nextcloud] WARNING: could not check the database settings in config.php: cannot read $NCW_CONF" "$(grep WARNING <<<"$NC_ERR")" 'a config.php that is not PHP: the repair says it cannot read it, and quotes nothing from the file'
-  eq "$sum" "$(md5sum < "$NCW_CONF")" 'a config.php that is not PHP: untouched'
-  printf '<?php\n$CONFIG = "not an array";\n' > "$NCW_CONF"
-  sum="$(md5sum < "$NCW_CONF")"
-  nc_run "$CONFIG_SH" FAKE_OCC_DEAD=1
-  eq 1 "$NC_RC" 'a config.php that is not an array: exit status 1'
-  contains 'does not define $CONFIG' "$NC_ERR" 'a config.php that is not an array: the warning says so'
-  eq "$sum" "$(md5sum < "$NCW_CONF")" 'a config.php that is not an array: untouched'
 }
 
 # --- nextcloud-config.sh: proxies, cache, previews, and occ failing ------------------
@@ -3473,6 +3312,15 @@ section_hook_post_installation() {
   nc_world "$WORK/w-post-install"
   cfg_reset "$NCW_BASE"
   appcfg_reset '{}'
+
+  # The root entrypoint's first-install step (5.0.3) has the passwords in its environment and sets
+  # CLV_NC_FIRST_INSTALL_STEP=1: the hook does nothing there, and the before-starting hook of the start that follows
+  # runs its work.
+  echo " in the root entrypoint's first-install step (CLV_NC_FIRST_INSTALL_STEP=1): nothing"
+  nc_run "$hook" "$admin" "$mail" "$pw" CLV_NC_FIRST_INSTALL_STEP=1
+  eq 0 "$NC_RC" 'first-install step: exit status 0'
+  eq '' "$(cat "$NCW_LOG")" 'first-install step: occ is not run'
+  eq '' "$NC_OUT$NC_ERR" 'first-install step: nothing printed'
 
   echo ' a normal first install'
   nc_run "$hook" "$admin" "$mail" "$pw"
@@ -3806,6 +3654,13 @@ section_hook_before_starting() {
   new="$(occ_status_json false false false)"
   nc_world "$WORK/w-before-starting"
 
+  echo " in the root entrypoint's first-install step (CLV_NC_FIRST_INSTALL_STEP=1): nothing, not even the refusal"
+  cfg_reset "$NCW_BASE"
+  nc_run "$hook" "FAKE_STATUS_JSON=$new" CLV_NC_FIRST_INSTALL_STEP=1
+  eq 0 "$NC_RC" 'first-install step: exit status 0'
+  eq '' "$(cat "$NCW_LOG")" 'first-install step: occ is not run'
+  eq '' "$NC_OUT$NC_ERR" 'first-install step: nothing printed'
+
   echo ' Nextcloud is not installed: refuse to start'
   cfg_reset "$NCW_BASE"
   nc_run "$hook" "FAKE_STATUS_JSON=$new"
@@ -4057,14 +3912,13 @@ section_hook_before_starting() {
   contains 'so Nextcloud is not started' "$NC_ERR" 'the hook does not trust the JSON of an occ that failed'
   not_logged 'upgrade' 'no upgrade'
 
-  echo ' a clone: config.php names the old database host, so occ cannot start'
+  echo ' a clone that nothing repaired: the hook repairs no config.php (the root entrypoint does, before it, from 5.0.3)'
   cfg_reset '{"installed":true,"dbhost":"tkt-7-nextcloud-mariadb","dbname":"nextcloud","dbuser":"nextcloud","dbpassword":"s3cret","overwrite.cli.url":"https://abc.clouve.app","trusted_domains":["localhost","abc.clouve.app"],"secret":"keep-me"}'
   nc_run "$hook" NEXTCLOUD_DB_HOST=tkt-9-nextcloud-mariadb FAKE_DB_HOST_OK=tkt-9-nextcloud-mariadb
-  eq 0 "$NC_RC" 'exit status 0'
-  eq '"tkt-9-nextcloud-mariadb"' "$(cfg_get dbhost)" 'config.php: dbhost is the new host'
-  eq '"keep-me"' "$(cfg_get secret)" 'config.php: the other keys are kept'
+  eq yes "$([[ "$NC_RC" -ne 0 ]] && echo yes || echo no)" 'exit status not 0: occ cannot start'
+  eq '"tkt-7-nextcloud-mariadb"' "$(cfg_get dbhost)" 'config.php: dbhost is as it was'
   not_logged 'upgrade' 'no upgrade'
-  logged_re 'config:system:set memcache.locking .*' 'the settings are applied'
+  not_logged 'config:system:set' 'no setting is applied'
   no_secret s3cret 's3cret appears in no output and no argument'
 
   echo ' the exit status is the settings script'"'"'s'
@@ -5345,22 +5199,19 @@ section_real_occ() {
   eq '1||' "$R_RC||$R_ERR" 'a database it cannot reach: exit status 1, nothing on stderr'
   matches '^An unhandled exception has been thrown:' "$R_OUT" 'and what went wrong is on stdout'
 
-  echo ' occ cannot start because of a stale database host: the script repairs config.php itself'
+  echo ' occ cannot start because of a stale database host: the script stops, and leaves config.php to the root entrypoint'
   real_run "$CONFIG_SH"
-  eq 1 "$NC_RC" 'exit status 1 (the new host does not exist either)'
+  eq 1 "$NC_RC" 'exit status 1'
   matches 'ERROR.*occ does not start.*An unhandled exception' "$NC_ERR" 'an ERROR line with what occ said'
-  eq '["db.example.test","ncdb","nextcloud","s3cret"]' "$(php -n -r 'include $argv[1]; echo json_encode([$CONFIG["dbhost"], $CONFIG["dbname"], $CONFIG["dbuser"], $CONFIG["dbpassword"]]);' -- "$conf")" 'config.php now has the four settings of the environment'
-  eq 'www-data:www-data 640' "$(stat -c '%U:%G %a' "$conf")" 'config.php keeps its owner and mode'
-  eq '' "$(find /var/www/html/config -maxdepth 1 -name '.config.php.*')" 'no temporary file is left in config/'
+  eq '["old.invalid","old","old","old-pass"]' "$(php -n -r 'include $argv[1]; echo json_encode([$CONFIG["dbhost"], $CONFIG["dbname"], $CONFIG["dbuser"], $CONFIG["dbpassword"]]);' -- "$conf")" 'config.php keeps its four database settings'
   eq '' "$(grep -F s3cret "$WORK/real.out" "$WORK/real.err")" 's3cret appears in no output'
-  real_cfg_set '{"dbtype":"sqlite3"}'
-  eq "$(occ_status_json true false false)" "$(real_status)" 'the file the repair wrote is a config.php the real occ starts with'
-  cp -p "$WORK/config.php.good" "$conf"
 
-  echo ' the same repair as root, the way the root entrypoint runs it before the official entrypoint'
+  echo ' the repair as the root entrypoint runs it at every start: as www-data through nc_www, the password on stdin'
   real_cfg_set '{"dbtype":"mysql","dbhost":"old.invalid","dbname":"old","dbuser":"old","dbpassword":"old-pass"}'
   env_merge REAL_ENV
-  out="$(env -i "${MERGED[@]}" bash -c '. "$1" && nc_repair_db_config "$2"' _ "$LIB" "$conf" 2>&1)"
+  # shellcheck disable=SC2016  # $1 and $2 are for the inner bash
+  out="$(env -i "${MERGED[@]}" bash -c '. "$1" && printf "%s\n" "$NEXTCLOUD_DB_PASSWORD" |
+    nc_www bash -c ". \"\$1\" && nc_repair_db_config \"\$2\"" _ "$1" "$2"' _ "$LIB" "$conf" 2>&1)"
   rc=$?
   eq '0|[nextcloud] database settings in config.php updated to match the environment' "$rc|$out" 'exit status 0, and the one line it prints'
   eq '["db.example.test","ncdb","nextcloud","s3cret"]' "$(php -n -r 'include $argv[1]; echo json_encode([$CONFIG["dbhost"], $CONFIG["dbname"], $CONFIG["dbuser"], $CONFIG["dbpassword"]]);' -- "$conf")" 'config.php has the four settings of the environment'
@@ -5375,16 +5226,16 @@ section_real_occ() {
   eq '104857600 104857600' "$(real_chunk_size)" 'before it: Nextcloud uses its default chunk size of 100 MiB, which the ingress would refuse'
   real_run "$CONFIG_SH"
   eq 0 "$NC_RC" 'first start: exit status 0'
-  eq $'[nextcloud] database settings updated\n[nextcloud] Nextcloud URL has changed: http://localhost -> https://abc.clouve.app\n[nextcloud] trusted_domains: added abc.clouve.app at index 1\n'"[nextcloud] files.chunked_upload.max_size set to 41943040 (40 MiB), from Nextcloud's default of 100 MiB, so that an upload request fits under the ingress's 50 MiB limit" \
+  eq $'[nextcloud] Nextcloud URL has changed: http://localhost -> https://abc.clouve.app\n[nextcloud] trusted_domains: added abc.clouve.app at index 1\n'"[nextcloud] files.chunked_upload.max_size set to 41943040 (40 MiB), from Nextcloud's default of 100 MiB, so that an upload request fits under the ingress's 50 MiB limit" \
     "$NC_OUT" 'first start: stdout is those four lines'
   eq '' "$NC_ERR" 'first start: nothing on stderr'
   real_capture config:system:get files.chunked_upload.max_size --output=json
   eq '0|41943040|' "$R_RC|$R_OUT|$R_ERR" 'files.chunked_upload.max_size is the integer 41943040'
   eq '41943040 41943040' "$(real_chunk_size)" 'Nextcloud now reads 40 MiB as the chunk size, and its capabilities advertise it'
-  real_capture config:system:get dbhost
-  eq 'db.example.test' "$R_OUT" 'config:import wrote dbhost'
-  pw="$(real_occ config:system:get dbpassword 2>/dev/null)"
-  eq yes "$([[ "$pw" == s3cret ]] && echo yes || echo no)" 'config:import wrote dbpassword'
+  # shellcheck disable=SC2016  # PHP code
+  eq "$(php -n -r 'include $argv[1]; echo json_encode([$CONFIG["dbhost"] ?? null, $CONFIG["dbpassword"] ?? null]);' -- "$WORK/config.php.good")" \
+    "$(php -n -r 'include $argv[1]; echo json_encode([$CONFIG["dbhost"] ?? null, $CONFIG["dbpassword"] ?? null]);' -- "$conf")" \
+    'dbhost and dbpassword are as they were: the script has no database step (5.0.3)'
   real_capture config:system:get dbname
   eq 'ncdb' "$R_OUT" 'dbname is the same (the SQLite database)'
   eq '' "$(ls -A /run/clouve/tmp)" 'the private file is gone'
@@ -5634,7 +5485,7 @@ section_real_occ() {
   # The lines between the headings of steps 7 and 8, so the test runs the entrypoint's own call, with the OCC it sets.
   local step7 backup=/var/www/html/data/clouve-backups/BACKUP-IN-PROGRESS holder i
   step7="$(sed -n '/^# --- 7\. /,/^# --- 8\. /p' "$INSTALLER/entrypoint.sh")"
-  contains "OCC='runuser -u www-data -- php /var/www/html/occ' nc_clear_cut_off_backup" "$step7" 'sanity check: step 7 runs nc_clear_cut_off_backup with occ as www-data'
+  contains "OCC='nc_www php /var/www/html/occ' nc_clear_cut_off_backup" "$step7" 'sanity check: step 7 runs nc_clear_cut_off_backup with occ as www-data (nc_www)'
   install -d -o root -g root -m 700 /var/www/html/data/clouve-backups
   printf '20261024-120000\n' > "$backup"
   chmod 600 "$backup"

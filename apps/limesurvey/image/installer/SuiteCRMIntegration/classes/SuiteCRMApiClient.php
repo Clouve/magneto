@@ -2,38 +2,46 @@
 
 /**
  * SuiteCRM REST API v8 Client
- * 
- * Handles OAuth2 authentication and API communication with SuiteCRM.
- * 
+ *
+ * Signs in to SuiteCRM's V8 API with an OAuth2 client of the grant type client_credentials (the link's own client,
+ * which SuiteCRM keeps for one user of its own), and talks to that API. It never holds a SuiteCRM password.
+ *
  * @author Clouve
- * @version 2.0.0
+ * @version 3.0.0
  */
 class SuiteCRMApiClient
 {
+    /**
+     * The id of the Customer Kit link's OAuth2 client. SuiteCRM's image makes the client with this id
+     * (apps/suitecrm/image/installer/link-setup.php), and LimeSurvey's start stores it as the plugin's
+     * oauth_cc_client_id (installer/commands/ClouveCommand.php).
+     */
+    public const LINK_CLIENT_ID = '789aa2c1-b3d0-4e01-8c99-ddac7afa01c9';
+
+    /** Seconds the sign-out of one token may take. */
+    private const SIGN_OUT_TIMEOUT = 3;
+
     /** @var string SuiteCRM base URL */
     private $baseUrl;
-    
+
     /** @var string OAuth2 client ID */
     private $clientId;
-    
+
     /** @var string OAuth2 client secret */
     private $clientSecret;
-    
-    /** @var string Admin username */
-    private $username;
-    
-    /** @var string Admin password */
-    private $password;
-    
+
     /** @var string|null Cached access token */
     private $accessToken = null;
-    
+
     /** @var int Token expiration timestamp */
     private $tokenExpires = 0;
-    
+
+    /** @var string[] Every token SuiteCRM gave this client and signOut() has not signed out yet */
+    private $issuedTokens = [];
+
     /** @var bool Debug mode */
     private $debugMode = false;
-    
+
     /** @var string Log file path */
     private $logFile = null;
 
@@ -46,10 +54,16 @@ class SuiteCRMApiClient
     /** @var int curl's error number for the last request, 0 when there was none */
     private $lastCurlErrno = 0;
 
+    /** @var bool Whether SuiteCRM's last refusal said "Not Authorized": the client's user is not active, or gone */
+    private $lastNotAuthorized = false;
+
+    /** @var bool Whether SuiteCRM's last answer said it has no client with the ID it was sent */
+    private $lastClientMissing = false;
+
     /**
      * The SuiteCRM modules this plugin reads field lists of and creates records in. The list is the code's own:
-     * no setting and no mapping adds to it. A mapping is written by whoever may edit a survey, and every call to
-     * SuiteCRM is made as SuiteCRM's admin, so a module that is not here is never asked for and never written to.
+     * no setting and no mapping adds to it. A mapping is written by whoever may edit a survey, so a module that is not
+     * here is never asked for and never written to, whatever the client's user may do in SuiteCRM.
      */
     public const ALLOWED_MODULES = ['Leads', 'Cases'];
 
@@ -77,16 +91,14 @@ class SuiteCRMApiClient
 
     /**
      * Constructor
-     * 
-     * @param array $config Configuration array with keys: baseUrl, clientId, clientSecret, username, password
+     *
+     * @param array $config Configuration array with keys: baseUrl, clientId, clientSecret, debugMode, logFile
      */
     public function __construct(array $config)
     {
         $this->baseUrl = rtrim($config['baseUrl'] ?? '', '/');
-        $this->clientId = $config['clientId'] ?? '';
-        $this->clientSecret = $config['clientSecret'] ?? '';
-        $this->username = $config['username'] ?? '';
-        $this->password = $config['password'] ?? '';
+        $this->clientId = (string) ($config['clientId'] ?? '');
+        $this->clientSecret = (string) ($config['clientSecret'] ?? '');
         $this->debugMode = $config['debugMode'] ?? false;
         // The plugin names a file in LimeSurvey's runtime folder. Without one, nothing is logged.
         $this->logFile = $config['logFile'] ?? null;
@@ -119,8 +131,9 @@ class SuiteCRMApiClient
     }
 
     /**
-     * Get OAuth2 access token
-     * 
+     * Get OAuth2 access token: the client_credentials grant with the client's id and secret. SuiteCRM gives the token
+     * the client's own user. Every token it gives is kept until signOut() signs it out.
+     *
      * @return string Access token
      * @throws Exception If authentication fails
      */
@@ -135,37 +148,40 @@ class SuiteCRMApiClient
         $this->log("Requesting access token from: {$url}");
 
         $data = [
-            'grant_type' => 'password',
+            'grant_type' => 'client_credentials',
             'client_id' => $this->clientId,
-            'client_secret' => $this->clientSecret,
-            'username' => $this->username,
-            'password' => $this->password
+            'client_secret' => $this->clientSecret
         ];
 
         $response = $this->httpRequest($url, 'POST', $data, [
             'Content-Type: application/x-www-form-urlencoded'
         ], false);
 
-        if (!isset($response['access_token'])) {
-            $this->log("Authentication failed: " . ($response['error'] ?? 'no access token in the answer'));
+        if (!isset($response['access_token']) || !is_string($response['access_token']) || $response['access_token'] === '') {
+            $this->log("Authentication failed: " . (is_string($response['error'] ?? null) ? $response['error'] : 'no access token in the answer'));
             throw new Exception("OAuth2 authentication failed: " . ($response['error_description'] ?? 'Unknown error'));
         }
 
         $this->accessToken = $response['access_token'];
-        $this->tokenExpires = time() + ($response['expires_in'] ?? 3600);
-        
-        $this->log("Access token obtained, expires in {$response['expires_in']} seconds");
+        // Kept for the sign-out before anything else can fail.
+        $this->issuedTokens[] = $this->accessToken;
+        $expiresIn = (int) ($response['expires_in'] ?? 3600);
+        $this->tokenExpires = time() + $expiresIn;
+
+        $this->log("Access token obtained, expires in {$expiresIn} seconds");
 
         return $this->accessToken;
     }
 
     /**
      * Signs in to SuiteCRM the way a sync does (getAccessToken()), for the plugin's status check. It always asks for
-     * a new token, and the request may take at most $timeout seconds. It drops the token. The answer holds only the
-     * HTTP code and whether the request ran out of time, never the token or anything else SuiteCRM sent.
+     * a new token, and the request may take at most $timeout seconds. The token is kept for signOut() and is not used
+     * for anything else. The answer holds only the HTTP code, whether the request ran out of time and whether
+     * SuiteCRM's refusal said "Not Authorized", never the token or anything else SuiteCRM sent.
      *
      * @param int $timeout Seconds the request may take
-     * @return array ['signed_in' => bool, 'http_code' => int (0 when SuiteCRM did not answer), 'timed_out' => bool]
+     * @return array ['signed_in' => bool, 'http_code' => int (0 when SuiteCRM did not answer), 'timed_out' => bool,
+     *               'not_authorized' => bool, 'client_missing' => bool]
      */
     public function trySignIn(int $timeout): array
     {
@@ -175,7 +191,10 @@ class SuiteCRMApiClient
         $this->tokenExpires = 0;
         $this->lastHttpCode = 0;
         $this->lastCurlErrno = 0;
+        $this->lastNotAuthorized = false;
+        $this->lastClientMissing = false;
         try {
+            // getAccessToken() keeps the token in $issuedTokens, so signOut() signs it out though it is dropped here.
             $this->getAccessToken();
             $signedIn = true;
         } catch (\Throwable $e) {
@@ -190,8 +209,104 @@ class SuiteCRMApiClient
         return [
             'signed_in' => $signedIn,
             'http_code' => $this->lastHttpCode,
-            'timed_out' => $this->lastCurlErrno === CURLE_OPERATION_TIMEDOUT
+            'timed_out' => $this->lastCurlErrno === CURLE_OPERATION_TIMEDOUT,
+            'not_authorized' => !$signedIn && $this->lastNotAuthorized,
+            'client_missing' => !$signedIn && $this->lastClientMissing
         ];
+    }
+
+    /**
+     * Reads one module's field list from SuiteCRM, for the plugin's status check: each request may take at most
+     * $timeout seconds. The answer holds the HTTP code, whether a request ran out of time and how many fields came,
+     * never SuiteCRM's own words.
+     *
+     * @param string $moduleName One of ALLOWED_MODULES
+     * @param int $timeout Seconds each request may take
+     * @return array ['read' => bool, 'http_code' => int (0 when SuiteCRM did not answer), 'timed_out' => bool,
+     *               'fields' => int]
+     */
+    public function tryModuleFields(string $moduleName, int $timeout): array
+    {
+        $savedTimeout = $this->timeout;
+        $this->timeout = $timeout;
+        $this->lastHttpCode = 0;
+        $this->lastCurlErrno = 0;
+        $fields = 0;
+        try {
+            $fields = count($this->getModuleFields($moduleName));
+            $read = $fields > 0;
+        } catch (\Throwable $e) {
+            $read = false;
+        } finally {
+            $this->timeout = $savedTimeout;
+        }
+
+        return [
+            'read' => $read,
+            'http_code' => $this->lastHttpCode,
+            'timed_out' => $this->lastCurlErrno === CURLE_OPERATION_TIMEDOUT,
+            'fields' => $fields
+        ];
+    }
+
+    /**
+     * Signs out every token this client got and has not signed out yet: one POST to SuiteCRM's /Api/V8/logout per
+     * token, with that token, each allowed SIGN_OUT_TIMEOUT seconds. SuiteCRM then ends the token, and its link hook
+     * removes the token's row. The tokens are forgotten first, so a second call posts nothing again. It never throws:
+     * a sign-out that fails is one line in the debug log, by its HTTP code or the class of what went wrong, never with
+     * the token. A token whose sign-out failed ends by itself when it expires.
+     *
+     * @return int How many tokens SuiteCRM signed out
+     */
+    public function signOut(): int
+    {
+        $tokens = $this->issuedTokens;
+        $this->issuedTokens = [];
+        $this->accessToken = null;
+        $this->tokenExpires = 0;
+
+        $signedOut = 0;
+        foreach ($tokens as $token) {
+            try {
+                $ch = curl_init($this->baseUrl . '/Api/V8/logout');
+                if ($ch === false) {
+                    $this->log('Sign-out from SuiteCRM failed (curl could not start)');
+                    continue;
+                }
+                // Like every request with a token, it follows no redirect.
+                curl_setopt_array($ch, [
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_POST => true,
+                    CURLOPT_POSTFIELDS => '',
+                    CURLOPT_HTTPHEADER => [
+                        'Content-Type: application/vnd.api+json',
+                        'Accept: application/vnd.api+json',
+                        'Authorization: Bearer ' . $token
+                    ],
+                    CURLOPT_TIMEOUT => self::SIGN_OUT_TIMEOUT,
+                    CURLOPT_CONNECTTIMEOUT => self::SIGN_OUT_TIMEOUT,
+                    CURLOPT_FOLLOWLOCATION => false
+                ]);
+                curl_exec($ch);
+                $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $errno = curl_errno($ch);
+                curl_close($ch);
+                if ($errno === 0 && $code >= 200 && $code < 300) {
+                    $signedOut++;
+                } elseif ($errno !== 0) {
+                    $this->log("Sign-out from SuiteCRM failed (curl error {$errno})");
+                } else {
+                    $this->log("Sign-out from SuiteCRM failed (HTTP {$code})");
+                }
+            } catch (\Throwable $e) {
+                $this->log('Sign-out from SuiteCRM failed (' . get_class($e) . ')');
+            }
+        }
+        if ($tokens !== []) {
+            $this->log("Signed out of SuiteCRM: {$signedOut} of " . count($tokens) . ' tokens');
+        }
+
+        return $signedOut;
     }
 
     /**
@@ -403,10 +518,22 @@ class SuiteCRMApiClient
      */
     private function httpRequest(string $url, string $method, ?array $data, array $headers, bool $jsonBody): array
     {
+        // A value that is not UTF-8 makes json_encode() return false, and the request would go with an empty body.
+        // The record fails instead, with the encoder's reason.
+        $body = null;
+        if ($data !== null && ($method === 'PATCH' || ($method === 'POST' && $jsonBody))) {
+            $body = json_encode($data);
+            if ($body === false) {
+                throw new Exception('The record could not be sent to SuiteCRM: ' . json_last_error_msg());
+            }
+        } elseif ($data !== null && $method === 'POST') {
+            $body = http_build_query($data);
+        }
+
         $ch = curl_init($url);
 
-        // Every request here carries the admin's password or its token, so a redirect is never followed: the
-        // address that answers must not be able to send them somewhere else. SuiteCRM's API does not redirect.
+        // Every request here carries the client's secret or a token, so a redirect is never followed: the address
+        // that answers must not be able to send them somewhere else. SuiteCRM's API does not redirect.
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HTTPHEADER => $headers,
@@ -416,14 +543,13 @@ class SuiteCRMApiClient
 
         if ($method === 'POST') {
             curl_setopt($ch, CURLOPT_POST, true);
-            if ($data !== null) {
-                $body = $jsonBody ? json_encode($data) : http_build_query($data);
+            if ($body !== null) {
                 curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
             }
         } elseif ($method === 'PATCH') {
             curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PATCH');
-            if ($data !== null) {
-                curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($data));
+            if ($body !== null) {
+                curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
             }
         }
 
@@ -432,6 +558,12 @@ class SuiteCRMApiClient
         $error = curl_error($ch);
         $this->lastHttpCode = (int) $httpCode;
         $this->lastCurlErrno = curl_errno($ch);
+        // SuiteCRM refuses a token for a client whose user is not active, or gone, with "Not Authorized" (HTTP 500,
+        // AccessTokenRepository). Only that fact is kept, never the answer.
+        $this->lastNotAuthorized = $httpCode >= 400 && is_string($response) && stripos($response, 'Not Authorized') !== false;
+        // For a client it doesn't have, SuiteCRM's own "... module with id <id> is not found" (HTTP 500,
+        // ClientRepository's validateClient through BeanManager), not the OAuth2 server's 401. Only that fact is kept.
+        $this->lastClientMissing = $httpCode >= 400 && is_string($response) && preg_match('/ module with id [^"<]{1,64} is not found/', $response) === 1;
         curl_close($ch);
 
         if ($error) {

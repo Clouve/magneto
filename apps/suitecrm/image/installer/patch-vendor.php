@@ -1,5 +1,7 @@
 <?php
-// patch-vendor.php APP ZIP ARCHIVES NAME=VERSION@COMMIT...
+// patch-vendor.php APP ZIP ARCHIVES SPEC...
+//
+// Each SPEC is a library, NAME=VERSION@COMMIT, or one file of SuiteCRM's own code, FILE@SHA256=COPY.
 //
 // Build time only (Dockerfile). Moves PHP libraries in SuiteCRM's package to fixed releases, the way Composer would
 // install them, in the unpacked package APP and in the kept release zip ZIP, which SuiteCRM's own upgrade command
@@ -14,7 +16,11 @@
 //   - replaces vendor/NAME/ in ZIP with the same files, and the two records with the new ones. Every other entry of
 //     ZIP stays as it is.
 // It refuses a release that adds, removes or renames a class or an autoloaded file: Composer's class map in the
-// package lists every class, and it is not rebuilt here. Exit status 0 when every package is done, 1 otherwise.
+// package lists every class, and it is not rebuilt here.
+// For each FILE@SHA256=COPY (FILE relative to APP, COPY an absolute path) this script checks that APP/FILE and ZIP's
+// entry FILE both have the SHA-256 the fix was made from, so a SuiteCRM whose file changed fails the build and the
+// fix is made again from its file, and puts COPY's content in both places. The entry keeps its mode and time.
+// Exit status 0 when every package and file is done, 1 otherwise.
 
 function fail(string $message): void
 {
@@ -149,9 +155,17 @@ function tree(string $dir, string $rel = ''): array
 }
 
 [$self, $app, $zipPath, $archives] = array_pad(array_slice($argv, 0, 4), 4, null);
-$specs = array_slice($argv, 4);
-if ($archives === null || !$specs) {
-    fail('usage: patch-vendor.php APP ZIP ARCHIVES NAME=VERSION@COMMIT...');
+$specs = [];
+$fileSpecs = [];
+foreach (array_slice($argv, 4) as $spec) {
+    if (str_contains($spec, '=/')) {
+        $fileSpecs[] = $spec;
+    } else {
+        $specs[] = $spec;
+    }
+}
+if ($archives === null || (!$specs && !$fileSpecs)) {
+    fail('usage: patch-vendor.php APP ZIP ARCHIVES NAME=VERSION@COMMIT... FILE@SHA256=COPY...');
 }
 $vendor = "$app/vendor";
 $jsonFile = "$vendor/composer/installed.json";
@@ -268,6 +282,33 @@ foreach ($specs as $spec) {
         $zip->setMtimeName($entry, $mtime);
     }
     fwrite(STDOUT, "patch-vendor: $name $oldVersion -> $version ($commit)\n");
+}
+
+// SuiteCRM's own files: the package's file and the zip's entry must be the ones the fix was made from.
+foreach ($fileSpecs as $spec) {
+    if (!preg_match('#^([A-Za-z0-9_-][A-Za-z0-9_./-]*)@([0-9a-f]{64})=(/[^\0]+)$#', $spec, $m)
+        || in_array('..', explode('/', $m[1]), true) || str_contains($m[1], '//')) {
+        fail("not FILE@SHA256=COPY: $spec");
+    }
+    [, $rel, $sha, $copy] = $m;
+    $target = "$app/$rel";
+    if (is_link($target) || !is_file($target) || hash_file('sha256', $target) !== $sha) {
+        fail("$rel in the package is not the file the fix was made from (SHA-256 $sha): make the fix again from it");
+    }
+    $stat = $zip->statName($rel);
+    if ($stat === false || hash('sha256', (string) $zip->getFromName($rel)) !== $sha
+        || !$zip->getExternalAttributesName($rel, $opsys, $attr)) {
+        fail("$rel in $zipPath is not the file the fix was made from (SHA-256 $sha)");
+    }
+    $content = file_get_contents($copy);
+    if ($content === false || $content === '') {
+        fail("cannot read $copy");
+    }
+    file_put_contents($target, $content) === strlen($content) || fail("cannot write $target");
+    $zip->addFromString($rel, $content, ZipArchive::FL_OVERWRITE) || fail("cannot put $rel in $zipPath");
+    $zip->setExternalAttributesName($rel, $opsys, $attr) || fail("cannot keep $rel's mode in $zipPath");
+    $zip->setMtimeName($rel, $stat['mtime']) || fail("cannot keep $rel's time in $zipPath");
+    fwrite(STDOUT, "patch-vendor: $rel -> $copy (" . hash('sha256', $content) . ")\n");
 }
 
 // The two records, on disk and in the zip.

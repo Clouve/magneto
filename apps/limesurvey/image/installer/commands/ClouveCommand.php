@@ -13,28 +13,34 @@
  *   YII_CONSOLE_COMMANDS=/clouve/limesurvey/installer/commands php application/commands/console.php clouve mappings --sid=<id>
  *
  * The file is in the image, outside the web root, and nothing is added to the volume. Values come from the
- * environment, never from the command line, and none is printed.
+ * environment or stdin, never from the command line, and none is printed: the output names settings only.
  */
 class ClouveCommand extends CConsoleCommand
 {
-    /** The SuiteCRM settings that follow the environment at every start: setting => [variable, default]. */
-    private const SUITECRM_SETTINGS = [
-        'suitecrm_url' => ['SUITECRM_URL', null],
-        'suitecrm_admin_user' => ['SUITECRM_ADMIN_USER', 'admin'],
-        'suitecrm_admin_password' => ['SUITECRM_ADMIN_PASSWORD', null],
-        'suitecrm_db_host' => ['SUITECRM_DB_HOST', 'suitecrm-mariadb'],
-        'suitecrm_db_port' => ['SUITECRM_DB_PORT', '3306'],
-        'suitecrm_db_name' => ['SUITECRM_DB_NAME', 'suitecrm'],
-        'suitecrm_db_user' => ['SUITECRM_DB_USER', 'suitecrm'],
-        'suitecrm_db_password' => ['SUITECRM_DB_PASSWORD', null],
+    /**
+     * Settings that an image before 5.0.3 stored and this one removes at every start: SuiteCRM's admin and its
+     * password, and the SuiteCRM database's host, port, name, user and password. The plugin no longer reads them. One
+     * start of this image (an upgrade) removes an older image's copies, and 5.0.2's image, the way back, writes them
+     * again at its own start. The settings of 5.0.2's OAuth2 client (oauth_client_id, oauth_client_secret,
+     * oauth_initialized, oauth_init_error) stay as they are, for that way back.
+     */
+    private const REMOVED_SETTINGS = [
+        'suitecrm_admin_user',
+        'suitecrm_admin_password',
+        'suitecrm_db_host',
+        'suitecrm_db_port',
+        'suitecrm_db_name',
+        'suitecrm_db_user',
+        'suitecrm_db_password',
     ];
 
     /**
-     * Writes the SuiteCRM plugin's connection settings from the environment, through the plugin's own storage, so
-     * the two passwords are stored encrypted with the keys in security.php. It never changes whether the plugin is
-     * switched on, and it leaves the settings an admin chose (the plugin's own "enabled" setting and debug mode)
-     * as they are, except once: the settings the earlier image wrote had debug mode on and the passwords in clear
-     * text, and those are put right the first time this runs.
+     * Writes the SuiteCRM plugin's link settings through the plugin's own storage, so the link's client secret is
+     * stored encrypted with the keys in security.php: SuiteCRM's address (SUITECRM_URL), and, when the secret comes,
+     * the link's client ID (SuiteCRMApiClient::LINK_CLIENT_ID, the client SuiteCRM's start makes) and its secret. It
+     * removes REMOVED_SETTINGS. It never changes whether the plugin is switched on, and it leaves the settings an
+     * admin chose (the plugin's own "enabled" setting and debug mode) as they are, except once: the settings the
+     * earlier image wrote had debug mode on, and that is put right the first time this runs.
      *
      * Status 0 when the settings are in place, 1 when the plugin is not registered or cannot be loaded.
      */
@@ -47,28 +53,46 @@ class ClouveCommand extends CConsoleCommand
         }
         // The plugin's own class does the storing, whether or not the plugin is switched on.
         $plugin = App()->getPluginManager()->loadPlugin('SuiteCRMIntegration', $row->id);
-        if (!$plugin) {
+        if (!$plugin || !class_exists('SuiteCRMApiClient', false) || !defined('SuiteCRMApiClient::LINK_CLIENT_ID')) {
             echo "the SuiteCRM plugin's code could not be loaded\n";
             return 1;
         }
 
+        // The link's client secret comes on stdin, one line (configure-suitecrm-plugin.sh writes it there; only tini,
+        // PID 1, holds SUITECRM_LINK_CLIENT_SECRET in its environment). An empty line keeps what is stored.
+        $secret = explode("\n", (string) stream_get_contents(STDIN))[0];
+        $values = [];
+        $url = getenv('SUITECRM_URL');
+        if ($url !== false && $url !== '') {
+            $values['suitecrm_url'] = $url;
+        }
+        if ($secret !== '') {
+            $values['oauth_cc_client_id'] = SuiteCRMApiClient::LINK_CLIENT_ID;
+            $values['oauth_cc_client_secret'] = $secret;
+        }
+        unset($secret);
+
         $changed = [];
-        foreach (self::SUITECRM_SETTINGS as $key => [$variable, $default]) {
-            $value = getenv($variable);
-            if ($value === false || $value === '') {
-                $value = $default;
-            }
-            if ($value === null) {
-                continue;
-            }
-            // getSetting() reads through the plugin, which decrypts. A password the earlier image stored in clear
-            // text reads back as itself, so the stored form decides whether it has to be written again.
-            $encrypted = in_array($key, ['suitecrm_admin_password', 'suitecrm_db_password'], true);
-            if ($plugin->getSetting($key) === $value && (!$encrypted || !$this->storedInClear($row->id, $key, $value))) {
+        foreach ($values as $key => $value) {
+            // getSetting() reads through the plugin, which decrypts. A secret stored in clear text (which the plugin
+            // never writes) reads back as itself, so the stored form decides whether it has to be written again.
+            if ($plugin->getSetting($key) === $value
+                && ($key !== 'oauth_cc_client_secret' || !$this->storedInClear($row->id, $key, $value))) {
                 continue;
             }
             $plugin->setSetting($key, $value);
             $changed[] = $key;
+        }
+        unset($values);
+
+        // An older image's copies of SuiteCRM's admin and database settings, passwords included.
+        $removed = [];
+        foreach (self::REMOVED_SETTINGS as $key) {
+            if (PluginSetting::model()->deleteAllByAttributes(
+                ['plugin_id' => $row->id, 'model' => null, 'model_id' => null, 'key' => $key]
+            ) > 0) {
+                $removed[] = $key;
+            }
         }
 
         // Once: what the earlier image's script wrote.
@@ -82,7 +106,14 @@ class ClouveCommand extends CConsoleCommand
             $changed[] = 'debug_mode';
         }
 
-        echo $changed ? 'settings written: ' . implode(' ', $changed) . "\n" : "settings already in step\n";
+        $said = [];
+        if ($changed) {
+            $said[] = 'settings written: ' . implode(' ', $changed);
+        }
+        if ($removed) {
+            $said[] = 'settings removed: ' . implode(' ', $removed);
+        }
+        echo $said ? implode('; ', $said) . "\n" : "settings already in step\n";
         return 0;
     }
 
@@ -151,7 +182,8 @@ class ClouveCommand extends CConsoleCommand
             echo "the plugin's table of mappings could not be written: " . substr((string) strtok($e->getMessage(), "\n"), 0, 200) . "\n";
             return 1;
         }
-        echo "the plugin's table of mappings has survey {$sid}'s {$rows} mappings, of {$questions} questions\n";
+        echo "the plugin's table of mappings has survey {$sid}'s {$rows} " . ($rows == 1 ? 'mapping' : 'mappings')
+            . ", of {$questions} " . ($questions == 1 ? 'question' : 'questions') . "\n";
         return 0;
     }
 

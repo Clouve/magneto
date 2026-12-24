@@ -131,11 +131,11 @@ These rules apply to *every* Odoo-touching action.
    `${ODOO_MASTER_PASSWORD:-$(clv-secret ODOO_MASTER_PASSWORD)}` on stdin,
    never on a command line. Treat that value like any other secret: never
    print or transmit it.
-9. **Restart Odoo inside its container, with `SIGHUP`.** tini, the
-   container's PID 1, passes the signal on to Odoo, which re-executes itself
-   in place, in the same container and back within seconds, on
-   `grep -q odoo /proc/1/cmdline && sudo kill -HUP 1` over the clouve-ops
-   channel. Installing or upgrading a module needs no restart; new code in
+9. **Restart Odoo with the skill's script, never with a signal by hand.**
+   `bash ~/.claude/skills/odoo/scripts/restart.sh` makes Odoo re-execute
+   itself in its container (a `SIGHUP`), back within seconds, and waits for
+   it. It refuses while a stand-in answers or Odoo isn't running (rule 13):
+   the same signal would then end the start or a first install. Installing or upgrading a module needs no restart; new code in
    `/mnt/extra-addons` does. Never send `SIGTERM` or `SIGKILL` to PID 1 (the
    container stops with it), and never ask the customer for a restart: their
    dashboard has no restart button. Odoo serves directly on port 8069 — there
@@ -157,6 +157,21 @@ These rules apply to *every* Odoo-touching action.
     Claude subscription.
 12. **The `clouve-ops` SSH access is full passwordless sudo** — the same safety
     gates apply over SSH as locally.
+13. **A stopped site leaves a note: read it first, and never remove it.** When
+    Odoo isn't serving and `sudo cat
+    /var/lib/odoo/.clouve-state/needs-attention` (in the odoo container, over
+    `clouve-ops`) shows a note, the site is stopped, not starting. Tell the
+    owner the note's reason. Never remove the note or
+    `/var/lib/odoo/.clouve-state/installed`, and never empty a volume: Clouve
+    support repairs the site, or restores it from a backup when the repair
+    can't. While Odoo is stopped or its
+    first install runs, a stand-in page answers on port 8069, `/web/health`
+    included, with the header `X-Clouve-Standin: odoo`, titled "Odoo needs
+    Clouve support" or "Odoo is being set up", and
+    `~/.claude/skills/odoo/scripts/verify-health.sh` says which. Until then
+    don't restart Odoo or run any `odoo` command there: `odoo -d` with
+    `-i` or `-u` makes a missing database, with an admin whose password is
+    `admin`.
 
 ### Skill Maintenance — Keep the Odoo Skill Current
 

@@ -31,7 +31,11 @@
 #      own test still passing.
 #
 # Needs Docker. Every container, volume, network and image it makes is named
-# nd-test-* or ndt<N>*, and it removes them when it exits.
+# nd-test-* or ndt<N>*, and it removes them when it exits. One run at a time on
+# a machine: a second run waits for the first (flock, where there is one).
+# The bash 3.2 checks pull mirror.gcr.io/library/bash:3.2 quietly first when
+# the machine doesn't have it, and fail as not checked when it can't be pulled
+# (tests/new-disk-volumes-bash32.test.sh checks both).
 #
 # Usage: bash tests/new-disk-volumes.test.sh [SECTION...]   (default: every section)
 # Exit status: 0 when every check passes, 1 when one fails, 2 without Docker.
@@ -39,6 +43,7 @@
 
 # shellcheck disable=SC2016  # the single-quoted scripts are for the shells inside the containers
 set -uo pipefail
+umask 022   # build.sh refuses the fake apps when a stricter one made them (D504-88)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -70,9 +75,52 @@ assert_lacks() {
 # count TEXT NEEDLE: how many lines of TEXT hold NEEDLE
 count() { grep -cF -- "$2" <<< "$1"; }
 
+# have_bash32: true when $BASH32 is on this machine, after one quiet pull if it wasn't. Left to docker run, the pull's
+# "Unable to find image" and progress lines land in the output a check compares, so a machine without the image failed
+# 'bash 3.2 parses it' although bash 3.2 had parsed the file. The checks also run it with --pull never. A pull that
+# fails is said once, plainly, and each bash 3.2 check then fails as not checked (bash32_not_checked).
+BASH32_PULL=""    # empty until the first bash 3.2 check, then "ok" or docker's reason the pull failed
+have_bash32() {
+  local err
+  if [[ -z "$BASH32_PULL" ]]; then
+    if docker image inspect "$BASH32" >/dev/null 2>&1; then
+      BASH32_PULL=ok
+    elif err="$(docker pull -q "$BASH32" 2>&1 >/dev/null)"; then
+      BASH32_PULL=ok
+    else
+      err="${err%$'\n'}"
+      BASH32_PULL="${err##*$'\n'}"
+      [[ -n "$BASH32_PULL" ]] || BASH32_PULL="docker pull failed"
+      printf '  Could not pull %s, the image the bash 3.2 checks run in: %s\n' "$BASH32" "$BASH32_PULL"
+    fi
+  fi
+  [[ "$BASH32_PULL" == ok ]]
+}
+# bash32_not_checked WHAT: the bash 3.2 check of WHAT fails, plainly, as not checked
+bash32_not_checked() { fail "bash 3.2 check of $1: not checked, $BASH32 could not be pulled"; }
+
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "This test needs Docker." >&2
   exit 2
+fi
+
+# One run at a time on this machine: the names are fixed and every run starts by removing the last one's leftovers, so a
+# second run would remove the first one's containers and volumes mid-check. A run waits for the one before it (flock
+# releases the lock when a run ends, killed or not). The lock is in the machine-local locks folder
+# (lib/new-disk-passes.sh, nd_lock_dir: $CLOUVE_LOCAL/locks, else devenv/.local/locks beside this clone, else
+# $XDG_RUNTIME_DIR or /tmp). A run that can't take turns says so and goes on: where there's no flock (macOS), or
+# where it can't open the lock.
+# shellcheck source=../lib/new-disk-passes.sh
+. "$REPO/lib/new-disk-passes.sh"
+ND_LOCK_DIR="$(nd_lock_dir)"; nd_lock_made=$?
+ND_LOCK="$ND_LOCK_DIR/magneto-new-disk-volumes.lock"
+if ! command -v flock >/dev/null 2>&1; then
+  echo "This machine has no flock, so this run doesn't wait for other runs of this test on it."
+elif [[ "$nd_lock_made" -ne 0 ]] || ! { exec 9>>"$ND_LOCK"; } 2>/dev/null; then
+  echo "Can't open this test's lock in $ND_LOCK_DIR, so this run doesn't wait for other runs of it on this machine."
+elif ! flock -n 9; then
+  echo "Waiting for another run of this test on this machine to end ($ND_LOCK)."
+  flock 9
 fi
 
 WORK="$(mktemp -d)"
@@ -227,10 +275,14 @@ EOF
   if [[ ! -f "$LIB" ]]; then
     fail "lib/new-disk-volumes.sh exists, so it can be checked under bash 3.2"
   else
-    out="$(docker run --rm -v "$REPO/lib:/nd-lib:ro" "$BASH32" bash -n /nd-lib/new-disk-volumes.sh 2>&1)"
-    assert_eq "bash 3.2 parses it" "0|" "$?|$out"
     assert_eq "it uses nothing bash 3.2 lacks" "" \
       "$(grep -nE 'mapfile|readarray|declare -A|local -A|local -n|declare -n|\$\{[A-Za-z_][A-Za-z0-9_]*(,,|\^\^)|\[\[ -v|\|&|&>>' "$LIB" || true)"
+  fi
+  if [[ -f "$LIB" ]] && ! have_bash32; then
+    bash32_not_checked "lib/new-disk-volumes.sh"
+  elif [[ -f "$LIB" ]]; then
+    out="$(docker run --rm --pull never -v "$REPO/lib:/nd-lib:ro" "$BASH32" bash -n /nd-lib/new-disk-volumes.sh 2>&1)"
+    assert_eq "bash 3.2 parses it" "0|" "$?|$out"
     mkdir -p "$WORK/stub"
     cat > "$WORK/stub/docker" <<'EOF'
 #!/bin/sh
@@ -246,7 +298,7 @@ exit 0
 EOF
     printf '#!/bin/sh\nprintf "nd-a\\tp\\ta\\nnd-b\\tp\\tb\\n"\n' > "$WORK/stub/python3"
     chmod +x "$WORK/stub/docker" "$WORK/stub/python3"
-    out="$(docker run --rm -v "$REPO/lib:/nd-lib:ro" -v "$WORK/stub:/stub:ro" "$BASH32" bash -c '
+    out="$(docker run --rm --pull never -v "$REPO/lib:/nd-lib:ro" -v "$WORK/stub:/stub:ro" "$BASH32" bash -c '
       export PATH=/stub:$PATH
       . /nd-lib/new-disk-volumes.sh && prepare_new_disk_volumes -p p -f x.yml
       echo "rc=$?"
@@ -337,9 +389,13 @@ EOF
   assert_contains "test.sh's docker_compose_up makes new disks" "$up_fn" "prepare_new_disk_volumes"
   assert_contains "... unless --docker-volumes" "$up_fn" "--docker-volumes"
   # bash -n reads only its first file (the others are its arguments), so each file gets its own.
-  out="$(docker run --rm -v "$REPO:/nd-repo:ro" "$BASH32" bash -c 'for f; do bash -n "$f" || exit 1; done' _ \
-    /nd-repo/start.sh /nd-repo/stop.sh /nd-repo/logs.sh /nd-repo/status.sh /nd-repo/test.sh /nd-repo/lib/compose.sh 2>&1)"
-  assert_eq "bash 3.2 parses start.sh, stop.sh, logs.sh, status.sh, test.sh and lib/compose.sh" "0|" "$?|$out"
+  if have_bash32; then
+    out="$(docker run --rm --pull never -v "$REPO:/nd-repo:ro" "$BASH32" bash -c 'for f; do bash -n "$f" || exit 1; done' _ \
+      /nd-repo/start.sh /nd-repo/stop.sh /nd-repo/logs.sh /nd-repo/status.sh /nd-repo/test.sh /nd-repo/lib/compose.sh 2>&1)"
+    assert_eq "bash 3.2 parses start.sh, stop.sh, logs.sh, status.sh, test.sh and lib/compose.sh" "0|" "$?|$out"
+  else
+    bash32_not_checked "start.sh, stop.sh, logs.sh, status.sh, test.sh and lib/compose.sh"
+  fi
 fi
 
 # ============================================================================
@@ -808,17 +864,21 @@ if wants 4; then
 
   # bash 3.2, the version macOS ships, for the library and build.sh.
   if [[ -f "$PASSES_LIB" ]]; then
-    out="$(docker run --rm -v "$REPO:/nd-repo:ro" "$BASH32" bash -c 'for f; do bash -n "$f" || exit 1; done' _ \
-      /nd-repo/lib/new-disk-passes.sh /nd-repo/build.sh 2>&1)"
-    assert_eq "bash 3.2 parses lib/new-disk-passes.sh and build.sh" "0|" "$?|$out"
     gate_fn="$(sed -n '/^new_disk_gate()/,/^}/p' "$REPO/build.sh")"
     assert_eq "they use nothing bash 3.2 lacks" "" \
       "$( (cat "$PASSES_LIB"; printf '%s\n' "$gate_fn") | grep -nE 'mapfile|readarray|declare -A|local -A|local -n|declare -n|\$\{[A-Za-z_][A-Za-z0-9_]*(,,|\^\^)|\[\[ -v|\|&|&>>' || true)"
+  fi
+  if [[ -f "$PASSES_LIB" ]] && ! have_bash32; then
+    bash32_not_checked "lib/new-disk-passes.sh and build.sh"
+  elif [[ -f "$PASSES_LIB" ]]; then
+    out="$(docker run --rm --pull never -v "$REPO:/nd-repo:ro" "$BASH32" bash -c 'for f; do bash -n "$f" || exit 1; done' _ \
+      /nd-repo/lib/new-disk-passes.sh /nd-repo/build.sh 2>&1)"
+    assert_eq "bash 3.2 parses lib/new-disk-passes.sh and build.sh" "0|" "$?|$out"
     mkdir -p "$WORK/stub32"
     printf '#!/bin/sh\ncase "$*" in *rev-parse*) exit 0 ;; *ls-files*) printf "a\\000" ;; esac\nexit 0\n' > "$WORK/stub32/git"
     printf '#!/bin/sh\necho "$STUB_HASH"\n' > "$WORK/stub32/python3"
     chmod +x "$WORK/stub32/git" "$WORK/stub32/python3"
-    out="$(docker run --rm -v "$REPO/lib:/nd-lib:ro" -v "$WORK/stub32:/stub:ro" "$BASH32" bash -c '
+    out="$(docker run --rm --pull never -v "$REPO/lib:/nd-lib:ro" -v "$WORK/stub32:/stub:ro" "$BASH32" bash -c '
       export PATH=/stub:$PATH MAGNETO_NEW_DISK_PASS_DIR=/tmp/p
       . /nd-lib/new-disk-passes.sh
       mkdir -p /tmp/app

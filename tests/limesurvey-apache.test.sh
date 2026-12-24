@@ -7,7 +7,9 @@
 # the test's own with no published ports: a new install on volumes made the
 # way a cluster makes them, then requests from inside the container.
 #
-# 1. A new install starts: Apache is PID 1 and GET / answers 200.
+# 1. A new install starts: Apache is PID 1 and GET / answers 200. A quiet
+#    keep-alive connection is still open after 4 s, when the clusters' Traefik
+#    drops it, and is closed by 7 s (KeepAliveTimeout 5).
 # 2. The log. The access log is the container's log. A request's line has
 #    the method, the path and the status. It has neither the query string
 #    nor the Referer, so participant tokens, prefilled answers and reset
@@ -39,7 +41,7 @@
 #    sign-in page sets is Secure; a plain request inside the cluster gets
 #    them without the flag.
 #
-# Every container, volume and network is named ls-ap-t-* (LS_TEST_PREFIX
+# Every container, volume and network is named ls-ap-t-<pid>-* (LS_TEST_PREFIX
 # changes that) and is removed at the end, with the images the test built.
 #
 # Usage: bash tests/limesurvey-apache.test.sh [--image limesurvey=REF] [--image limesurvey-mariadb=REF] [--keep]
@@ -50,12 +52,16 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PREFIX="${LS_TEST_PREFIX:-ls-ap-t-}"
+PREFIX="${LS_TEST_PREFIX:-ls-ap-t-$$-}"
 # shellcheck source=lib/limesurvey-test-lib.sh
 . "$SCRIPT_DIR/lib/limesurvey-test-lib.sh"
+# shellcheck source=lib/apache-keepalive.sh
+. "$SCRIPT_DIR/lib/apache-keepalive.sh"
 
 # The check for pipes into a grep that stops early (D501-415, D501-431): tests/lib/early-grep.sh says why.
 # shellcheck source=lib/early-grep.sh
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
 . "$SCRIPT_DIR/lib/early-grep.sh"
 early_grep_check pass fail "$SCRIPT_DIR/limesurvey-apache.test.sh" "$SCRIPT_DIR/lib/limesurvey-test-lib.sh" || fail "tests/lib/early-grep.sh is there and runs"
 
@@ -96,6 +102,7 @@ body() {
 # headers CONTAINER PATH: the response headers of the same GET.
 headers() { docker exec "$1" curl -s -m 20 -o /dev/null -D - "http://127.0.0.1:$PORT$2" 2>/dev/null | tr -d '\r'; }
 # logs CONTAINER: the container's log, both streams.
+# docker logs: for a line that must be there; what must not be there is searched in whole_log's read
 logs() { docker logs "$1" 2>&1; }
 # wait_logged CONTAINER TEXT [SECONDS]: 0 once the container's log holds TEXT.
 wait_logged() {
@@ -143,6 +150,10 @@ fi
 assert_eq "the code on the volume is LimeSurvey $VERSION" "$VERSION $DB_VERSION" "$(ls_code_version "$A")"
 assert_eq "and so is the database" "$DB_VERSION" "$(ls_db_version "$DB")"
 assert_contains "the page is LimeSurvey's" "$(body "$A" /)" "LimeSurvey"
+# Apache's KeepAliveTimeout (design-kit.md, section 8): 5 s, above the 4 s after which the clusters' Traefik drops a
+# quiet connection to the app (D502-194), so Apache never closes one that Traefik may still send a request on.
+assert_eq "Apache keeps a keep-alive connection that is quiet for 4 s (the clusters' Traefik lets go first) and has closed it by 7 s" "open closed" \
+  "$(apache_keepalive_after "$A" "$PORT" /clouve/x 4) $(apache_keepalive_after "$A" "$PORT" /clouve/x 7)"
 
 # --- 2. the log -------------------------------------------------------------------------------------------------------
 echo
@@ -163,7 +174,7 @@ status "$A" "/upload/readme.txt?from=kubelet" -A "kube-probe/1.31" >/dev/null
 status "$A" "/upload/readme.txt" -A "ELB-HealthChecker/2.0" >/dev/null
 status "$A" "/upload/readme.txt" -A "$AGENT last" >/dev/null
 wait_logged "$A" "$AGENT last" || true
-log="$(logs "$A")"
+whole_log "$A"; log="$DOCKER_LOG"
 assert_access_line "a GET's line has the method, the path, the protocol and the status" "$(line_of "$log" "$AGENT get")" \
   "GET /index.php/123456 HTTP/1.1" "$code" "$AGENT get"
 assert_access_line "and so has a POST's" "$(line_of "$log" "$AGENT post")" \
@@ -186,8 +197,10 @@ assert_access_line "the request after the probes is" "$(line_of "$log" "$AGENT l
 # --- 3. Apache's parent, its folders and a graceful reload ------------------------------------------------------------
 echo
 echo "Apache's folders and a graceful reload"
+# Apache's parent process: PID 1 up to 5.0.2, tini's child from 5.0.3 (apache_ready's APACHE_PID).
+apache_ready "$A" || :
 assert_eq "Apache's parent is root and its workers are www-data" "root www-data" \
-  "$(docker exec "$A" sh -c 'echo "$(ps -o user= -p 1) $(ps -o user= --ppid 1 | sort -u | paste -s -d,)"' | tr -s ' ')"
+  "$(docker exec -e "P=${APACHE_PID:-1}" "$A" sh -c 'echo "$(ps -o user= -p "$P") $(ps -o user= --ppid "$P" | sort -u | paste -s -d,)"' | tr -s ' ')"
 # What a review did as www-data: remove the link access.log and make one that points at a file of its choice. At
 # the next reload Apache's parent, which is root, would create that file and write the access log into it.
 SWAP=/tmp/ls-apache-test-swap.log
@@ -215,7 +228,7 @@ reload() {
     sleep 0.2
   done
   assert_eq "$label: Apache says so on the container's output and goes on" "$((before + 1))" "$after"
-  assert_eq "$label: Apache is still PID 1" "apache2" "$(ls_pid1 "$A")"
+  assert_eq "$label: Apache still serves (as PID 1, or as tini's child)" "apache2" "$(ls_serving "$A")"
   assert_eq "$label: GET / answers 200" "200" "$(status "$A" /)"
   status "$A" "/upload/readme.txt?token=$TOKEN" -A "$AGENT after $label" >/dev/null
   wait_logged "$A" "$AGENT after $label" || true
@@ -455,14 +468,14 @@ echo "Port 80"
 # virtual host's line has no rule for probes, so a probe's request is logged here: that tells the two apart.
 V="${PREFIX}port80"
 PORT=80
-docker run -d --name "$V" --network none --memory "$LS_MEMORY" --user root --entrypoint bash "$IMAGE" -c \
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$V" --network none --memory "$LS_MEMORY" --user root --entrypoint bash "$IMAGE" -c \
   'echo served > /var/www/html/probe.txt && exec apache2-foreground' >/dev/null
 for _ in $(seq 1 60); do [ "$(status "$V" /probe.txt)" = 200 ] && break; sleep 0.5; done
 assert_eq "Apache answers on port 80" "200" "$(status "$V" /probe.txt)"
 status "$V" "/probe.txt?token=$TOKEN" -A "kube-probe/1.31 port80" \
   -e "http://localhost/index.php/123456?token=$REFERER" >/dev/null
 wait_logged "$V" "kube-probe/1.31 port80" || true
-log="$(logs "$V")"
+whole_log "$V"; log="$DOCKER_LOG"
 assert_access_line "the virtual host's line has the same format" "$(line_of "$log" "kube-probe/1.31 port80")" \
   "GET /probe.txt HTTP/1.1" 200 "kube-probe/1.31 port80"
 assert_lacks "with no query string" "$log" "$TOKEN"

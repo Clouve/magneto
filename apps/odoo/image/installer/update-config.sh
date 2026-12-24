@@ -39,6 +39,11 @@ fi
 # ============================================================================
 # STEP 2: Update web.base.url if ODOO_URL is set
 # ============================================================================
+# web.base.url is the address Odoo puts in its emails and links. Odoo sets it
+# again at each sign-in by an admin, to the address that sign-in came to: a
+# container of the deployment that signs in at http://odoo:8069 would put that
+# in every email. web.base.url.freeze stops that, so the address stays what
+# the platform says until a start brings a new ODOO_URL (D504-24).
 
 if [ -z "$ODOO_URL" ]; then
     echo -e "${YELLOW}[WARNING]${NC} ODOO_URL environment variable not set. Skipping URL update."
@@ -97,9 +102,9 @@ fi
 # Note: ir_config_parameter table has a unique constraint on 'key' column
 psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" <<-EOSQL
 	INSERT INTO ir_config_parameter (key, value, create_uid, create_date, write_uid, write_date)
-	VALUES ('web.base.url', '$ODOO_URL', 1, NOW(), 1, NOW())
+	VALUES ('web.base.url', '$ODOO_URL', 1, NOW(), 1, NOW()), ('web.base.url.freeze', 'True', 1, NOW(), 1, NOW())
 	ON CONFLICT (key) 
-	DO UPDATE SET value = '$ODOO_URL', write_uid = 1, write_date = NOW();
+	DO UPDATE SET value = EXCLUDED.value, write_uid = 1, write_date = NOW();
 EOSQL
 
 if [ $? -eq 0 ]; then

@@ -516,7 +516,7 @@ class SuiteCRMDatabaseSchema
      * @param array $refused Filled with the question id of each mapping that was left out
      * @return array Mappings grouped by CRM module, then by question_id
      */
-    public function getMappingsFromQuestionAttributes(int $surveyId, array &$refused = []): array
+    public function getMappingsFromQuestionAttributes(int $surveyId, array &$refused = [], array $proposed = []): array
     {
         $tablePrefix = \Yii::app()->db->tablePrefix;
 
@@ -532,20 +532,42 @@ class SuiteCRMDatabaseSchema
               AND qa.value != '[]'
         ";
 
-        $rows = $this->db->createCommand($sql)
-            ->queryAll(true, [':survey_id' => $surveyId]);
+        $stored = [];
+        foreach ($this->db->createCommand($sql)->queryAll(true, [':survey_id' => $surveyId]) as $row) {
+            $stored[(int) $row['qid']] = (string) $row['mappings_json'];
+        }
+        // The plan's rows for a question, in place of its stored ones (crm-link.sh map plans before it stores). The
+        // sync passes none.
+        foreach ($proposed as $questionId => $json) {
+            $stored[(int) $questionId] = (string) $json;
+        }
+        return self::mappingsFromRows($stored, $refused);
+    }
 
+    /**
+     * getMappingsFromQuestionAttributes()'s reading of the stored rows: each question's suitecrm_mappings_json, by
+     * question id, as module => question id => its mappings. Each mapping keeps 'row', its place in the question's
+     * stored list, by which the plan names it (D503-934). The sync reads its mappings only through this; the plan
+     * (SuiteCRMIntegration::surveyPlan()) too, with a question's rows as crm-link.sh map would store them in place of
+     * its stored ones.
+     *
+     * @param array $stored question id => the question's suitecrm_mappings_json
+     * @param array $refused Filled with the questions with a mapping to a module or field the plugin doesn't write to
+     * @return array
+     */
+    public static function mappingsFromRows(array $stored, array &$refused = []): array
+    {
         $grouped = [];
 
-        foreach ($rows as $row) {
-            $questionId = (int)$row['qid'];
-            $mappings = json_decode($row['mappings_json'], true);
+        foreach ($stored as $questionId => $json) {
+            $questionId = (int) $questionId;
+            $mappings = json_decode((string) $json, true);
 
             if (json_last_error() !== JSON_ERROR_NONE || !is_array($mappings)) {
                 continue;
             }
 
-            foreach ($mappings as $mapping) {
+            foreach (array_values($mappings) as $place => $mapping) {
                 if (!isset($mapping['module']) || !isset($mapping['field'])) {
                     continue;
                 }
@@ -571,7 +593,8 @@ class SuiteCRMDatabaseSchema
                     'crm_field_name' => $mapping['field'],
                     'crm_field_label' => $mapping['label'] ?? ucwords(str_replace('_', ' ', $mapping['field'])),
                     'crm_field_type' => $mapping['type'] ?? 'varchar',
-                    'transform_rule' => $mapping['transformRule'] ?? ''
+                    'transform_rule' => $mapping['transformRule'] ?? '',
+                    'row' => $place
                 ];
             }
         }

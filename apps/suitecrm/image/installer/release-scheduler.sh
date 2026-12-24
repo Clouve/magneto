@@ -10,10 +10,26 @@
 # Configurator as www-data). The scheduler loop then runs SuiteCRM's scheduled jobs from its next minute on. No
 # restart is needed.
 #
-# Run it as root in the app container, with SuiteCRM running. Exit status: 0 when the scheduler is released, 1
-# when not, and it says why.
+# Run it as root in the app container, with SuiteCRM running. It takes no argument. Exit status: 0 when the
+# scheduler is released, 1 when not, and it says why; 2, with nothing done, when it is given an argument other than
+# -h or --help alone (D503-1299).
 
 set -u
+
+# -h or --help, alone, prints the lines above. Any other argument is refused, with status 2, before anything is read
+# or changed (D503-1299).
+case "$#:${1:-}" in
+  0:) ;;
+  1:-h | 1:--help)
+    awk 'NR > 1 && /^#/ { if ($0 !~ /^# =+$/) { sub(/^# ?/, ""); print }; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+    exit 0
+    ;;
+  *)
+    echo "release-scheduler.sh takes no argument (only -h or --help, alone, which print what it does);" \
+      "it was given: $*. Nothing was changed." >&2
+    exit 2
+    ;;
+esac
 
 # shellcheck source=lib.sh
 . /clouve/suitecrm/installer/lib.sh

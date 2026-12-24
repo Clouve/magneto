@@ -4,12 +4,12 @@
 # every start. It writes only what differs, and Nextcloud writes config.php only when a value changes, so a restart
 # that changes nothing leaves config.php alone.
 #
-# First it removes what a run that was killed left behind (nc_sweep_leftovers), and makes sure occ starts. If occ does not
-# start, nc_repair_db_config fixes the database settings in config.php without occ, and occ is asked again.
+# First it removes what a run that was killed left behind (nc_sweep_leftovers), and makes sure occ starts. The database
+# settings are not among its steps (release 5.0.3): the root entrypoint brings them in step with NEXTCLOUD_DB_* at
+# every start before the hooks run (nc_repair_db_config, which reads the password on its stdin), and the hooks get no
+# database password.
 #
-# The steps, in order:
-#   1. dbhost, dbname, dbuser and dbpassword from NEXTCLOUD_DB_*. A clone gets a new database host in its
-#      environment and keeps the old one in config.php.
+# The steps, in order (step 1 was the database settings, which the root entrypoint has done since 5.0.3):
 #   2. overwrite.cli.url from NEXTCLOUD_URL. A change is logged as "Nextcloud URL has changed: OLD -> NEW".
 #   3. overwriteprotocol: https for an https URL, removed for an http one.
 #   4. trusted_domains: localhost and the URL's host, each added when it is missing. Nothing is ever removed, so
@@ -22,22 +22,15 @@
 #      (chunking off) or is above the ingress's 50 MiB limit on one request. A value from 1 byte to 50 MiB stays. A
 #      change is logged with the value it replaced.
 #
-# It reads NEXTCLOUD_URL, NEXTCLOUD_DB_HOST, NEXTCLOUD_DB_NAME, NEXTCLOUD_DB_USER and NEXTCLOUD_DB_PASSWORD, and
-# optionally CLV_PREVIEW_CONCURRENCY_NEW and CLV_PREVIEW_CONCURRENCY_ALL. Three more variables exist for the tests.
-# Nothing sets them in a deployment:
+# It reads NEXTCLOUD_URL, and optionally CLV_PREVIEW_CONCURRENCY_NEW and CLV_PREVIEW_CONCURRENCY_ALL. Two more
+# variables exist for the tests. Nothing sets them in a deployment:
 #   OCC             the occ command, "php /var/www/html/occ" by default
-#   NC_TMP_DIR      the private folder for the file that carries the password, /run/clouve/tmp by default
-#   NC_CONFIG_FILE  config.php, /var/www/html/config/config.php by default. The sweep and the repair read it.
+#   NC_CONFIG_FILE  config.php, /var/www/html/config/config.php by default. The sweep reads it.
 #
 # It exits 1 only when occ will not start. Every other failure is a warning on stderr, and the script goes on with
-# the next setting. A read that fails leaves trusted_domains, overwrite.cli.url, the chunk size and the database
-# settings alone. The cache keys and trusted_proxies are different: the cache keys are set without a read, and
+# the next setting. A read that fails leaves trusted_domains, overwrite.cli.url and the chunk size alone. The cache keys and trusted_proxies are different: the cache keys are set without a read, and
 # trusted_proxies is set when its read fails. That is harmless, because setting a value that is already right changes
 # nothing. An unset variable never empties a setting.
-#
-# The database password never reaches a log, stdout or a command line. The script compares it inside the shell. The
-# only way it reaches occ is a mode 600 file in the private folder, which config:import reads and the script deletes
-# right after.
 #
 # This script never takes the init lock (nextcloud-init-sync.lock). The post-installation hook runs it while the
 # official entrypoint holds that lock, and a second flock from this process would wait for the first one forever.
@@ -52,14 +45,7 @@ installer=/clouve/nextcloud/installer
 # writable cache directories".
 export HOME=/var/www
 
-NC_TMP_DIR=${NC_TMP_DIR:-/run/clouve/tmp}
 NC_CONFIG_FILE=${NC_CONFIG_FILE:-/var/www/html/config/config.php}
-
-# The file with the password in it, while it exists. If a signal stops the script first, bash runs this trap on the
-# way out and the file goes. Do not add traps for the signals themselves: with one, bash waits for the running command
-# to end before it reacts.
-db_file=''
-trap 'if [ -n "$db_file" ]; then rm -f -- "$db_file"; fi' EXIT
 
 # occ_get KEY...: prints a system config value. Status 0 means the key is set (the value may be empty). Status 1 means
 # it is not: occ exits 1 and prints nothing. Status 2 means occ failed. config:system:get reads only config.php, which
@@ -107,89 +93,14 @@ occ_starts() {
     status_out=$(nc_occ status --output=json 2>&1)
 }
 
-# check_occ: no setting can be applied until occ starts. The one cause it can fix is a stale database setting. occ
-# cannot start without a working database, not even for config:system:set, and a clone's config.php still names the
-# database of the deployment it was copied from. config:import (step 1) can't help there, so the repair edits
-# config.php directly and then asks occ again.
+# check_occ: no setting can be applied until occ starts. occ cannot start without a working database, and a clone's
+# config.php names the database of the deployment it was copied from: the root entrypoint has repaired that already.
 check_occ() {
     if occ_starts; then
         return 0
     fi
-    if nc_repair_db_config "$NC_CONFIG_FILE" && occ_starts; then
-        return 0
-    fi
     printf '[nextcloud] ERROR: occ does not start, so the settings were not applied. occ said: %s\n' "$(nc_first_lines "$status_out")" >&2
     exit 1
-}
-
-# --- 1. the database ------------------------------------------------------------------
-
-# write_database_file FILE: the four settings from the environment as JSON in FILE, for config:import. PHP reads them
-# itself, so they are not on its command line.
-write_database_file() {
-    local code
-    IFS= read -r -d '' code <<'PHP' || :
-try {
-    $settings = [];
-    foreach (['dbhost' => 'NEXTCLOUD_DB_HOST', 'dbname' => 'NEXTCLOUD_DB_NAME',
-              'dbuser' => 'NEXTCLOUD_DB_USER', 'dbpassword' => 'NEXTCLOUD_DB_PASSWORD'] as $key => $var) {
-        $settings[$key] = (string) getenv($var);
-    }
-    $json = json_encode(['system' => $settings], JSON_THROW_ON_ERROR);
-    if (file_put_contents($argv[1], $json) !== strlen($json)) {
-        throw new RuntimeException('short write');
-    }
-} catch (Throwable $e) {
-    fwrite(STDERR, "could not write the database settings file\n");
-    exit(1);
-}
-PHP
-    php -d display_errors=stderr -r "$code" -- "$1"
-}
-
-# import_database_settings: writes the four settings through a private file and config:import.
-import_database_settings() {
-    local out
-    if ! db_file=$(umask 077 && mktemp "$NC_TMP_DIR/db.XXXXXX" 2>/dev/null); then
-        db_file=''
-        nc_warn "cannot make a private file in $NC_TMP_DIR, so the database settings are not updated"
-        return 0
-    fi
-    if write_database_file "$db_file" && out=$(nc_occ config:import "$db_file" 2>&1); then
-        nc_log 'database settings updated'
-    else
-        nc_warn "could not update the database settings: $(nc_first_lines "${out:-the settings file was not written}")"
-    fi
-    rm -f -- "$db_file"
-    db_file=''
-}
-
-set_database() {
-    local pair key var cur st differs=0
-    local -a pairs=(dbhost:NEXTCLOUD_DB_HOST dbname:NEXTCLOUD_DB_NAME dbuser:NEXTCLOUD_DB_USER dbpassword:NEXTCLOUD_DB_PASSWORD)
-    for pair in "${pairs[@]}"; do
-        var=${pair#*:}
-        if [ -z "${!var-}" ]; then
-            nc_warn "$var is not set, so the database settings in config.php are left as they are"
-            return 0
-        fi
-    done
-    for pair in "${pairs[@]}"; do
-        key=${pair%%:*}
-        var=${pair#*:}
-        cur=$(occ_get "$key")
-        st=$?
-        if [ "$st" -eq 2 ]; then
-            nc_warn "could not read $key, so the database settings are left as they are"
-            return 0
-        fi
-        if [ "$cur" != "${!var}" ]; then
-            differs=1
-        fi
-    done
-    if [ "$differs" -eq 1 ]; then
-        import_database_settings
-    fi
 }
 
 # --- 2 and 3. the URL and the scheme --------------------------------------------------
@@ -354,7 +265,6 @@ set_chunk_size() {
 
 nc_sweep_leftovers "$NC_CONFIG_FILE"
 check_occ
-set_database
 set_url
 set_trusted_domains
 set_trusted_proxies

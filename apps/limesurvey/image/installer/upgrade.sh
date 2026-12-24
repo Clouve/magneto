@@ -57,6 +57,9 @@ set -u
 installer=/clouve/limesurvey/installer
 # shellcheck source=/dev/null
 . "$installer/lib.sh" || exit 1
+# The database password, for the backup's dump and a restore's reload: on stdin from site.sh (lib.sh,
+# ls_read_db_password).
+ls_read_db_password
 
 if ! ls_enter_clouve || [ "$(stat -c %a . 2>/dev/null)" != 700 ]; then
     ls_error "$LS_CLOUVE is not a folder of root's with mode 700, so the upgrade can't keep its state there"
@@ -283,7 +286,7 @@ backup() {
     err="$(
         set -o pipefail
         umask 077
-        { MYSQL_PWD="${DB_PASSWORD:-}" MYSQL_TCP_PORT="${DB_PORT:-3306}" mariadb-dump -h "$DB_HOST" -u "$DB_USERNAME" \
+        { MYSQL_PWD="${LS_DB_PW-${DB_PASSWORD:-}}" MYSQL_TCP_PORT="${DB_PORT:-3306}" mariadb-dump -h "$DB_HOST" -u "$DB_USERNAME" \
             --single-transaction --routines --triggers "$DB_NAME" | gzip > "$DIR/db.sql.gz.partial"; } 2>&1
     )" || { failed "the database dump failed: $(redact "$err")"; return 1; }
     ls_test_pause backup
@@ -589,8 +592,9 @@ restore() {
         shield_on
         rc=0
         # shellcheck disable=SC2016  # the script is for the bash that setsid starts
-        err="$(setsid -w bash -c '
+        err="$(printf '%s\n' "${LS_DB_PW-}" | setsid -w bash -c '
             . "$1" || exit 4
+            ls_read_db_password
             ls_drop_all_tables || exit 3
             ls_load_dump "$2"' _ "$LS_INSTALLER/lib.sh" "$DIR/db.sql.gz" 2>&1)" || rc=$?
         if [ "$rc" -eq 3 ]; then

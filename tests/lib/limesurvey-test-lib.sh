@@ -26,6 +26,12 @@ assert_contains() { if [[ "$2" == *"$3"* ]]; then pass "$1"; else fail "$1"; pri
 assert_lacks() { if [[ "$2" != *"$3"* ]]; then pass "$1"; else fail "$1"; fi; }
 
 LS_APP_DIR="$REPO_DIR/apps/limesurvey"
+# apache_ready: when Apache serves (PID 1 up to 5.0.2, tini's apache2 child from 5.0.3)
+# shellcheck source=apache-ready.sh
+. "$(dirname "${BASH_SOURCE[0]}")/apache-ready.sh"
+# whole_log: a container's log read whole, or a FAIL
+# shellcheck source=docker-log-wait.sh
+. "$(dirname "${BASH_SOURCE[0]}")/docker-log-wait.sh"
 declare -A LS_IMAGE=()
 LS_BUILT=()
 LS_KEEP=false
@@ -107,7 +113,7 @@ ls_new_disk() {
   local v
   for v in "$@"; do
     docker volume create "$v" >/dev/null &&
-      docker run --rm --network none -v "$v:/v" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" \
+      docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$v:/v" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" \
         sh -c 'chown 0:0 /v && chmod 755 /v && mkdir -m 700 /v/lost+found' || return 1
   done
 }
@@ -123,7 +129,7 @@ LS_PUBLIC_URL="http://localhost:8080"
 # ls_start_db NAME VOLUME [IMAGE]: the database container NAME on the network ${PREFIX}net and the volume VOLUME.
 ls_start_db() {
   docker network inspect "${PREFIX}net" >/dev/null 2>&1 || docker network create "${PREFIX}net" >/dev/null
-  docker run -d --name "$1" --network "${PREFIX}net" --memory "$LS_MEMORY" -v "$2:/var/lib/mysql" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$1" --network "${PREFIX}net" --memory "$LS_MEMORY" -v "$2:/var/lib/mysql" \
     -e MYSQL_DATABASE=limesurvey -e MYSQL_USER=limesurvey -e "MYSQL_PASSWORD=$LS_DB_PW" \
     -e "MYSQL_ROOT_PASSWORD=$LS_DB_ROOT_PW" "${3:-${LS_IMAGE[limesurvey-mariadb]}}" >/dev/null
 }
@@ -149,7 +155,7 @@ ls_sql() {
 ls_start_app() {
   local name="$1" db="$2" html="$3" upload="$4" image="$5"
   shift 5
-  docker run -d --name "$name" --network "${PREFIX}net" --memory "$LS_MEMORY" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$name" --network "${PREFIX}net" --memory "$LS_MEMORY" \
     -v "$html:/var/www/html" -v "$upload:/var/www/html/upload" \
     -e DB_TYPE=mysql -e "DB_HOST=$db" -e DB_PORT=3306 -e DB_NAME=limesurvey -e DB_USERNAME=limesurvey \
     -e "DB_PASSWORD=$LS_DB_PW" -e "ADMIN_USER=$LS_ADMIN_USER" -e "ADMIN_NAME=Test Admin" \
@@ -167,15 +173,34 @@ ls_http() {
 # ls_pid1 CONTAINER: the name of the container's PID 1.
 ls_pid1() { docker exec "$1" cat /proc/1/comm 2>/dev/null; }
 
+# ls_start_shape CONTAINER: PID 1's name and, when PID 1 is tini, the name of the process tini started (tini's child with the
+# lowest PID; what SSH sessions and orphans leave with tini comes later): "tini entrypoint.sh" while a start-up from
+# release 5.0.3 runs or waits for a repair, "tini apache2" once it serves; "entrypoint.sh" or "apache2" alone up to
+# 5.0.2, where the start-up is PID 1. The signal writer is left out (D503-570): the start-up starts it before tini, so
+# it is tini's child with a lower PID, and it is the process whose stdin is /run/clouve-signal/lines.
+ls_start_shape() {
+  # shellcheck disable=SC2016  # the script is for the sh inside the container
+  docker exec "$1" sh -c 'read -r p < /proc/1/comm || exit 1; printf %s "$p"; [ "$p" = tini ] || { echo; exit 0; }
+    for s in /proc/[0-9]*/stat; do
+      read -r l < "$s" 2>/dev/null || continue; r=${l##*) }; pp=${r#* }; pp=${pp%% *}; [ "$pp" = 1 ] || continue
+      n=${s#/proc/}; n=${n%/stat}; [ "$(readlink "/proc/$n/fd/0" 2>/dev/null)" = /run/clouve-signal/lines ] && continue
+      c=${l#*(}; echo "$n ${c%)*}"
+    done | sort -n | { read -r _ c; echo " $c"; }' 2>/dev/null
+}
+
+
+# ls_serving CONTAINER: apache2 when Apache serves (apache_ready, one look), otherwise the name of PID 1.
+ls_serving() { if apache_ready "$1"; then echo apache2; else ls_pid1 "$1"; fi; }
+
 # ls_running CONTAINER: whether the container runs.
 ls_running() { [ "$(docker inspect --format '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 
-# ls_wait_apache CONTAINER [SECONDS]: 0 once Apache is PID 1 and GET / answers 200; 2 when the container stopped
+# ls_wait_apache CONTAINER [SECONDS]: 0 once Apache serves (apache_ready) and GET / answers 200; 2 when the container stopped
 # first; 1 when the time ran out.
 ls_wait_apache() {
   local i
   for ((i = 0; i < ${2:-300}; i++)); do
-    if [ "$(ls_pid1 "$1")" = apache2 ] && [ "$(ls_http "$1" /)" = 200 ]; then return 0; fi
+    if apache_ready "$1" && [ "$(ls_http "$1" /)" = 200 ]; then return 0; fi
     ls_running "$1" || return 2
     sleep 1
   done
@@ -187,7 +212,9 @@ ls_wait_apache() {
 ls_wait_log() {
   local i
   for ((i = 0; i < ${3:-300}; i++)); do
+    # docker logs: read again until the line is there
     if grep -qF -- "$2" < <(docker logs "$1" 2>&1); then return 0; fi
+    # docker logs: once more, whole now that the container has stopped
     ls_running "$1" || { grep -qF -- "$2" < <(docker logs "$1" 2>&1) && return 0; return 2; }
     sleep 1
   done
@@ -200,34 +227,50 @@ ls_wait_hold() {
   ls_wait_log "$1" "The container stays up so that the site can be repaired: the page says" "${2:-300}"
 }
 
-# ls_assert_hold LABEL CONTAINER: what holds of a start that waits for a repair: the container runs, its PID 1 is
-# still the entrypoint, Apache never started, the page says that the site needs attention, and the log has the
-# line that staff alert on.
+# ls_wait_stopped CONTAINER [SECONDS]: 0 once a start that the install gate stopped waits (D503-1222).
+ls_wait_stopped() {
+  ls_wait_log "$1" "the container stays up: the page says that LimeSurvey needs attention" "${2:-300}"
+}
+
+# ls_assert_hold LABEL CONTAINER [stopped]: what holds of a start that waits for a repair: the container runs, tini is PID 1
+# and the entrypoint its child, still (release 5.0.3), Apache never started, the page says that the site needs attention, and the log has the
+# line that staff alert on: [clouve-upgrade] FAILED, or with "stopped" the install gate's [clouve-start] STOPPED alone.
 ls_assert_hold() {
   local label="$1" c="$2" log
-  log="$(docker logs "$c" 2>&1)"
-  assert_eq "$label: the container keeps running, and its PID 1 is still the entrypoint" "true entrypoint.sh" \
-    "$(docker inspect --format '{{.State.Running}}' "$c" 2>/dev/null) $(ls_pid1 "$c")"
+  whole_log "$c"; log="$DOCKER_LOG"
+  assert_eq "$label: the container keeps running, tini is PID 1 and the entrypoint its child, still" \
+    "true tini entrypoint.sh" "$(docker inspect --format '{{.State.Running}}' "$c" 2>/dev/null) $(ls_start_shape "$c")"
   assert_lacks "$label: Apache never started" "$log" "starting Apache"
   assert_contains "$label: the page says that the site needs attention" \
     "$(docker exec "$c" curl -s -m 10 http://127.0.0.1:8080/ 2>/dev/null)" "LimeSurvey needs attention from Clouve support"
   assert_eq "$label: the health check answers 200, and everything else 503" "200 503" \
     "$(ls_http "$c" /) $(ls_http "$c" /index.php/admin/authentication/sa/login)"
+  if [ "${3:-}" = stopped ]; then
+    assert_eq "$label: the log has the install gate's line once, and no other line the alert counts" "1 0" \
+      "$(grep -c '^\[clouve-start\] STOPPED limesurvey: ' <<< "$log") $(grep -c -e '\[clouve-upgrade\] FAILED' -e 'LimeSurvey is not started\. The container stays up' <<< "$log")"
+    return
+  fi
   assert_contains "$label: the log has the line that staff alert on" "$log" "[clouve-upgrade] FAILED limesurvey "
 }
 
 # ls_assert_note LABEL CONTAINER KIND: the note a waiting container leaves for the AI Assistant, which can't read the
-# container's log: clouve/needs-attention, root's, mode 600, with five key=value lines, the same keys as the
-# SuiteCRM image's note. KIND is repair or restore. For repair, the reason and the two versions are the ones of the
-# [clouve-upgrade] FAILED line.
+# container's log: clouve/needs-attention, root's, mode 600, with six key=value lines, the same keys as the
+# SuiteCRM image's note. KIND is repair or restore, or stopped for a stop of the install gate's (kind=repair). For repair,
+# the reason and the two versions are the ones of the [clouve-upgrade] FAILED line, and for a stop the reason is the
+# STOPPED line's.
 ls_assert_note() {
-  local label="$1" c="$2" kind="$3" note file=/var/www/html/clouve/needs-attention
+  local label="$1" c="$2" kind="${3/stopped/repair}" note file=/var/www/html/clouve/needs-attention
   note="$(docker exec "$c" cat "$file" 2>&1)"
   assert_eq "$label: the note clouve/needs-attention is root's, mode 600" "root 600" "$(docker exec "$c" stat -c '%U %a' "$file" 2>&1)"
-  assert_eq "$label: it has five lines: reason, since (in UTC), from, to and kind=$kind" "reason since from to kind / kind=$kind / 1" \
-    "$(cut -d= -f1 <<< "$note" | xargs) / $(tail -n 1 <<< "$note") / $(grep -cE '^since=20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' <<< "$note")"
-  if [ "$kind" = repair ]; then
-    assert_contains "$label: its reason and its versions are the FAILED line's" "$(docker logs "$c" 2>&1)" \
+  assert_eq "$label: it has six lines: reason, since (in UTC), from, to, kind=$kind and last_good" "reason since from to kind last_good / kind=$kind / 1" \
+    "$(cut -d= -f1 <<< "$note" | xargs) / $(grep '^kind=' <<< "$note") / $(grep -cE '^since=20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' <<< "$note")"
+  if [ "$3" = stopped ]; then
+    whole_log "$c"
+    assert_contains "$label: its reason is the STOPPED line's" "$DOCKER_LOG" \
+      "[clouve-start] STOPPED limesurvey: $(sed -n 's/^reason=//p' <<< "$note")"
+  elif [ "$kind" = repair ]; then
+    whole_log "$c"
+    assert_contains "$label: its reason and its versions are the FAILED line's" "$DOCKER_LOG" \
       "[clouve-upgrade] FAILED limesurvey $(sed -n 's/^from=//p' <<< "$note") -> $(sed -n 's/^to=//p' <<< "$note"): $(sed -n 's/^reason=//p' <<< "$note")"
   fi
 }
@@ -318,4 +361,22 @@ ls_ssh_whoami() {
     SSH_ASKPASS="$d/askpass" SSH_ASKPASS_REQUIRE=force timeout 30 ssh -o StrictHostKeyChecking=no \
       -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 \
       clouve-ops@127.0.0.1 id -un </dev/null 2>/dev/null; rm -rf "$d"'
+}
+
+# stream_check CONTAINER [OLD_IMAGE...]: the container's log keeps the stream rule of D503-570
+# (tests/lib/signal-stream.sh): one PASS, or a FAIL with the lines that break it. Nothing for a container that isn't
+# there, runs an OLD_IMAGE or is older than this run. The tests call it before they remove an app container.
+# shellcheck source=signal-stream.sh
+. "${BASH_SOURCE[0]%/*}/signal-stream.sh"
+stream_check() {
+  local p rc
+  p="$(signal_stream_problems "$@")"
+  rc=$?
+  [ "$rc" = 2 ] && return 0
+  if [ -z "$p" ]; then
+    pass "$1: only signal lines on its stdout, and none of them on its stderr (D503-570)"
+  else
+    fail "$1: only signal lines on its stdout, and none of them on its stderr (D503-570)"
+    printf "%s\n" "$p" | sed -n "1,12s/^/       | /p"
+  fi
 }

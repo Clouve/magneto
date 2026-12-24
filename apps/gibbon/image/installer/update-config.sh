@@ -99,7 +99,7 @@ _config_edit_here() {
         if [[ "$me" == "$uid" ]]; then
             chmod "$xmode" -- "$tmp" 2>/dev/null
         else
-            env -u CLOUVE_OPS_PASSWORD setpriv --reuid="$uid" --regid="$gid" --clear-groups chmod "$xmode" -- "$tmp" 2>/dev/null
+            env -i PATH="$PATH" setpriv --reuid="$uid" --regid="$gid" --clear-groups chmod "$xmode" -- "$tmp" 2>/dev/null
         fi || { rm -rf -- "$tmp" 2>/dev/null; return 1; }
     fi
     if ! mv -fT -- "$tmp" config.php 2>/dev/null; then

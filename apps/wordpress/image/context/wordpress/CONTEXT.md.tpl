@@ -82,9 +82,9 @@ can't reach the database: the image's `wp-config.php` reads its database
 settings from the container's environment, which an SSH session doesn't
 have. `wp.sh` runs `wp` there as `www-data` with WordPress's own settings,
 never putting them on a command line, and refuses the commands that would
-print a password, a key or a salt. Avoid `--allow-root`: root-owned files
-under `wp-content/` break later updates (only `wp-content/uploads` is
-re-chowned at boot).
+print a password, a key or a salt. Never run wp-cli as root: it would run
+the site's plugins as root, and root-owned files under `wp-content/` break
+later updates (only `wp-content/uploads` is re-chowned at boot).
 
 Use the SSH channel for the things that actually need to run inside
 the target container: wp-cli, tailing logs, `.maintenance` removal,
@@ -177,6 +177,19 @@ documented in the skill's `SKILL.md`.
     over SSH as locally. Specifically: never `apachectl stop`, kill
     `mariadbd`, drop the schema, or `rm -rf` inside those containers
     without an explicit user ack.
+
+13. **A stopped site leaves a note: read it first, and never remove
+    it.** When Apache isn't serving and `sudo cat
+    /var/www/html/.clouve-state/needs-attention` (in the wordpress
+    container, over `clouve-ops`) shows a note, the site is stopped, not
+    starting. Tell the owner the note's reason. Never remove the note or
+    `/var/www/html/.clouve-state/installed`, and never empty a volume:
+    Clouve support repairs the site, or restores it from a backup when
+    the repair can't. While WordPress is stopped or its first install
+    runs, a stand-in page answers on port 80 with the header
+    `X-Clouve-Standin: wordpress`, titled "WordPress needs Clouve
+    support" or "WordPress is being set up", and
+    `~/.claude/skills/wordpress/scripts/verify-health.sh` says which.
 
 If your confidence in the correct course of action is below **9 out of
 10**, pause and ask the user clarifying questions before proceeding.

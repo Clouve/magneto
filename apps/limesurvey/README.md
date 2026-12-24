@@ -41,6 +41,10 @@ image, so PHP code can't change them. An Apache drop-in (`image/installer/apache
 - TLS ends at the ingress. A request it received over HTTPS (`X-Forwarded-Proto: https`) counts as HTTPS, so
   LimeSurvey marks its session and CSRF cookies Secure. A request from inside the cluster, such as a probe or the
   Customer Kit's SuiteCRM, stays on plain HTTP.
+- A keep-alive connection that goes quiet is closed after 5 s (`KeepAliveTimeout 5`, Debian's own value, set on
+  purpose). The clusters' Traefik drops a quiet connection to the app after 4 s, so it always lets go first. With a
+  shorter timeout Apache would close first, and a POST sent at that moment would come back 502
+  (`tests/kit-keepalive-measure.sh` measures both values through a Traefik set up as the clusters' is).
 
 One line in the web root's own `.htaccess`, which only `www-data` can write, can still open the denied folders to
 the web. That is why `clouve/` is also root's with mode 700: Apache's own user can't read the backup.
@@ -77,12 +81,12 @@ LimeSurvey answers at http://localhost:8080. The admin account and its made-up p
 | `DB_TYPE` | `mysql` | Only `mysql` works (MySQL and MariaDB). |
 | `DB_TABLE_PREFIX` | `lime_` | The table prefix. Written into `config.php` at install only. Every start also uses it to find LimeSurvey's tables, so it has to stay what it was at install. |
 | `DB_MYSQL_ENGINE` | `InnoDB` | The engine for a new install's tables. |
-| `ADMIN_USER`, `ADMIN_NAME`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` | `admin`, `Administrator`, `admin@example.com`, none | The first admin account, used at install only. `ADMIN_PASSWORD` is required at every start. |
+| `ADMIN_USER`, `ADMIN_NAME`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` | `admin`, `Administrator`, `admin@example.com`, none | The first admin account, used at install only. A first start without `ADMIN_PASSWORD` stops at the install gate and changes nothing. An installed site starts without it (up to 5.0.2 every start needed it). |
 | `PUBLIC_URL` | empty | The site's address. Written into `config.php` (`publicurl`) at every start, and its host goes into `allowed_hosts.php`. A value that doesn't begin with `http://` or `https://` is written as it is, with a warning in the log. |
 | `LISTEN_PORT` | `8080` | Apache's port. |
 | `DB_WAIT_SECONDS` | `300` | How long a start waits for the database before it stops with status 1. |
 | `INSTALL_DEMO_DATA` | unset | `true` imports the demo survey once. |
-| `ENABLE_SUITECRM_INTEGRATION`, `SUITECRM_*` | unset | The Customer Kit's link to SuiteCRM (see below). |
+| `ENABLE_SUITECRM_INTEGRATION`, `SUITECRM_URL`, `SUITECRM_LINK_CLIENT_SECRET` | unset | The Customer Kit's link to SuiteCRM (see below). |
 | `CLOUVE_OPS_PASSWORD` | unset | Set by the platform when the deployment has the AI Assistant. Starts the `clouve-ops` sshd. |
 | `URL_FORMAT`, `SHOW_SCRIPT_NAME`, `BASE_URL`, `HOST_INFO`, `TABLE_SESSION`, `DEBUG`, `DEBUG_SQL`, `ENCRYPT_*` | as upstream | Used once, when `config.php` and `security.php` are first written. |
 
@@ -90,15 +94,21 @@ Upstream's `*_FILE` variables aren't read, because upstream's entrypoint doesn't
 
 ## What a start does
 
-`image/installer/entrypoint.sh` runs as root and becomes Apache at its last line. Upstream's entrypoint never runs:
+tini is PID 1 (from 5.0.3) and runs `image/installer/entrypoint.sh` as its child, as root. The entrypoint becomes
+Apache, the container's main process, at its last line, and the container ends when Apache does. Upstream's entrypoint never runs:
 it passes the admin's password to `console.php` on a command line, and it starts Apache whatever the install or the
 database update did.
 
-1. It stops with status 1 when `DB_PASSWORD` or `ADMIN_PASSWORD` is missing. Then it runs itself a second time with
+1. It stops with status 1 when `DB_PASSWORD` is missing. Then it runs itself a second time with
    `LIMESURVEY_DB_USER` and the database settings in its environment, because the AI Assistant reads PID 1's
-   environment once, as soon as the sshd answers.
-2. It starts the `clouve-ops` sshd and drops `CLOUVE_OPS_PASSWORD` from its own environment, so nothing started
-   later has it. Apache's PHP could otherwise read it.
+   environment once, as soon as the sshd answers. That run starts tini, which keeps this environment.
+2. It keeps the passwords in variables of its own and takes `ADMIN_PASSWORD`, `DB_PASSWORD`,
+   `CLOUVE_OPS_PASSWORD`, `SUITECRM_LINK_CLIENT_SECRET`, and an older Customer Kit manifest's
+   `SUITECRM_ADMIN_PASSWORD` and `SUITECRM_DB_PASSWORD` (which it no longer uses), out of its environment, so nothing
+   it starts has them (Apache's PHP could otherwise read them). It starts the
+   `clouve-ops` sshd with its password on stdin. Then it sizes Apache's worker limit from the container's
+   memory limit: the limit minus 200 MB, divided by 20 MB, at least 4 and at most 150. That is 41 workers at 1 GB and
+   92 at 2 GB, and Apache's own 150 with no limit (`zz-clouve-mpm.conf`, written at every start).
 3. It gives each volume's top folder to `www-data` when the folder is root's, as on a new cluster disk. Then it
    makes sure the image's state folder is safe (see "The state folder").
 4. It starts a stand-in for the health check on port 8080 (`standin-router.php`, on PHP's built-in server). The
@@ -118,42 +128,83 @@ database update did.
 Everything that reads, writes or runs a file of the web root runs as `www-data`: the copy of the code, every PHP
 command, the edits of `config.php`. Root only renames top-level entries between the web root and its own folder,
 and it never reads a file that `www-data` could have swapped for a link. No script puts a password on a command
-line or in the log: the database client gets its password in `MYSQL_PWD`, and PHP reads its values from the
-environment (`console-install.php` hands LimeSurvey's own installer the admin's password in-process).
+line or in the log. The start hands each password on stdin to the steps that need it (`site.sh`, `upgrade.sh`,
+the demo survey's import and the SuiteCRM plugin's setup), and the database client gets its password in
+`MYSQL_PWD`, set for that one command. PHP reads the passwords from stdin and the other settings from the
+environment (`console-install.php` hands LimeSurvey's own installer the admin's password in-process). A step that
+runs as `www-data` starts with an empty environment plus the settings it reads.
 
-The first admin's password (`ADMIN_PASSWORD`), the database password and, in the Customer Kit, SuiteCRM's two
-passwords stay in Apache's environment. The AI Assistant reads this container's settings from there, and PHP that
-can read them is already a LimeSurvey superadmin's. `CLOUVE_OPS_PASSWORD` is the one that is taken out.
+From 5.0.3 only tini, PID 1, keeps the first admin's password (`ADMIN_PASSWORD`), the database password,
+`CLOUVE_OPS_PASSWORD` and, in the Customer Kit, the link's client secret, with the container's other settings,
+because the AI Assistant reads them from there. Apache and PHP have none of them.
+Up to 5.0.2 all but `CLOUVE_OPS_PASSWORD` stayed in Apache's environment.
 
 | What the start finds | What it does |
 | --- | --- |
-| No code on the volume, no tables in the database | Installs a new site. |
-| `clouve/install-in-progress` | An install was cut off. Clears it and installs again. When the database holds tables without that install's token, or the stamp is not a file of root's, it drops nothing, installs nothing and waits for repair. |
+| No code and no record of a site, new volumes, no tables in the database | Installs a new site. |
+| `clouve/install-in-progress` | An install was cut off. Clears it and installs again. When the database holds tables without that install's token, or the stamp is not a file of root's, it drops nothing, installs nothing and stops at the install gate (below). |
 | Code and database at the package's version | Nothing. |
-| Code at the package's version and an empty database | Installs into the database, under the same stamp as a new install, and keeps `security.php`. |
+| Code and an empty database | Stops at the install gate. The database was lost, and an install would run the site's own files with the owner's password. |
 | Older code | Upgrades in place (next section). |
 | An upgrade state file that says `backup`, `upgrade` or `restore` | Picks the upgrade up where it is safe to. |
 | Newer code than the package | Ends the container with status 1. This needs a newer image. |
-| No code, but tables in the database | Waits for repair. A volume was lost or swapped, and a new install would make new encryption keys that can't read the old answers. |
-| Code of another version than the package's and an empty database | Waits for repair. |
+| No code in any other case | Stops at the install gate. A volume was lost or swapped, or the site's files are gone. A new install would make new encryption keys that can't read the old answers. |
 | Code, and tables that don't include LimeSurvey's settings table | Waits for repair. Nothing is installed over them. |
 | The package's code on an older database, with no upgrade under way | Waits for repair. With Apache up, anyone could start the database update from the browser. |
 | A database newer than the code on the volume | Waits for repair. LimeSurvey itself doesn't notice old code on a newer database. |
 | `DBUpdateIncomplete` in the database and no upgrade of this image under way | Waits for repair. There is no backup of ours to go back to. |
 | Code, a database with data, and no `security.php` | Waits for repair. LimeSurvey would make new encryption keys. |
 
-The site's own facts decide these: the version file on the volume, `DBVersion` and a `DBUpdateIncomplete` row. A
-missing state file never means that nothing is under way.
+The site's own facts decide these: the version file on the volume, `DBVersion` and a `DBUpdateIncomplete` row. Only
+whether a start may install comes from root's record (below). A missing state file never means that nothing is under way.
+
+### When a start stops at the install gate
+
+From 5.0.3 a start installs only when a record that `www-data` can't write allows it (D503-1222). Everything the
+image used to decide from belongs to `www-data`: the code, the database's tables and the web root's top folder. Code
+that ran as `www-data` could take them all away, leave a `config.php` that LimeSurvey's installer loads, and have the
+next start run it with the owner's password. The record is in the state folder, `clouve/`:
+
+| File | What it says |
+| --- | --- |
+| `install-in-progress` | A first install began, with its token. It goes when the install finishes |
+| `version` | An install or an upgrade finished here, or a start found the site installed. A site without the file gets it at its first start with this image |
+| `last-good` | The last start that found the site installed (UTC) |
+
+With `version` there, nothing is ever installed on the volumes again. With `install-in-progress`, a cut-off install is
+done again: the start waits up to 180 s for the cut install's database statements to end, drops its tables, removes
+everything at the top of the volume but `clouve/`, `upload/` and `lost+found`, and installs. With neither, a start installs only on new volumes (nothing but `lost+found` and the state folder)
+with an empty database.
+
+Any other start stops: it changes nothing on the site, logs one line that starts with
+`[clouve-start] STOPPED limesurvey:` and says why, leaves the note `needs-attention`, and waits with the page "LimeSurvey
+needs attention from Clouve support" and the sshd up. That line is the one Clouve's alert counts.
+
+| The line says | What to do |
+| --- | --- |
+| "LimeSurvey's files are gone", "... and its database tables are gone" or "LimeSurvey's database tables are gone" | Restore the deployment from a backup from before the date the line gives. Never remove `version` to get a new install: find out first what took them away |
+| "the volume holds no LimeSurvey code, but the database ... already has ... tables" | A volume was lost or swapped. Put the code volume back with its `application/config/security.php`, or restore the deployment. Only when a new site is what you want, empty the database |
+| "LimeSurvey isn't installed on this volume, but the volume isn't new" | Restore the deployment from a backup. If there never was a site on it, empty both volumes |
+| "the volume holds LimeSurvey ..., but the database ... is empty" | Restore the database from a backup. If a new site is what you want, empty the volumes as well. Up to 5.0.2 the image installed into the empty database |
+| "an install by an image before 5.0.3 was cut off while it filled an empty database" | Restore the deployment from a backup from before the database was lost |
+| "an install was cut off on this volume, but the ... tables in the database ... are not that install's" | Find out whose tables they are. Empty the database, or remove `clouve/install-in-progress` if the volume belongs to it, then restart |
+| "ADMIN_PASSWORD is empty" | Give the deployment the owner's password, then start it again. An installed site starts without it |
+| "LimeSurvey's first install didn't finish within ..." | Start the container again: it installs from the start. When it stops the same way again, look at the database and the disk |
+| "install-in-progress is not a file of root's" | Remove it, then restart |
+
+The limit for a first install is 30 minutes, or `CLOUVE_INSTALL_LIMIT_SECONDS` (30 to 86400); one took 13 to 17 s on
+Clouve's test machine. The waiting container doesn't watch the site: restart it when the step is done. A stop request
+keeps this note, so the next start's line and note still give the time the first stop began.
 
 ### Waiting for repair, and ending
 
 A start that must not run LimeSurvey either ends the container or waits for repair.
 
-It ends the container, with status 1, when nobody can put the site right from inside: a missing password, a
+It ends the container, with status 1, when nobody can put the site right from inside: a missing database password, a
 database that never answers, code on the volume that is newer than the image. A new install that failed ends it
 too, and the next start clears that install and installs again.
 
-In every other case it waits for repair, because a container that stops and starts in a loop leaves nobody a way
+In every other case it stops at the install gate (above) or waits for repair, because a container that stops and starts in a loop leaves nobody a way
 in. Apache doesn't start. The stand-in page says "LimeSurvey needs attention from Clouve support", the
 `clouve-ops` sshd is up, and the container runs until someone restarts it. The log has one line that starts with
 `[clouve-upgrade] FAILED limesurvey <from> -> <to>:` and says what was found, and `clouve/needs-attention` holds
@@ -229,7 +280,7 @@ Beside the folder, in `clouve/`:
 | `upgrade-attempts` | How often this build has begun to change the site |
 | `upgrade-failed` | This build gave up, and why. No start tries again until the file is removed or the image's build differs |
 | `upgrade-skipped` | The last start did not try the upgrade, and why (too little space, too few inodes, the backup could not be made). The site is on the old version. It never stops a retry: the next start checks again, and the file goes when an upgrade runs |
-| `needs-attention` | The container waits and starts no LimeSurvey, and why. It has five `key=value` lines: `reason` (the words of the `[clouve-upgrade] FAILED` line), `since` (UTC), `from`, `to` and `kind`, which is `repair` when a person has to repair the site and `restore` while the skill's restore is under way. A new start, the end of the wait and a stop request remove it. The SuiteCRM image's `tmp/clouve-backup/needs-attention` has the same keys |
+| `needs-attention` | The container waits and starts no LimeSurvey, and why. It has six `key=value` lines: `reason` (the words of the `[clouve-upgrade] FAILED` or `[clouve-start] STOPPED` line), `since` (UTC), `from`, `to`, `kind`, which is `repair` when a person has to repair the site, `restore` while the skill's restore is under way and `password` when the deployment's settings have no owner's password, and `last_good`, the last start that found the site installed (UTC), or nothing. A new start, the end of the wait and a stop request remove it; a stop request keeps the install gate's. The SuiteCRM image's `tmp/clouve-backup/needs-attention` has the same keys |
 
 The steps:
 
@@ -303,9 +354,13 @@ come from a list pinned to one release, so the server doesn't move.
 `image/installer/SuiteCRMIntegration/` is Clouve's plugin that turns survey responses into SuiteCRM leads and
 cases. It is in the package, so it is on every volume. With `ENABLE_SUITECRM_INTEGRATION=true` (the Customer Kit)
 every start copies the plugin from the package and runs `configure-suitecrm-plugin.sh`, which registers the plugin
-when LimeSurvey has no row for it and writes its connection settings from `SUITECRM_URL`, `SUITECRM_ADMIN_USER`,
-`SUITECRM_ADMIN_PASSWORD` and `SUITECRM_DB_*`. Both passwords are stored encrypted. A start never changes whether
-the plugin is switched on. The script also has the plugin's own code make its two tables or bring an earlier
+when LimeSurvey has no row for it and writes the link's settings: SuiteCRM's address from `SUITECRM_URL`, and the ID
+and secret of the OAuth2 client that SuiteCRM's start makes for the link, the secret from
+`SUITECRM_LINK_CLIENT_SECRET` and stored encrypted. The plugin signs in to SuiteCRM with that client only: it holds no
+SuiteCRM password and never connects to SuiteCRM's database. Every start removes the SuiteCRM admin's name and
+password and SuiteCRM's database settings that an image before 5.0.3 stored (5.0.2's image, the way back, stores them
+again at its own start, and its own client's settings are kept for it). A start never changes whether the plugin is
+switched on. The script also has the plugin's own code make its two tables or bring an earlier
 install's table of mappings up to date, and it clears a mark that says the plugin is faulty, which the earlier
 image could leave and which keeps LimeSurvey from loading the plugin. With `INSTALL_DEMO_DATA=true` as well, the
 demo import writes the demo survey's mappings to the plugin's table of mappings, through the plugin's own code
@@ -331,11 +386,15 @@ In short (the plugin's own README has the rest):
 - Saving a mapping needs the right to change the survey's content. The settings page and the connection endpoints
   need the global "settings: update" right. The endpoints that change something take POST with LimeSurvey's CSRF
   token only.
-- The settings page never shows a stored password or the OAuth2 client secret. An empty field means "keep".
-- Its status says so when SuiteCRM no longer has the OAuth2 client that LimeSurvey holds, and points to
-  "Initialize OAuth2". It also tries the sign-in that a sync makes, with a 10-second limit, once the checks before
-  it pass. When the sign-in fails, the status says so with SuiteCRM's HTTP code and what to do. It never shows a
-  password, the client secret, the token or SuiteCRM's answer.
+- It signs in to SuiteCRM with the link's OAuth2 client (grant type Client Credentials), whose user in SuiteCRM may
+  only create leads and cases, and signs out each token when the request that got it ends.
+- The settings page never shows the stored client secret. An empty field means "keep".
+- A question set to Encrypted can't be mapped, and a sync sends nothing of an encrypted question's answer.
+- Check Status checks that the plugin is on, that SuiteCRM's address answers, the sign-in that a sync makes and
+  Leads' and Cases' field lists, each with a 10-second limit, and lists the mapped questions that are encrypted. When
+  a check fails, its row says so with SuiteCRM's HTTP code and what to do: a 401 is a client ID or secret SuiteCRM
+  doesn't have, and a 500 with "Not Authorized" is the link's user switched off in SuiteCRM. It never shows a
+  password, the client secret, a token or SuiteCRM's answer.
 - It follows no redirect, so `SUITECRM_URL` has to be SuiteCRM's own address.
 - Its sync log keeps a response's content only for a sync that failed, and rows older than 90 days go at the next
   write.
@@ -351,6 +410,8 @@ bash tests/limesurvey-entrypoint.test.sh   # a new install and what every start 
 bash tests/limesurvey-apache.test.sh       # what Apache serves, denies and logs on a running site
 bash tests/limesurvey-upgrade.test.sh      # real 6.16.1 and 6.17.18 sites: upgraded, failed, killed, stopped, on a full disk
 bash tests/limesurvey-plugin.test.sh       # the SuiteCRM plugin on LimeSurvey 7, against a stand-in for SuiteCRM
+bash tests/limesurvey-workers.test.sh      # Apache's worker limit at 1 GB and with none, and 40 submits at once
+bash tests/admin-password.test.sh limesurvey  # tini keeps the passwords; no other process, file or log has one
 bash tests/new-disk-start.test.sh limesurvey
 ```
 
