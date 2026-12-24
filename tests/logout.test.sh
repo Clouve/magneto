@@ -14,6 +14,9 @@
 #     makes no docker call.
 #   - A registry named as the argument is the one cleared, on any machine,
 #     and devenv is never asked.
+#   - -h or --help, alone, prints the help; more than one argument, or one
+#     that isn't a registry's host, is refused with status 2, with no docker
+#     call and devenv not asked (D503-1304).
 #
 # Runs a copy of logout.sh beside a stub devenv/rig, with `docker` stubbed on
 # PATH and DOCKER_CONFIG pointing at an empty folder, so no credential of this
@@ -133,6 +136,30 @@ run my.registry.io
 assert_eq "another registry with no devenv/rig beside magneto: exits 0" 0 "$RC"
 assert_eq "... clears it" "docker logout my.registry.io" "$CALLS_TXT"
 mv "$WORK/devenv/rig.off" "$WORK/devenv/rig"
+
+echo "Arguments: -h or --help alone prints the help; any other that isn't one registry's host is refused (2)"
+for h in --help -h; do
+  run "$h"
+  assert_eq "$h: exits 0, no docker call, devenv not asked" "0||" "$RC|$CALLS_TXT|$RIG_TXT"
+  assert_contains "$h: prints the help" "$OUT_TXT" "./logout.sh <registry>"
+done
+# args_refused LABEL ARGS...: status 2, no docker call, devenv not asked, and it says nothing was changed.
+args_refused() {
+  local label="$1"
+  shift
+  run "$@"
+  assert_eq "$label: refused (2), no docker call, devenv not asked" "2||" "$RC|$CALLS_TXT|$RIG_TXT"
+  assert_contains "$label: says nothing was changed" "$OUT_TXT" "Nothing was changed"
+}
+args_refused "a registry, then --help" r0.clv.zone --help
+args_refused "--help, then a registry" --help r0.clv.zone
+args_refused "two words" a b
+args_refused "an option" --bogus
+args_refused "a host with a space" "bad host"
+args_refused "a URL" https://r0.clv.zone
+args_refused "an empty argument" ""
+run r0.clv.zone:5000
+assert_eq "a host with a port: exits 0, clears it" "0|docker logout r0.clv.zone:5000" "$RC|$CALLS_TXT"
 
 echo
 if [ "$FAILED" -eq 0 ]; then

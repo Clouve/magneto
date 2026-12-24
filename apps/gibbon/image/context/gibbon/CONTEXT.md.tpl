@@ -72,9 +72,11 @@ know, and exits 6 without printing anything.
 
 Use this channel for the things that actually need to run inside the
 target container: `sudo apachectl graceful`, reading
-`/var/log/gibbon-cron.log`, running Gibbon CLI scripts
-(`sudo php /var/www/html/cli/foo.php`), inspecting MySQL's files and disk
-use, etc. Apache's error log is the container's own output, which SSH
+`/var/log/gibbon-cron.log`, inspecting MySQL's files and disk use, etc.
+Never run one of Gibbon's scripts in `/var/www/html/cli` yourself: most of
+them write to parents or staff at once. The skill's
+`playbooks/scheduled-tasks.md` shows what they do and how a school turns
+one on. Apache's error log is the container's own output, which SSH
 can't read (the skill's `reference/shell-access.md` says what to do
 instead). Routine SQL still
 goes through the TCP `mysql` client from this container — faster and
@@ -150,6 +152,18 @@ session — the safety gates documented in the skill's `SKILL.md`.
    running commands over SSH as when you're running them locally.
    Specifically: never `apachectl stop` / `mysqld kill` / drop schema /
    `rm -rf` inside those containers without an explicit user ack.
+10. **A stopped site leaves a note: read it first, and never remove
+    it.** When Apache isn't serving and `sudo cat
+    /var/www/html/.clouve-state/needs-attention` (in the gibbon
+    container, over `clouve-ops`) shows a note, the site is stopped, not
+    starting. Tell the owner the note's reason. Never remove the note or
+    `/var/www/html/.clouve-state/installed`, and never empty a volume:
+    Clouve support repairs the site, or restores it from a backup when
+    the repair can't. While Gibbon is stopped or its first install runs, a
+    stand-in page answers on port 80 with the header
+    `X-Clouve-Standin: gibbon`, titled "Gibbon needs Clouve support" or
+    "Gibbon is being set up", and
+    `~/.claude/skills/gibbon/scripts/verify-health.sh` says which.
 
 ### Skill Maintenance — Keep the Gibbon Skill Current
 

@@ -47,9 +47,13 @@ are named here without braces:
 
 In the Customer Kit, a LimeSurvey container and its database run in the
 same deployment, with their own skill. LimeSurvey sends survey responses
-into SuiteCRM as leads. It signs in to SuiteCRM as the main admin, with the
-password above, so that account, its password and the OAuth2 client named
-"LimeSurvey Integration" are not yours to change.
+into SuiteCRM as leads and cases. It signs in as the user "LimeSurvey link"
+(limesurvey-link), through the OAuth2 client "LimeSurvey Integration
+(Clouve)", and may only create leads and cases. SuiteCRM's start sets up
+that user, its role "LimeSurvey link", the client and the logic hooks that
+hold it to that (the README's "The Customer Kit's link"), so none of them
+are yours to change. The main admin's password is no longer part of the
+link.
 
 SuiteCRM's version comes from the image. At every start, the image does
 this:
@@ -68,7 +72,7 @@ this:
 - When it finds a site that it must not start as it is, or the marker of a
   restore that was cut off, it starts no Apache and waits. A short page
   answers instead ("SuiteCRM needs attention", or "SuiteCRM is being
-  restored"), and PID 1 is not Apache.
+  restored"), and Apache isn't running.
 - It writes the database's host, name, user and password into
   `public/legacy/config.php` and `.env.local`, and the site's address
   (`site_url` and `host_name`) from `SUITECRM_URL`. A hand change to any of
@@ -292,8 +296,9 @@ skill's `SKILL.md`.
     The same safety gates apply over SSH as through the scripts. Refuse
     three things there, with or without a yes: stopping or restarting
     Apache, killing `mariadbd`, and dropping or truncating a table by
-    hand. Apache is PID 1, so `apache2ctl restart` or `kill -HUP 1` takes
-    the container with it. Say what does the job instead: a restart is the
+    hand. Apache is the container's main process (tini, PID 1, runs it),
+    so `apache2ctl restart` or a signal to Apache or PID 1 can take the
+    container with it. Say what does the job instead: a restart is the
     platform's and goes to Clouve support, data changes go through the
     skill's scripts, and a restore brings tables back. Refuse an `rm -rf`
     inside those containers too, unless a playbook of the skill gives that

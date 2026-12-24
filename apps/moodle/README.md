@@ -230,7 +230,7 @@ AI Assistant couldn't get in to put a regular `config.php` back. `tests/moodle-r
 
 **Check container logs**:
 ```bash
-docker logs moodle_app | grep -A 20 "UPDATING.*CONFIGURATION"
+docker logs moodle_app 2>&1 | grep -A 20 "UPDATING.*CONFIGURATION"
 ```
 
 **Check `config.php`**:
@@ -255,6 +255,7 @@ docker exec moodle_app grep -E '^\$CFG->(dbhost|dbname|dbuser|wwwroot|sslproxy)'
 - `MOODLE_FULLNAME` — Admin full name (or "Site administrator" display name)
 - `MOODLE_EMAIL` — Admin email address
 - `MOODLE_USERNAME` — Admin username
+- `MOODLE_TIMEZONE` — The school's time zone (default: `UTC`). Everyone whose profile has no time zone of its own sees Moodle's times in it: due dates, quiz times, the calendar. The launch form asks for it and starts with the browser's own. A city is enough (`London` is `Europe/London`), in any letter case, and an old name becomes today's (`Asia/Calcutta` is `Asia/Kolkata`). A name that isn't on Moodle's list falls back to the default, with a line in the container's log. Afterwards an administrator changes it in Moodle, under Site administration, General, Location settings
 - `MOODLE_PASSWORD` — Admin password
 - `MOODLE_LOG_LEVEL` — Apache log level (`debug`, `info`, `warn`, `error`)
 
@@ -296,6 +297,7 @@ environment:
   MOODLE_FULLNAME: Administrator
   MOODLE_EMAIL: admin@example.com
   MOODLE_USERNAME: admin
+  MOODLE_TIMEZONE: Europe/London
   MOODLE_PASSWORD: Admin@123
   MOODLE_LOG_LEVEL: info
 ```
@@ -473,7 +475,9 @@ environment:
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'fielduser', 'username') ON DUPLICATE KEY UPDATE value = 'username';
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'passtype', 'internal') ON DUPLICATE KEY UPDATE value = 'internal';
     -- User synchronization settings
-    INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'removeuser', '2') ON DUPLICATE KEY UPDATE value = '2';
+    -- removeuser: 1 suspends the account of somebody who is no longer in the external table. Never 2: a sync then
+    -- deletes the account, with that person's work and grades.
+    INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'removeuser', '1') ON DUPLICATE KEY UPDATE value = '1';
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'updateusers', '1') ON DUPLICATE KEY UPDATE value = '1';
     -- Field mappings (firstname, lastname, email)
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('auth_db', 'field_map_firstname', 'preferredName') ON DUPLICATE KEY UPDATE value = 'preferredName';
@@ -636,7 +640,11 @@ root apart from that code:
   `config.php` (see [How It Works](#how-it-works)), `vendor/` with its records (see
   [The PHP libraries on an installed site](#the-php-libraries-on-an-installed-site)), and `version.php` and an added
   theme's `config.php`, which are read with `dd`'s `nofollow` and `nonblock` and give only digits or a yes or a no.
-- `tests/moodle-root-paths.test.sh` and `tests/moodle-version-stamp.test.sh` check all of this, on a real site too.
+- The record of a first install that hasn't finished lives in `.clouve-state/`, root's with mode 700, which
+  `www-data` can't write in, and it is written only for a new site. So the site's code can't make a finished site
+  install again (see [A first install that was stopped part way](#a-first-install-that-was-stopped-part-way)).
+- `tests/moodle-root-paths.test.sh`, `tests/moodle-version-stamp.test.sh` and `tests/moodle-cut-install.test.sh` check
+  all of this, on a real site too.
 
 ## Features
 
@@ -668,7 +676,7 @@ docker-compose ps
 docker-compose logs -f moodle
 
 # Configuration update logs
-docker logs moodle_app | grep -A 20 "UPDATING.*CONFIGURATION"
+docker logs moodle_app 2>&1 | grep -A 20 "UPDATING.*CONFIGURATION"
 ```
 
 ### Test Moodle
@@ -784,7 +792,7 @@ docker-compose restart moodle
 docker exec moodle_app ls -la /clouve/moodle/installer/update-config.sh
 
 # 3. Check container logs for errors
-docker logs moodle_app | grep "UPDATING.*CONFIGURATION"
+docker logs moodle_app 2>&1 | grep "UPDATING.*CONFIGURATION"
 
 # 4. Verify database connectivity
 docker exec moodle_app mysqladmin ping -h"$DB_HOST" -u"$DB_USER" -p"$DB_PASSWORD"
@@ -812,11 +820,15 @@ docker-compose exec moodle env | grep DB_
 ```
 
 ### Permission Issues
-Reset permissions:
+Every start gives `/var/www/html` to `www-data`, except `.clouve-state/`, so a restart is usually enough. To reset
+permissions by hand:
 ```bash
-docker-compose exec moodle chown -R www-data:www-data /var/www/html
 docker-compose exec moodle chown -R www-data:www-data /var/moodledata
+docker-compose exec moodle find /var/www/html -path /var/www/html/.clouve-state -prune -o -execdir chown -h www-data:www-data -- {} +
 ```
+A plain `chown -R` on `/var/www/html` gives `.clouve-state/` to `www-data` too, and the next start then moves it aside.
+Use `-execdir` as written, never `-exec`: `-exec` hands `chown` whole paths, and a folder on the way that the site's
+code swaps for a link sends root's `chown` outside the site.
 
 ### Reset Installation
 To start fresh:
@@ -961,6 +973,153 @@ What changes for a site that moves from 5.2 to 5.3:
   a newer copy of the plugin.
 - Moodle 5.3 needs PHP 8.3 and MySQL 8.4, which the images already have, and upgrades only from 4.4 or later.
 
+### A first install that was stopped part way
+
+A first start can be stopped while `install.php` runs: the kubelet restarts a pod that misses its startup budget, and
+a node can be drained or run out of memory. `install.php` writes `config.php` before it makes the tables, and before
+5.0.3 the entrypoint made `clouve/installed/` before it ran the install, so the next start took such a site for
+installed and it never served Moodle (D503-212). And `www-data`, which owns `/var/www/html`, could remove `clouve/` and
+`config.php` and have the next start install over the site with the owner's password.
+
+Now the install gate decides whether a start installs (`image/installer/install-gate.sh`, the same file as the Gibbon,
+ownCloud and Odoo images'; Moodle's side is `image/installer/install-record.sh`). It keeps a record in
+`/var/www/html/.clouve-state/`, root's with mode 700: `installing` (written just before the install's first write),
+`installed` (written after its last, before Apache and cron start), `last-good` (each start that finds the site
+installed) and `needs-attention` (the note of a start that stops). Each holds a UTC time, `YYYY-MM-DDTHH:MM:SSZ`.
+`www-data` can rename that folder or put one of its own at the name, but it can't write in root's, so the record counts
+only in a folder of root's with mode 700, checked from inside it. Anything else at that name is moved aside and never
+read, with
+`[clouve-start] WARNING: /var/www/html/.clouve-state isn't a folder of root's with mode 700, so it is moved aside to .clouve-state.aside-<time>-<pid> and never read`.
+The start's ownership pass and `upgrade.sh` leave the folder root's and in its place.
+
+Moodle counts as installed when `config.php` is there and `mdl_config`'s `rolesactive` is 1, which `install.php` sets
+at its very end. Each start decides, in this order:
+
+1. `installed` is in the record: the site starts when Moodle counts as installed. When it doesn't (its `config.php`
+   is gone), the start stops.
+2. `installing` without `installed`: a first install was cut off, and no site code has run since it began. The start
+   logs
+   `[clouve-start] Moodle's first install on this volume was cut off on <YYYY-MM-DD HH:MM> UTC, so it is done again from the start: the cut install's tables and files are removed first.`,
+   waits until no other connection of the site's database user runs a statement (MySQL goes on running a killed
+   install's `install.xml` for a while, because Moodle sends it as one query; at most 180 s, with
+   `[clouve-start] waiting up to 180 s for the cut install's database statements to end (<n> still running)`),
+   drops every `mdl_` table, checks that none is left, empties `/var/www/html` (the record and `lost+found` stay) and
+   `/var/moodledata` (its `lost+found` stays), and installs as on a new site. When the database doesn't go quiet, or a
+   table or a file is still there, the start ends with
+   `[clouve-start] Moodle's first install can't be done again yet: <what is left>. Nothing else was changed, and the next start tries again.`
+3. No record: a site that Moodle counts as installed (every site installed before 5.0.3) gets `installed` written,
+   with `[clouve-start] Recorded that Moodle is installed on this volume (/var/www/html/.clouve-state/installed)`, and
+   starts. When the record's folder was renamed on such a site, the start also names the old one:
+   `[clouve-start] /var/www/html/<name> looks like Moodle's state folder under another name. It isn't read; a new one was made at /var/www/html/.clouve-state. Support can remove the old one.`
+   Both volumes new (nothing but a `lost+found` of root's) and no `mdl_` table: a first install. Anything else
+   stops.
+
+A first install then checks `MOODLE_PASSWORD` before it writes anything. There is no default password, so with none
+the start stops with
+`[clouve-start] STOPPED moodle: MOODLE_PASSWORD is empty, so Moodle isn't installed. The first install sets the admin's password from it, and there is no default. Nothing was changed.`
+Like the gate's other stops (below), it leaves the note, with `kind=password` (D503-910), starts the clouve-ops sshd
+and waits behind the stopped page; the note is the only thing it writes. With a password, the start writes `installing`, installs, writes the version
+stamp and writes `installed`.
+
+A start that stops changes nothing on the site. It logs one line that names what is gone and what support does:
+
+`[clouve-start] STOPPED moodle: config.php is gone, but this volume already holds a site, so it isn't installed again. An install would run the site's own files with the owner's password. Nothing was changed. Clouve support puts the missing piece back from the image, which keeps everything on the site.`
+
+What it names comes from Moodle's own test (`install-record.sh`). `config.php is gone` (while the database still
+holds the finished site) ends with the repair, as above (see
+[Putting back what a stop names](#putting-back-what-a-stop-names)), and so does `the mark in the site's database that
+Moodle's install finished is gone` (`config.php` is there and `rolesactive` isn't 1) on a site the gate recorded as
+installed. `config.php and the finished install in the site's database are gone` and `Moodle's settings table in the
+site's database is gone` end with the restore instead: "Clouve support restores the deployment from its newest backup
+from before <date>, or, if the site stops the same way on that one, from before <last good date>. What changed on the
+site after that backup is lost." (Without a `last-good`, the middle reads "or an older one if the site stops the same
+way on that one".)
+
+On a site with no record, `repair.sh` doesn't set the mark, so the mark's line ends with the steps below for a first
+install cut before 5.0.3: "There's no record that this site's first install finished, so it may have been cut off
+before 5.0.3. If the site never served, Clouve support installs it again, and nothing is lost (the README's steps for
+a first install that was stopped part way). If it did serve, Clouve support restores it from a backup."
+
+The start also leaves the note `.clouve-state/needs-attention` for the AI Assistant (`reason`, `since`, `from`, `to`,
+`kind=repair`, `last_good`; `since` is kept from the first such stop), starts the clouve-ops sshd, and waits with no
+Apache and no cron while the stand-in shows a page on port 80. The probe gets its 200, so the deployment stays ready and
+isn't restarted, and every later start stops the same way. Staff find the STOPPED line in the container's log; the AI
+Assistant reads the note over SSH. A start that goes on removes the note.
+
+**The stand-in.** While a start waits after a stop, and while a first install or its redo runs, a static page answers
+on port 80 in Moodle's place (`/clouve/standin`, the same files in the Moodle, Gibbon, ownCloud and Odoo images;
+`tests/standin.test.sh`). `GET` or `HEAD` of `/` gets 200 and the page, anything else 503 with `Retry-After: 30`, and
+every answer has the header `X-Clouve-Standin: moodle`, by which `./test.sh` and the platform's checks tell it from
+Moodle. After a stop the page is titled "Moodle needs Clouve support" and says "This site is stopped while Clouve
+support takes a look. Nothing on it has been removed. If you run this site, contact Clouve support, or ask the AI
+Assistant why it stopped."; while Moodle is set up, "Moodle is being set up" and "This takes a few minutes. The page
+will show Moodle when it's ready." busybox's `nc` listens as `nobody`, with only the capability to bind port 80, and
+each answer runs as `nobody` with no capability and an empty environment; nothing in an answer comes from the request
+or from a volume. Both have `no_new_privs` set and a bounding set with nothing in it but that capability, so no setuid
+program in the image (`sudo`, `su`, `exim4`) gives them anything back, and neither inherits a file the entrypoint has
+open. The start stops it just before Apache starts.
+
+**The set-up's limit.** A first install or its redo has a time limit: 45 minutes for Moodle, 30 for Gibbon, ownCloud
+and Odoo (D503-381). Without one, an install that hung kept the set-up page up for good; the page answers the health
+check, so the pod stayed ready and nothing alerted. The limits sit far above the slowest first installs measured, with
+Docker on clouve-dev (the machine rig 1 runs on) on 2026-12-20 at a load of 50 to 60 on 14 cores, so each start had
+less than the one CPU a deployment gets: Moodle's took 4 minutes 21 seconds, Gibbon's 2 minutes 20 seconds,
+ownCloud's 15 seconds and Odoo's 13 seconds, from the container's start to the end of the install. Before 5.0.3 the
+health check restarted a first install still running after 8½ minutes (Moodle and Gibbon) or 6 (Odoo), so every
+install that finished then fits well inside the limit. Past the limit, the start ends whatever the set-up still runs
+and stops with its own line:
+
+`[clouve-start] STOPPED moodle: Moodle's first install didn't finish within 45 minutes, so it was stopped and nothing more was changed. The site hasn't served yet, so nothing is lost: Clouve support starts the container again, and the next start installs Moodle again from the start.`
+
+As with the gate's other stops, it leaves the note, starts the clouve-ops sshd and waits behind the stopped page, so
+the alert on STOPPED lines (D503-361) reports it. `installing` stays in the record, so the next start redoes the
+install. When the install had finished and only the steps after it ran past the limit, the line says "Moodle's first
+install finished, but the start didn't reach Moodle within 45 minutes, so it was stopped and nothing more was changed.
+Clouve support starts the container again, and the next start goes on with the installed site."
+`CLOUVE_INSTALL_LIMIT_SECONDS`, a whole number from 30 to 86400, sets another limit; anything else keeps the image's
+and logs a warning. `install-gate.sh` keeps the limit with a watchdog, a child of the entrypoint started with the
+set-up page (`gate_limit_start`): at the limit it leaves a mark in `/run/clouve-gate`, sends the entrypoint `SIGUSR1`
+and ends every other process below it, and the entrypoint's trap makes the stop. If the entrypoint's shell ends before
+that trap runs, its EXIT trap finds the mark and makes the same stop (D503-940). The container also stops at once when
+asked: on `SIGWINCH`, this image's stop signal (php's Apache image sets it), as on `SIGTERM`.
+`tests/install-gate-lib.test.sh` checks the limit's parts, and `tests/install-limit.test.sh` checks it in each image,
+with an install step that sleeps.
+
+A site whose first install was stopped before 5.0.3 has no record, so this image stops on it. Its `mdl_config` has no
+`rolesactive` of 1, and its `admin` account still has Moodle's placeholder password, `adminsetuppending`. Support
+installs it again, once they have checked that it never served (no users but `guest` and `admin`, no course but the
+site's): on this image, as root in the waiting Moodle container,
+
+```bash
+mkdir -p -m 700 /var/www/html/.clouve-state
+date -u +%Y-%m-%dT%H:%M:%SZ > /var/www/html/.clouve-state/installing
+```
+
+then restart the container. The next start logs the `[clouve-start] Moodle's first install on this volume was cut off`
+line above and installs. (Such a site's STOPPED line names the mark that the install finished and ends with these
+steps; `repair.sh`, below, leaves it alone and points here too.) `tests/moodle-cut-install.test.sh` checks all of this, and its `runbook` case runs
+these commands as written, from this section, on a site that the 5.0.2 image started and that was killed while the
+plugins install.
+
+### Putting back what a stop names
+
+When a STOPPED line ends with "Clouve support puts the missing piece back from the image", support runs this as root in
+the waiting Moodle container (`kubectl exec` or `docker exec`, where the deployment's settings are), then restarts the
+container:
+
+```bash
+/clouve/moodle/installer/repair.sh
+```
+
+It puts back what the line names and nothing else, and only while the site's database still holds the finished site. A
+`config.php` that is gone is written again from the deployment's settings, as `install.php` writes it (the start then
+sets the database and the address in it, as at every start). A `rolesactive` that isn't 1 is set to 1 again on a site
+whose record says its install finished. It runs no PHP and nothing of the site's, and writes `config.php` only where
+nothing is (a link put there makes it fail). In every other case it changes nothing, and its one `[clouve-repair]` line
+says why: the site needs the restore, or its first install was cut before 5.0.3 (the steps above).
+`tests/moodle-cut-install.test.sh`'s `finished` case runs this block as written, and `tests/repair.test.sh` checks each
+refusal and that a link put at `config.php` is never written through.
+
 ## Building and Deployment
 
 ### Building Images
@@ -1025,7 +1184,13 @@ The `clv-docker-compose.yml` file contains Clouve-specific extensions for market
 
 - `image/Dockerfile` - Custom Moodle Docker image definition. Now also installs `openssh-server` + `sudo` and creates the `clouve-ops` operator account. It deletes the SSH host keys that installing openssh-server makes, so each container makes its own (`tests/moodle-ssh-host-keys.test.sh`).
 - `image/installer/entrypoint.sh` - Container entrypoint (install/upgrade/config-update + cron + clouve-ops sshd bring-up).
-- `image/installer/install.sh` - Initial installation logic (non-interactive `admin/cli/install.php`, run as `www-data`).
+- `image/installer/install.sh` - Initial installation logic (non-interactive `admin/cli/install.php`, then `admin/cli/cfg.php` for the time zone, both run as `www-data`).
+- `image/installer/time-zone.php` - The time zone that `install.sh` sets, from `MOODLE_TIMEZONE`: a name that Moodle lists, or `UTC` with a line in the log.
+- `image/installer/install-gate.sh` - The install gate, the same file as the Gibbon, ownCloud and Odoo images': at each start it decides, before anything is written, whether Moodle is installed, installs, installs again or stops. Its record is root's `.clouve-state/` (`installing`, `installed`, `last-good`, and the `needs-attention` note a stopped start leaves), which it keeps for good (see [A first install that was stopped part way](#a-first-install-that-was-stopped-part-way)).
+- `image/installer/install-record.sh` - Moodle's side of the gate: its own test (`config.php` there and `rolesactive` set to 1, and for a stop, which of them is gone), the check for `mdl_` tables, the redo that removes what a cut first install left before installing again, `finish_install_settings` (below), and the start's ownership passes, which leave `.clouve-state/` root's.
+- `image/installer/finish-install.php` - What `install.php` does after it sets `rolesactive` (Moodle's default settings, `registerauth`, the site's names), for a site whose first install before 5.0.3 stopped in between; `finish_install_settings` runs it as `www-data` when the site has no `registerauth` setting (D503-277).
+- `image/installer/repair.sh` - Support's repair of a stopped site: puts back the piece the STOPPED line names (see [Putting back what a stop names](#putting-back-what-a-stop-names)).
+- `image/standin/` - The stand-in: `standin.sh` (sourced by the entrypoint), `answer.sh` and `page.html.tpl`, which the Dockerfile copies to `/clouve/standin` with a static busybox; the same files in the Moodle, Gibbon, ownCloud and Odoo images (see [A first install that was stopped part way](#a-first-install-that-was-stopped-part-way)).
 - `image/installer/www-data.sh` - `reap_www_data`, which ends every process of `www-data`'s after each step of the start that runs the site's PHP (see [Security notes: what the start runs as root](#security-notes-what-the-start-runs-as-root)).
 - `image/installer/upgrade.sh` - Upgrade flow: moves the old code tree aside, copies the image's Moodle, copies back the plugins that admins added through Moodle's UI, then runs `admin/cli/upgrade.php --non-interactive`. If that fails twice with added plugins in place, it holds them back and runs it once more without them. The old tree stays in `clouve/upgrade-previous/` until the upgrade succeeds, so a start that is cut off can run the upgrade again; that start first clears the upgrade lock Moodle leaves in its config table when its upgrade is cut off, which would otherwise stop every upgrade for 5 minutes. If an added plugin's upgrade step fails twice, that plugin alone is held back when Moodle names it. Afterwards, a line that only sets `$CFG->theme = 'classic';` in `config.php` becomes a comment when the new Moodle has no Classic theme. A site with an added plugin newer than the new Moodle's own copy isn't upgraded at all: `upgrade.sh` exits with status 3 before it changes anything, and the entrypoint keeps the old code running (see [Upgrading to a newer image](#upgrading-to-a-newer-image)).
 - `image/installer/added-plugins.php` - Lists those added plugins for `upgrade.sh`, and holds back the ones that the new Moodle ships itself or whose `version.php` says they won't work with it: marked incompatible, a `$plugin->supported` range that covered the old branch but leaves out the new one, or a dependency the new site won't have. Its "stop" line marks an added plugin that the new Moodle ships in an older version. Held-back plugins stay in `clouve/upgrade-stash/` on the code volume, and the container log says why.

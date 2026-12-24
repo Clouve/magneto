@@ -38,6 +38,14 @@
 
 set -u
 
+# The root entrypoint's first-install step (release 5.0.3) runs the official entrypoint with the passwords in its
+# environment, and sets CLV_NC_FIRST_INSTALL_STEP=1 for it. The hooks' work waits for the real start that follows it,
+# whose environment holds no password: there this hook runs again (before-starting), with the first-install steps
+# while they aren't done.
+if [ "${CLV_NC_FIRST_INSTALL_STEP-}" = 1 ]; then
+    exit 0
+fi
+
 installer=/clouve/nextcloud/installer
 config_script=$installer/nextcloud-config.sh
 lock=/var/www/html/nextcloud-init-sync.lock
@@ -187,7 +195,7 @@ finish_first_install() {
             ;;
     esac
     may_resume 'first-install settings' off || return 0
-    nc_log 'A first start was cut off before its first-install settings were all in place. Running them now, under the init lock.'
+    nc_log 'The first-install settings are not all in place yet: the site is new, or a first start was cut off before them. Running them now, under the init lock.'
     run_locked nc_first_install_steps 'first-install settings'
 }
 
@@ -222,22 +230,19 @@ finish_post_upgrade() {
 }
 
 # 1. Is Nextcloud installed?
+# occ cannot start without a working database. A clone's config.php still names the database of the deployment it was
+# copied from, and the root entrypoint has put the deployment's database settings back in config.php before this hook
+# (nc_repair_db_config), so nothing here repairs them or asks occ again (from 5.0.3; before, nextcloud-config.sh did).
 if ! read_status; then
-    # occ cannot start without a working database. A clone's config.php still names the database of the deployment it
-    # was copied from, and nextcloud-config.sh repairs that as its first step, so let it try before giving up.
-    nc_warn 'occ did not report the status. Database settings in config.php can be out of date (a cloned deployment has them), so nextcloud-config.sh tries to repair them first. Then occ is asked again.'
-    "$config_script" || :
-    if ! read_status; then
-        # A restore that was cut off can leave occ unable to start: its tables dropped and half imported, or the data
-        # folder emptied with .ncdata not back yet. Stopping here would stop the container at every start, and a pod
-        # that never gets Ready has no address, so the AI Assistant could not reach it to finish or undo the restore.
-        if nc_restore_cut_off; then
-            nc_warn "occ does not report the status, and a restore was cut off ($restore_marker exists), so the start goes on without the steps that need occ: Apache answers with Nextcloud's error or maintenance page, and the AI Assistant can finish or undo the restore. occ said: $(nc_first_lines "$status_text")"
-            exit 0
-        fi
-        printf '[nextcloud] ERROR: occ does not report the status, so Nextcloud is not started. occ said: %s\n' "$(nc_first_lines "$status_text")" >&2
-        exit 1
+    # A restore that was cut off can leave occ unable to start: its tables dropped and half imported, or the data
+    # folder emptied with .ncdata not back yet. Stopping here would stop the container at every start, and a pod
+    # that never gets Ready has no address, so the AI Assistant could not reach it to finish or undo the restore.
+    if nc_restore_cut_off; then
+        nc_warn "occ does not report the status, and a restore was cut off ($restore_marker exists), so the start goes on without the steps that need occ: Apache answers with Nextcloud's error or maintenance page, and the AI Assistant can finish or undo the restore. occ said: $(nc_first_lines "$status_text")"
+        exit 0
     fi
+    printf '[nextcloud] ERROR: occ does not report the status, so Nextcloud is not started. occ said: %s\n' "$(nc_first_lines "$status_text")" >&2
+    exit 1
 fi
 case $status_json in
     *'"installed":true'*) ;;

@@ -13,6 +13,7 @@ services:
       OWNCLOUD_DB_PASSWORD: owncloud-mariadb-password
       OWNCLOUD_DOMAIN: localhost
       OWNCLOUD_TRUSTED_DOMAINS: localhost
+      OWNCLOUD_PROTOCOL: https
       OWNCLOUD_ADMIN_USERNAME: '{user.firstName}_{user.lastName}'
       OWNCLOUD_ADMIN_PASSWORD: owncloud-password
       OWNCLOUD_MYSQL_UTF8MB4: 'true'
@@ -26,6 +27,7 @@ services:
       OWNCLOUD_DB_PASSWORD: secret
       OWNCLOUD_DOMAIN: applicationHost
       OWNCLOUD_TRUSTED_DOMAINS: applicationHost
+      OWNCLOUD_PROTOCOL: static
       OWNCLOUD_ADMIN_USERNAME: applicationUsername
       OWNCLOUD_ADMIN_PASSWORD: applicationPassword
       OWNCLOUD_MYSQL_UTF8MB4: static

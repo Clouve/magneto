@@ -44,11 +44,28 @@
 # Usage: bash tests/owncloud-images.sh <kube context>...
 # Exit status: 0 when every context and image was read; 1 when a context
 # couldn't be read (stderr names it, and no list is printed) or a line says
-# unreadable (stderr gives the count); 2 with no context.
+# unreadable (stderr gives the count); 2 with no context, or with one that is
+# empty or starts with - (nothing is read; D503-1306). -h or --help, alone,
+# prints this.
 # ============================================================================
 
 set -uo pipefail
 
+case "$#:${1:-}" in
+  1:-h | 1:--help)
+    awk 'NR > 1 && /^#/ { s = 1; if ($0 !~ /^# =+$/) { sub(/^# ?/, ""); print }; next } s { exit }' "${BASH_SOURCE[0]}"
+    exit 0
+    ;;
+esac
+for context in "$@"; do
+  case "$context" in
+    "" | -*)
+      echo "ERROR: a kube context is never empty and never starts with -: '$context' (only -h or --help, alone," \
+        "print the help). Nothing was read." >&2
+      exit 2
+      ;;
+  esac
+done
 if [ $# -eq 0 ]; then
   sed -n 's/^# \{0,1\}//; /^Usage:/p' "${BASH_SOURCE[0]}" >&2
   exit 2

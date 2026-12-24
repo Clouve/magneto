@@ -228,7 +228,7 @@ function Footer() {
             <tr><th>Frontend</th><td>:5173</td><td>Vite + React, hot reload</td></tr>
             <tr><th>API</th><td>:4000</td><td>Express 5, watch mode</td></tr>
             <tr><th>DB browser</th><td>:8081</td><td>mongo-express</td></tr>
-            <tr><th>MongoDB</th><td>:27017</td><td>loopback only — browse via mongo-express, or tunnel in for native clients</td></tr>
+            <tr><th>MongoDB</th><td>:27017</td><td>loopback only: browse it in mongo-express, or ask the AI Assistant to run mongosh</td></tr>
           </tbody>
         </table>
         <p className="footer-note">

@@ -155,9 +155,12 @@ assert_eq "the warning" "⚠ Warning: Moodle's Gibbon sign-in and enrolment sett
 assert_eq "the setting stays" "$OLD" "$(setting auth_db pass)"
 
 echo "the entrypoint runs it at every start, right after update-config.sh"
-order="$(grep -nE '^"\$MOODLE_PACKAGE_INSTALLER"/(update-config|gibbon-integration-password)\.sh$' "$INSTALLER/entrypoint.sh" | cut -d: -f2- | paste -sd' ')"
+# Each call may get its password for its own call (VARIABLE="$value" before it: no process keeps one, tests/admin-password.test.sh I2); the order is the
+# scripts' names on the lines that run them (D503-941).
+order="$(grep -E '^([A-Z_]+="\$[a-z_]+" )?"\$MOODLE_PACKAGE_INSTALLER"/(update-config|gibbon-integration-password)\.sh$' "$INSTALLER/entrypoint.sh" \
+  | sed -E 's,.*/(update-config|gibbon-integration-password)\.sh$,\1,' | paste -sd' ')"
 assert_eq "update-config.sh, then gibbon-integration-password.sh, each on a line of its own" \
-  '"$MOODLE_PACKAGE_INSTALLER"/update-config.sh "$MOODLE_PACKAGE_INSTALLER"/gibbon-integration-password.sh' "$order"
+  'update-config gibbon-integration-password' "$order"
 
 echo
 if [[ $FAILED -eq 0 ]]; then printf '%bMoodle Gibbon password tests passed.%b\n' "$GREEN" "$NC"; exit 0

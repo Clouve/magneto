@@ -17,6 +17,7 @@
 # ============================================================================
 
 set -uo pipefail
+umask 022   # build.sh refuses the fake apps when a stricter one made them (D504-88)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_SH="${1:-$SCRIPT_DIR/../build.sh}"
@@ -158,6 +159,18 @@ assert_eq "--all: no build" "0" "$(count "$CALLS_TXT" "buildx build")"
 echo "S9: usage text lists --prune"
 run
 assert_contains "usage mentions --prune" "$OUT_TXT" "--prune"
+
+echo "S10: -h or --help alone prints the usage (0); an unknown argument is refused (2); no docker call (D503-1306)"
+for h in --help -h; do
+  run "$h"
+  assert_eq "$h: exits 0, no docker call" "0|" "$RC|$CALLS_TXT"
+  assert_contains "$h: prints the usage" "$OUT_TXT" "--prune"
+done
+run alpha --bogus
+assert_eq "alpha --bogus: exits 2, no docker call" "2|" "$RC|$CALLS_TXT"
+assert_contains "... says nothing was changed" "$OUT_TXT" "Nothing was changed"
+run alpha --help
+assert_eq "alpha --help (help is alone): exits 2, no docker call" "2|" "$RC|$CALLS_TXT"
 
 echo
 if [[ $FAILED -eq 0 ]]; then

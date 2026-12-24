@@ -14,6 +14,9 @@
 # Usage:
 #   ./logout.sh              # Remove stored credential for this machine's rig's Harbor image host
 #   ./logout.sh <registry>   # Remove stored credential for another registry
+#   ./logout.sh -h | --help  # Print this
+# It takes at most one argument, a registry's host (a host name, with a port when it has one). More, or one of
+# another shape, is refused with status 2 before devenv or docker is asked (D503-1304).
 #
 # With no registry named, it clears this machine's own rig's Harbor image host: the RIG_REGISTRY_HOST that
 # devenv/rig --env prints in the devenv checkout next to magneto (r0.clv.zone on rig 0, r1.clv.zone on rig 1; docs
@@ -39,6 +42,25 @@ no_default() {
         "own machine, run $DEVENV_RIG --set <rig>; anywhere else, name the registry: ./logout.sh <registry>" >&2
     exit 1
 }
+
+refuse_argument() {
+    echo "✗ logout.sh takes at most one argument, a registry's host such as r0.clv.zone (or -h or --help, alone);" \
+        "$1. Nothing was changed." >&2
+    exit 2
+}
+case "$#:${1:-}" in
+    0:) ;;
+    1:-h | 1:--help)
+        awk 'NR > 1 && /^#/ { s = 1; sub(/^# ?/, ""); print; next } s { exit }' "${BASH_SOURCE[0]}"
+        exit 0
+        ;;
+    1:*)
+        if ! [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$ ]]; then
+            refuse_argument "the one given isn't a host name"
+        fi
+        ;;
+    *) refuse_argument "it was given $#" ;;
+esac
 
 if [ -n "${1:-}" ]; then
     REGISTRY="$1"

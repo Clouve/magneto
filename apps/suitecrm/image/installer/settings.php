@@ -7,13 +7,14 @@
 //     php settings.php cron [ROOT]       whether www-data is an allowed cron user ("yes" or "no")
 //     php settings.php scheduler [ROOT]  whether SuiteCRM's settings switch the image's scheduler on ("on" or "off")
 //
-// sync writes the database host, port, name, user and password from DATABASE_* into public/legacy/config.php
+// sync writes the database host, port, name and user from DATABASE_*, and the password from its stdin (release
+// 5.0.3: the password is in no process's environment but tini's; the caller writes it there), into public/legacy/config.php
 // (dbconfig) and into .env.local (DATABASE_URL), and the site address from SUITECRM_URL into config.php
 // (site_url and host_name). SuiteCRM freezes all of these at install time. A copied or restored deployment,
 // and one whose database password was rotated, comes up with other values.
 //
 // It prints one word per thing it changed ("database", "address"), each on a line, and nothing when all was in
-// step. The password comes from the environment and is never printed: display_errors is off, and whatever
+// step. The password comes on stdin and is never printed: display_errors is off, and whatever
 // config.php prints while PHP includes it is thrown away. Exit status: 0 when it ran (changed or not), 2 when
 // it could not read or write a file, and it says which.
 //
@@ -104,8 +105,10 @@ if ($mode !== 'sync' && $mode !== 'database') {
 }
 
 $want = [];
+$stdin = stream_get_contents(STDIN);
+$password = is_string($stdin) ? (string) preg_replace('/\n\z/', '', $stdin) : '';
 foreach (['DATABASE_HOST', 'DATABASE_PORT', 'DATABASE_NAME', 'DATABASE_USER', 'DATABASE_PASSWORD'] as $name) {
-    $value = getenv($name);
+    $value = $name === 'DATABASE_PASSWORD' ? $password : getenv($name);
     if (!is_string($value) || $value === '') {
         fail("$name is not set, so the database settings were left as they are");
     }

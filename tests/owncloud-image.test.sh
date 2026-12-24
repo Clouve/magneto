@@ -17,6 +17,15 @@
 #     without it every admin would see a failed check. A control then takes a
 #     core file away and expects the check to report it, so a check that
 #     stopped running can't pass;
+#   - a restart that finds Apache's pid file naming a live process serves
+#     again: a restart keeps the container's own files, the pid file among
+#     them, and apache2 took a live PID there for a running server, said
+#     "already running" and exited, so the container stopped (D503-154). The
+#     case stops the app, puts 1 in /run/apache2/apache2.pid (PID 1 is alive
+#     in every start) and starts it again. Then the entrypoint's pid file line
+#     (this checkout's, which the image must hold too) runs again in the
+#     container whose Apache serves: it keeps that Apache's pid file (its
+#     guard asks pgrep, which must be in the image) and the site answers;
 #   - an older site moves: ownCloud 10.16.0 on MariaDB 11.4 (images built from
 #     this folder with those two bases; the listing ran 10.16.0 before it was
 #     pinned) installs and stores a file, then the current images start on the
@@ -42,6 +51,9 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PREFIX="octest-$$-"
 READY_SECONDS=600
 OLD_OWNCLOUD=10.16.0
+# The older base's /etc/entrypoint.d/30-admin.sh, the one script of those the Dockerfile checks by sha256 that differs
+# there (a comment and the form of one test; the image runs Clouve's copy in its place)
+OLD_ADMIN_SHA256=cc0b31c059fd2b790921bdcf62be73fc2524927cfb6c880da085a41ae70913c7
 OLD_MARIADB=11.4
 MARIADB_SERIES=12.3
 
@@ -117,7 +129,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # image_for NAME: builds NAME unless --image gave it. The -old images are this folder's Dockerfiles with their FROM
-# line set to the older base.
+# line set to the older base, and ownCloud's with that base's 30-admin.sh as the one its check expects.
 image_for() {
   local name="$1" dir="${CONTEXT[$1]}" log
   if [ -n "${IMAGE[$name]:-}" ]; then
@@ -128,7 +140,8 @@ image_for() {
   case "$name" in
     owncloud-old)
       cp -r "$dir" "$WORK/old-app"
-      sed -i "s#^FROM owncloud/server:.*#FROM owncloud/server:$OLD_OWNCLOUD#" "$WORK/old-app/Dockerfile"
+      sed -i -e "s#^FROM owncloud/server:.*#FROM owncloud/server:$OLD_OWNCLOUD#" \
+        -e "s#^ARG UPSTREAM_ADMIN_SHA256=.*#ARG UPSTREAM_ADMIN_SHA256=$OLD_ADMIN_SHA256#" "$WORK/old-app/Dockerfile"
       dir="$WORK/old-app"
       ;;
     owncloud-mariadb-old)
@@ -172,11 +185,13 @@ start() {
     rv=(-v "${PREFIX}${set}-redis:/data")
     av=(-v "${PREFIX}${set}-data:/mnt/data")
   fi
-  docker run -d --pull=never --name "${PREFIX}${set}-db" --network none --env-file "$WORK/db.env" "${dbv[@]}" \
-    "${IMAGE[$db]}" >/dev/null || return 1
-  docker run -d --pull=never --name "${PREFIX}${set}-redis" --network "container:${PREFIX}${set}-db" -e REDIS_DB=0 \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "${PREFIX}${set}-db" --network none \
+    --env-file "$WORK/db.env" "${dbv[@]}" "${IMAGE[$db]}" >/dev/null || return 1
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "${PREFIX}${set}-redis" \
+    --network "container:${PREFIX}${set}-db" -e REDIS_DB=0 \
     "${rv[@]}" "${IMAGE[owncloud-redis]}" >/dev/null || return 1
-  docker run -d --pull=never --name "${PREFIX}${set}-app" --network "container:${PREFIX}${set}-db" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --pull=never --name "${PREFIX}${set}-app" \
+    --network "container:${PREFIX}${set}-db" \
     --env-file "$WORK/app.env" "${av[@]}" "${IMAGE[$app]}" >/dev/null || return 1
 }
 stop() { docker rm -f "${PREFIX}$1-app" "${PREFIX}$1-redis" "${PREFIX}$1-db" >/dev/null 2>&1; }
@@ -231,7 +246,10 @@ webdav() {
 }
 
 echo "What the images hold"
-in_image() { docker run --rm --pull=never --network none --entrypoint sh "$1" -c "$2" 2>&1; }
+in_image() {
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --pull=never --network none --entrypoint sh "$1" \
+    -c "$2" 2>&1
+}
 assert_eq "its ownCloud is the listing's appVersion, $OWNCLOUD_VERSION" "$OWNCLOUD_VERSION" \
   "$(in_image "${IMAGE[owncloud]}" "sed -n \"s/^\\\$OC_VersionString = '\\(.*\\)';/\\1/p\" /var/www/owncloud/version.php")"
 db_version="$(in_image "${IMAGE[owncloud-mariadb]}" 'mariadbd --version' | sed -n 's/.*Ver \([0-9.]*\)-MariaDB.*/\1/p')"
@@ -260,6 +278,46 @@ if start new owncloud-mariadb owncloud && wait_installed new; then
     fail "the check reports a core file taken away (so it does run)"
   fi
   docker exec "${PREFIX}new-app" mv /tmp/robots.txt /var/www/owncloud/robots.txt
+
+  # D503-154: the pid file a restart finds, naming a PID that is alive in the new start.
+  docker stop -t 10 "${PREFIX}new-app" >/dev/null
+  printf '1\n' > "$WORK/apache2.pid"
+  if docker cp "$WORK/apache2.pid" "${PREFIX}new-app:/run/apache2/apache2.pid" >/dev/null 2>&1; then
+    docker start "${PREFIX}new-app" >/dev/null
+    if wait_installed new; then
+      pass "a restart that finds Apache's pid file naming a live PID (1) serves again"
+      # The line keeps the pid file of an Apache that runs: the entrypoint's own line (from this checkout: the one line
+      # that isn't a comment and names apache2.pid, whatever its guard says), run again in the container whose Apache
+      # is serving, leaves Apache's pid file as it is.
+      pid_line="$(grep -E '^[[:space:]]*[^#[:space:]].*apache2\.pid' \
+        "$SCRIPT_DIR/../apps/owncloud/image/installer/entrypoint.sh")"
+      pid_lines="$(grep -c . <<< "$pid_line")"
+      assert_eq "the entrypoint has one pid file line" 1 "$pid_lines"
+      if docker exec "${PREFIX}new-app" grep -qxF -- "$pid_line" /clouve/app/installer/entrypoint.sh; then
+        pass "... and the image's entrypoint has the same line"
+      else
+        fail "... and the image's entrypoint has the same line"
+      fi
+      if [ -n "$(docker exec "${PREFIX}new-app" sh -c 'command -v pgrep' 2>/dev/null)" ]; then
+        pass "... and pgrep, which its guard needs, is in the image"
+      else
+        fail "... and pgrep, which its guard needs, is in the image"
+      fi
+      pid_before="$(docker exec "${PREFIX}new-app" cat /run/apache2/apache2.pid 2>/dev/null)"
+      docker exec "${PREFIX}new-app" bash -c "$pid_line" >/dev/null 2>&1
+      pid_after="$(docker exec "${PREFIX}new-app" cat /run/apache2/apache2.pid 2>/dev/null)"
+      if [ "$pid_lines" = 1 ] && [ -n "$pid_before" ] && [ "$pid_after" = "$pid_before" ] && wait_installed new; then
+        pass "the line, run beside the Apache that serves, keeps its pid file ($pid_before) and Apache serves on"
+      else
+        fail "the line, run beside the Apache that serves, keeps its pid file and Apache serves on"
+        printf '       %s pid file line(s); pid file before: %q, after: %q\n' "$pid_lines" "$pid_before" "$pid_after"
+      fi
+    else
+      fail "a restart that finds Apache's pid file naming a live PID (1) serves again"
+    fi
+  else
+    fail "a pid file naming PID 1 is put in the stopped container"
+  fi
 else
   fail "status.php says installed within ${READY_SECONDS}s"
 fi

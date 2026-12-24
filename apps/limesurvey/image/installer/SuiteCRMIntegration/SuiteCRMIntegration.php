@@ -5,6 +5,7 @@ require_once __DIR__ . '/classes/SuiteCRMApiClient.php';
 require_once __DIR__ . '/classes/FieldCacheManager.php';
 require_once __DIR__ . '/classes/DatabaseSchema.php';
 require_once __DIR__ . '/classes/DataTransformer.php';
+require_once __DIR__ . '/classes/SurveyPlanTrait.php';
 
 /**
  * SuiteCRM Integration Plugin for LimeSurvey
@@ -13,10 +14,12 @@ require_once __DIR__ . '/classes/DataTransformer.php';
  * based on survey responses with dynamic field mapping.
  *
  * @author Clouve
- * @version 2.1.0
+ * @version 2.2.0
  */
 class SuiteCRMIntegration extends PluginBase
 {
+    use SuiteCRMSurveyPlan;
+
     protected $storage = 'DbStorage';
     protected static $description = 'Integrate LimeSurvey with SuiteCRM to automatically create leads and cases from survey responses with dynamic field mapping';
     protected static $name = 'SuiteCRM Integration';
@@ -29,15 +32,16 @@ class SuiteCRMIntegration extends PluginBase
         'actionTestConnection',
         'actionRefreshCache',
         'actionGetSyncLogs',
-        'actionSaveMappings',
         'actionGetMappings',
         'actionGetTransformRules',
-        'actionCheckStatus',
-        'actionInitializeOAuth2'
+        'actionCheckStatus'
     ];
 
     /** @var SuiteCRMApiClient */
     private $apiClient = null;
+
+    /** @var bool Whether signOutOfSuiteCRM() is attached to the request's end */
+    private $signOutAttached = false;
 
     /** @var FieldCacheManager */
     private $cacheManager = null;
@@ -59,21 +63,42 @@ class SuiteCRMIntegration extends PluginBase
      * Settings that are write-only on the settings page. The page never gets a stored value of these, and a form
      * saved with one of them empty keeps what is stored.
      */
-    private const WRITE_ONLY_SETTINGS = ['suitecrm_admin_password', 'suitecrm_db_password', 'oauth_client_secret'];
+    private const WRITE_ONLY_SETTINGS = ['oauth_cc_client_secret'];
 
-    /** Endpoints that change something. They take POST only, and LimeSurvey checks a POST for its CSRF token. */
-    private const POST_ONLY_METHODS = ['actionSaveMappings', 'actionInitializeOAuth2', 'actionRefreshCache', 'actionTestConnection'];
+    /**
+     * Endpoints that change something, or sign in to SuiteCRM. They take POST only, and LimeSurvey checks a POST for its
+     * CSRF token, so another site can't make an admin's browser call them.
+     */
+    private const POST_ONLY_METHODS = ['actionRefreshCache', 'actionTestConnection', 'actionCheckStatus'];
 
-    /** @var bool Whether the plugin is handling a completed response */
-    private $inSurveyCompletion = false;
+    /**
+     * What the AI Assistant's crm-link.sh map says when a mapping names an encrypted question (D503-151), with the
+     * question's code for %s. A question that its survey's owner set to Encrypted keeps its answers in LimeSurvey: the
+     * plugin never sends one, nor LimeSurvey's encrypted form of it.
+     */
+    public const ENCRYPTED_QUESTION_REFUSAL = "%s is an encrypted question, so its answers stay in LimeSurvey and can't be sent to SuiteCRM. Nothing was stored.";
 
-    /** Seconds the status check's sign-in to SuiteCRM may take. A sync waits up to 30. */
+    /** @var array<int, true> Questions whose mappings this request saved: the copy follows at the request's end */
+    private $copyQuestionIds = [];
+
+    /** @var bool Whether copyNotedMappings() is attached to the request's end */
+    private $copyHandlerAttached = false;
+
+    /** The named lock that keeps two requests from writing the plugin's table of mappings at once. */
+    private const COPY_LOCK = 'clv_suitecrm_mappings_copy';
+    /** The plugin setting that says a question save left the table of mappings out of date (markMappingsCopyStale()). */
+    private const COPY_STALE = 'mappings_copy_stale';
+
+    /** Seconds each of the status check's requests to SuiteCRM may take. A sync waits up to 30. */
     private const SIGN_IN_CHECK_TIMEOUT = 10;
 
     /**
-     * Settings that LimeSurvey stores encrypted (with the keys in application/config/security.php)
+     * Settings that LimeSurvey stores encrypted (with the keys in application/config/security.php). The plugin reads
+     * only oauth_cc_client_secret. The other three are what an image before 5.0.3 stored: LimeSurvey's start removes
+     * the two passwords (installer/commands/ClouveCommand.php), and oauth_client_secret stays for 5.0.2's plugin,
+     * the way back. Should anything write one of them again, it is stored encrypted too.
      */
-    protected $encryptedSettings = array('suitecrm_admin_password', 'suitecrm_db_password', 'oauth_client_secret');
+    protected $encryptedSettings = array('oauth_cc_client_secret', 'oauth_client_secret', 'suitecrm_admin_password', 'suitecrm_db_password');
 
     /** @var bool|null Whether debug mode is on (read once per request) */
     private $debugEnabled = null;
@@ -108,79 +133,17 @@ class SuiteCRMIntegration extends PluginBase
             'label' => 'SuiteCRM URL',
             'help' => 'The base URL of your SuiteCRM instance (e.g., http://suitecrm:80)'
         ),
-        'suitecrm_admin_user' => array(
+        'oauth_cc_client_id' => array(
             'type' => 'string',
             'default' => '',
-            'label' => 'SuiteCRM Admin Username',
-            'help' => 'Admin username for SuiteCRM authentication'
+            'label' => 'Link client ID',
+            'help' => "The ID of the OAuth2 client that SuiteCRM keeps for this link, of the grant type Client Credentials. In a Customer Kit, every start sets it."
         ),
-        'suitecrm_admin_password' => array(
+        'oauth_cc_client_secret' => array(
             'type' => 'password',
             'default' => '',
-            'label' => 'SuiteCRM Admin Password',
-            'help' => 'Admin password for SuiteCRM authentication. The stored password is never shown here. Leave the field empty to keep it.'
-        ),
-        'suitecrm_db_host' => array(
-            'type' => 'string',
-            'default' => '',
-            'label' => 'SuiteCRM Database Host',
-            'help' => 'Database host for SuiteCRM (e.g., suitecrm-mariadb)'
-        ),
-        'suitecrm_db_port' => array(
-            'type' => 'string',
-            'default' => '3306',
-            'label' => 'SuiteCRM Database Port',
-            'help' => 'Database port for SuiteCRM'
-        ),
-        'suitecrm_db_name' => array(
-            'type' => 'string',
-            'default' => 'suitecrm',
-            'label' => 'SuiteCRM Database Name',
-            'help' => 'Database name for SuiteCRM'
-        ),
-        'suitecrm_db_user' => array(
-            'type' => 'string',
-            'default' => 'suitecrm',
-            'label' => 'SuiteCRM Database User',
-            'help' => 'Database username for SuiteCRM'
-        ),
-        'suitecrm_db_password' => array(
-            'type' => 'password',
-            'default' => '',
-            'label' => 'SuiteCRM Database Password',
-            'help' => 'Database password for SuiteCRM. The stored password is never shown here. Leave the field empty to keep it.'
-        ),
-        'oauth_client_id' => array(
-            'type' => 'string',
-            'default' => '',
-            'label' => 'OAuth2 Client ID',
-            'help' => 'OAuth2 client ID (auto-generated when SuiteCRM is first accessed)',
-            'readonly' => true
-        ),
-        'oauth_client_secret' => array(
-            'type' => 'password',
-            'default' => '',
-            'label' => 'OAuth2 Client Secret',
-            'help' => 'OAuth2 client secret (auto-generated when SuiteCRM is first accessed). The stored secret is never shown here. Leave the field empty to keep it.',
-            'readonly' => true
-        ),
-        'oauth_initialized' => array(
-            'type' => 'select',
-            'options' => array(
-                '0' => 'Not Initialized',
-                '1' => 'Initialized'
-            ),
-            'default' => '0',
-            'label' => 'OAuth2 Status',
-            'help' => 'Indicates whether OAuth2 client has been created in SuiteCRM',
-            'readonly' => true
-        ),
-        'oauth_init_error' => array(
-            'type' => 'string',
-            'default' => '',
-            'label' => 'Last OAuth2 Error',
-            'help' => 'Last error message from OAuth2 initialization attempt',
-            'readonly' => true
+            'label' => 'Link client secret',
+            'help' => "That client's secret. In a Customer Kit, every start sets it. The stored secret is never shown here. Leave the field empty to keep it."
         ),
         'debug_mode' => array(
             'type' => 'select',
@@ -218,10 +181,11 @@ class SuiteCRMIntegration extends PluginBase
         // Subscribe to question attributes for field mapping UI
         $this->subscribe('newQuestionAttributes');
 
-        // Nothing runs when a question is saved. The mapping a sync reads is the question's own attribute, which
-        // LimeSurvey stores. The plugin's table of mappings is a copy, filled at a new kit's install
-        // (storeSurveyMappings()) and by the AI Assistant's crm-link.sh map. Writing it inside LimeSurvey's
-        // question-save transaction lost question saves to deadlocks, so an edit in the editor leaves the copy as it is.
+        // The mapping a sync reads is the question's own attribute, which LimeSurvey stores. The plugin's table of
+        // mappings is a copy, filled at a new kit's install (storeSurveyMappings()), by the AI Assistant's
+        // crm-link.sh map, and after a question saved in the editor. Writing it inside LimeSurvey's question-save
+        // transaction lost question saves to deadlocks, so a save only notes the question, and the copy follows once
+        // the request ends, after LimeSurvey's commit (copyNotedMappings()).
 
         // Check a question's mappings before LimeSurvey stores them
         $this->subscribe('beforeQuestionAttributeSave', 'checkMappingsBeforeSave');
@@ -335,38 +299,26 @@ class SuiteCRMIntegration extends PluginBase
     /**
      * Generate HTML for the SuiteCRM connection status panel
      *
-     * This panel shows the current connection status and provides buttons
-     * for testing connectivity and initializing OAuth2.
+     * This panel shows the current connection status and provides buttons for Check Status and the API test.
      *
      * @return string HTML content for the status panel
      */
     protected function generateStatusPanelHtml(): string
     {
-        $oauthInitialized = $this->get('oauth_initialized') === '1';
-        $oauthClientId = $this->get('oauth_client_id');
-        $oauthError = $this->get('oauth_init_error');
         $suitecrmUrl = $this->get('suitecrm_url');
 
         // Determine initial status display
-        $initialStatus = 'pending';
-        $statusMessage = 'Click "Check Status" to test the connection.';
+        $statusMessage = 'Click "Check Status" to test the link to SuiteCRM.';
         $statusClass = 'alert-info';
 
-        if ($oauthInitialized && !empty($oauthClientId)) {
-            $initialStatus = 'configured';
-            $statusMessage = "OAuth2 client configured: {$oauthClientId}";
-            $statusClass = 'alert-success';
-        } elseif (!empty($oauthError)) {
-            $initialStatus = 'error';
-            $statusMessage = "Last error: {$oauthError}";
-            $statusClass = 'alert-warning';
-        } elseif (empty($suitecrmUrl)) {
-            $initialStatus = 'unconfigured';
-            $statusMessage = 'SuiteCRM URL not configured. Please configure the settings below.';
+        if (empty($suitecrmUrl)) {
+            $statusMessage = "SuiteCRM's address is not set. Enter it in SuiteCRM URL below and save.";
             $statusClass = 'alert-secondary';
+        } elseif (!$this->linkClientIsSet()) {
+            $statusMessage = "The link's client ID or secret is not set. Enter both below and save.";
+            $statusClass = 'alert-warning';
         }
 
-        // The client id is read from SuiteCRM's database and the error text comes from a database or from curl.
         $statusMessage = CHtml::encode($statusMessage);
 
         // LimeSurvey's CSRF token, for the buttons that change something: those endpoints take POST only.
@@ -391,24 +343,24 @@ class SuiteCRMIntegration extends PluginBase
             <table class="table table-sm table-bordered">
                 <tbody>
                     <tr>
-                        <td><strong>SuiteCRM HTTP</strong></td>
+                        <td><strong>Plugin</strong></td>
+                        <td id="status-plugin">-</td>
+                    </tr>
+                    <tr>
+                        <td><strong>SuiteCRM's address</strong></td>
                         <td id="status-http">-</td>
                     </tr>
                     <tr>
-                        <td><strong>SuiteCRM Database</strong></td>
-                        <td id="status-database">-</td>
-                    </tr>
-                    <tr>
-                        <td><strong>OAuth2 Table</strong></td>
-                        <td id="status-oauth-table">-</td>
-                    </tr>
-                    <tr>
-                        <td><strong>OAuth2 Client</strong></td>
-                        <td id="status-oauth-client">-</td>
-                    </tr>
-                    <tr>
-                        <td><strong>Sign-in to SuiteCRM</strong></td>
+                        <td><strong>Sign-in with the link's client</strong></td>
                         <td id="status-signin">-</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Leads' and Cases' fields</strong></td>
+                        <td id="status-fields">-</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Encrypted questions</strong></td>
+                        <td id="status-encrypted">-</td>
                     </tr>
                 </tbody>
             </table>
@@ -417,9 +369,6 @@ class SuiteCRMIntegration extends PluginBase
         <div class="btn-group" role="group">
             <button type="button" id="btn-check-status" class="btn btn-primary" onclick="SuiteCRMStatus.checkStatus()">
                 <i class="ri-refresh-line"></i> Check Status
-            </button>
-            <button type="button" id="btn-init-oauth" class="btn btn-success" onclick="SuiteCRMStatus.initializeOAuth2()">
-                <i class="ri-key-line"></i> Initialize OAuth2
             </button>
             <button type="button" id="btn-test-connection" class="btn btn-info" onclick="SuiteCRMStatus.testConnection()">
                 <i class="ri-flashlight-line"></i> Test API Connection
@@ -466,13 +415,15 @@ var SuiteCRMStatus = {
         $('#suitecrm-status-text').text(message);
     },
 
-    updateDetailRow: function(id, status, message) {
+    updateDetailRow: function(id, row) {
+        var status = (row && row.status) || 'unknown';
+        var message = (row && row.message) || '';
         var badgeClass = 'badge bg-secondary';
         if (status === 'ok') badgeClass = 'badge bg-success';
         else if (status === 'error') badgeClass = 'badge bg-danger';
         else if (status === 'warning' || status === 'pending') badgeClass = 'badge bg-warning text-dark';
 
-        // The message can hold text from SuiteCRM or from a database, so it is added as text.
+        // The message can hold text from SuiteCRM or from a survey, so it is added as text.
         var badge = $('<span></span>').addClass(badgeClass).text(String(status).toUpperCase());
         $('#' + id).empty().append(badge).append(document.createTextNode(' ' + message));
     },
@@ -483,62 +434,30 @@ var SuiteCRMStatus = {
 
         $.ajax({
             url: this.ajaxUrl + 'actionCheckStatus',
-            method: 'GET',
-            dataType: 'json',
-            success: function(data) {
-                self.hideLoading();
-                $('#suitecrm-status-details').show();
-
-                self.updateDetailRow('status-http', data.suitecrm_http.status, data.suitecrm_http.message);
-                self.updateDetailRow('status-database', data.suitecrm_database.status, data.suitecrm_database.message);
-                self.updateDetailRow('status-oauth-table', data.oauth2_table.status, data.oauth2_table.message);
-                self.updateDetailRow('status-oauth-client', data.oauth2_client.status, data.oauth2_client.message);
-                if (data.suitecrm_signin) {
-                    self.updateDetailRow('status-signin', data.suitecrm_signin.status, data.suitecrm_signin.message);
-                }
-
-                if (data.overall === 'ready') {
-                    self.updateStatus('success', 'All checks passed - SuiteCRM integration is ready!');
-                } else if (data.overall === 'error') {
-                    self.updateStatus('error', 'Some checks failed - see details above');
-                } else {
-                    self.updateStatus('warning', 'Some checks pending - SuiteCRM may still be initializing');
-                }
-            },
-            error: function(xhr, status, error) {
-                self.hideLoading();
-                self.updateStatus('error', 'Failed to check status: ' + error);
-            }
-        });
-    },
-
-    initializeOAuth2: function() {
-        var self = this;
-        this.showLoading('Initializing OAuth2 client...');
-
-        $.ajax({
-            url: this.ajaxUrl + 'actionInitializeOAuth2',
             method: 'POST',
             data: this.csrf,
             dataType: 'json',
             success: function(data) {
                 self.hideLoading();
-                if (data.success) {
-                    self.updateStatus('success', 'OAuth2 initialized: ' + (data.client_id || 'Success'));
-                    // Refresh the status details
-                    setTimeout(function() { self.checkStatus(); }, 500);
+                $('#suitecrm-status-details').show();
+
+                self.updateDetailRow('status-plugin', data.plugin_on);
+                self.updateDetailRow('status-http', data.suitecrm_http);
+                self.updateDetailRow('status-signin', data.suitecrm_signin);
+                self.updateDetailRow('status-fields', data.field_lists);
+                self.updateDetailRow('status-encrypted', data.encrypted_questions);
+
+                if (data.overall === 'ready') {
+                    self.updateStatus('success', 'The link to SuiteCRM works.');
+                } else if (data.overall === 'error') {
+                    self.updateStatus('error', 'A check failed. The rows below say what to do.');
                 } else {
-                    self.updateStatus('error', 'OAuth2 initialization failed: ' + (data.error || 'Unknown error'));
+                    self.updateStatus('warning', 'Not every check passed. The rows below say why.');
                 }
             },
             error: function(xhr, status, error) {
                 self.hideLoading();
-                var errMsg = 'Failed to initialize OAuth2: ' + error;
-                try {
-                    var resp = JSON.parse(xhr.responseText);
-                    if (resp.error) errMsg = resp.error;
-                } catch(e) {}
-                self.updateStatus('error', errMsg);
+                self.updateStatus('error', 'Check Status got no answer (' + (error || status) + '). Reload the page and try again.');
             }
         });
     },
@@ -579,11 +498,8 @@ HTML;
     }
 
     /**
-     * Handle plugin activation
-     *
-     * NOTE: OAuth2 initialization is now LAZY - it happens when the user first
-     * enables integration for a survey or manually triggers it via the admin UI.
-     * This allows the plugin to activate even if SuiteCRM is not yet available.
+     * Handle plugin activation: the plugin's two tables. Nothing here talks to SuiteCRM, so the plugin can be
+     * activated whether or not SuiteCRM is up.
      */
     public function beforeActivate()
     {
@@ -598,9 +514,7 @@ HTML;
             }
         }
 
-        // NOTE: OAuth2 client initialization is DEFERRED until first use
-        // This allows LimeSurvey to start without waiting for SuiteCRM
-        $this->debugLog("Plugin activated - OAuth2 will be initialized lazily when first needed");
+        $this->debugLog("Plugin activated");
     }
 
     /**
@@ -669,37 +583,109 @@ HTML;
     }
 
     /**
-     * Get API client instance
+     * The API client, built once a request from SuiteCRM's address and the link's client ID and secret
+     * (oauth_cc_client_id, oauth_cc_client_secret). The plugin holds no SuiteCRM password and never connects to
+     * SuiteCRM's database. The settings of an image before 5.0.3 (oauth_client_id, oauth_client_secret and the admin's
+     * name and password) are not read: 5.0.2's plugin, the way back, still uses its client and secret.
+     *
+     * The first time a request builds the client, signOutOfSuiteCRM() is attached to the request's end, so every
+     * token the request got is signed out when it ends: a sync, Check Status, Test Connection, Refresh Cache and the
+     * editor's field lists leave no token behind.
      *
      * @return SuiteCRMApiClient
-     * @throws Exception if OAuth2 initialization fails and SuiteCRM is not available
      */
     protected function getApiClient(): SuiteCRMApiClient
     {
         if ($this->apiClient === null) {
-            // Skip lazy initialization in console mode to avoid interfering with imports. On the web it runs only
-            // for a completed response or for an account that may change the global settings: the setup writes to
-            // SuiteCRM's database, and an account with rights on one survey must not be able to start it.
-            if (!$this->isConsoleMode() && $this->mayInitializeOAuth2()) {
-                // Ensure OAuth2 is initialized before creating the API client
-                $oauthStatus = $this->ensureOAuth2Initialized();
-                if (!$oauthStatus['ready']) {
-                    $this->debugLog("getApiClient() - OAuth2 not ready: " . ($oauthStatus['error'] ?? 'Unknown'));
-                    // Continue anyway - the API client will fail gracefully if credentials are missing
-                }
-            }
-
             $this->apiClient = new SuiteCRMApiClient([
-                'baseUrl' => $this->get('suitecrm_url'),
-                'clientId' => $this->get('oauth_client_id'),
-                'clientSecret' => $this->get('oauth_client_secret'),
-                'username' => $this->get('suitecrm_admin_user'),
-                'password' => $this->get('suitecrm_admin_password'),
+                'baseUrl' => (string) $this->get('suitecrm_url'),
+                'clientId' => (string) $this->get('oauth_cc_client_id'),
+                'clientSecret' => (string) $this->get('oauth_cc_client_secret'),
                 'debugMode' => $this->isDebugEnabled(),
                 'logFile' => $this->debugLogFile()
             ]);
+            if (!$this->signOutAttached) {
+                $this->signOutAttached = true;
+                try {
+                    Yii::app()->attachEventHandler('onEndRequest', [$this, 'signOutOfSuiteCRM']);
+                } catch (\Throwable $e) {
+                    $this->debugLog("The sign-out could not be attached to the request's end (" . get_class($e) . ")");
+                }
+            }
         }
         return $this->apiClient;
+    }
+
+    /**
+     * Signs out of SuiteCRM every token the plugin got in this request (SuiteCRMApiClient::signOut()). It runs at the
+     * request's end (getApiClient() attaches it), and a script that loads the plugin outside a web request, such as
+     * the AI Assistant's ls-crm.php, calls it at its own end. A second call signs out nothing again. It never throws
+     * and never changes what the request did: a sign-out that fails is a line in the debug log, by its class, and the
+     * token then ends by itself when it expires.
+     *
+     * @param mixed $event Yii's event (unused)
+     */
+    public function signOutOfSuiteCRM($event = null): void
+    {
+        if ($this->apiClient === null) {
+            return;
+        }
+        try {
+            $this->apiClient->signOut();
+        } catch (\Throwable $e) {
+            $this->debugLog("The sign-out from SuiteCRM failed (" . get_class($e) . ")");
+        }
+    }
+
+    /**
+     * Whether the link's client ID and secret are both set.
+     *
+     * @return bool
+     */
+    protected function linkClientIsSet(): bool
+    {
+        return (string) $this->get('oauth_cc_client_id') !== '' && (string) $this->get('oauth_cc_client_secret') !== '';
+    }
+
+    /**
+     * Whether a question is encrypted: its survey's owner set it to Encrypted, so LimeSurvey stores its answers
+     * encrypted (D503-151). The plugin never sends such an answer: a sync skips a mapping that the question
+     * editor saved on one, or that was made before the question was encrypted. The AI Assistant's crm-link.sh map asks
+     * the same question, and refuses one with ENCRYPTED_QUESTION_REFUSAL.
+     *
+     * @param int $questionId The question's id (qid)
+     * @return bool False for a question that isn't there
+     */
+    public static function isQuestionEncrypted(int $questionId): bool
+    {
+        if ($questionId <= 0) {
+            return false;
+        }
+        $value = Yii::app()->db->createCommand('SELECT encrypted FROM {{questions}} WHERE qid = :qid')
+            ->queryScalar([':qid' => $questionId]);
+        return $value === 'Y';
+    }
+
+    /**
+     * Every encrypted question that has a mapping, for Check Status: question id => [its code, its survey's id]. Such a
+     * mapping comes from the question editor's own save, or from before the question was encrypted, and a sync skips
+     * it.
+     *
+     * @return array
+     */
+    protected function encryptedMappedQuestions(): array
+    {
+        $rows = Yii::app()->db->createCommand(
+            "SELECT DISTINCT q.qid, q.title, q.sid FROM {{questions}} q
+             JOIN {{question_attributes}} qa ON qa.qid = q.qid AND qa.attribute = 'suitecrm_mappings_json'
+             WHERE q.parent_qid = 0 AND q.encrypted = 'Y' AND qa.value IS NOT NULL AND qa.value NOT IN ('', '[]')
+             ORDER BY q.qid"
+        )->queryAll();
+        $questions = [];
+        foreach ($rows as $row) {
+            $questions[(int) $row['qid']] = [(string) $row['title'], (int) $row['sid']];
+        }
+        return $questions;
     }
 
     /**
@@ -710,16 +696,6 @@ HTML;
     protected function mayUseConnection(): bool
     {
         return Permission::model()->hasGlobalPermission('settings', 'update');
-    }
-
-    /**
-     * Whether this request may start the OAuth2 setup: a completed response, or a caller who may use the connection.
-     *
-     * @return bool
-     */
-    protected function mayInitializeOAuth2(): bool
-    {
-        return $this->inSurveyCompletion || $this->mayUseConnection();
     }
 
     /**
@@ -741,8 +717,8 @@ HTML;
     /**
      * Check if we're running in console/CLI mode
      *
-     * This is important to avoid triggering lazy initialization or logging
-     * that could interfere with console command output (e.g., survey imports).
+     * The settings page's status panel and the rights checks differ there: a console command has no signed-in user
+     * and no CSRF token.
      *
      * @return bool True if running in console mode
      */
@@ -818,12 +794,18 @@ HTML;
         $this->debugLog("Integration IS enabled for survey {$surveyId}");
 
         // A participant has no rights in LimeSurvey. The plugin talks to SuiteCRM on the survey's behalf.
-        $this->inSurveyCompletion = true;
-
         try {
             // Get survey response data
             $this->debugLog("Getting response data...");
-            $response = $this->pluginManager->getAPI()->getResponse($surveyId, $responseId);
+            // The response by question codes, as LimeSurvey's getResponse() maps it, through the plugin's own copy of
+            // that mapping (responseByCodes()), which the plan runs on the rows it sweeps too (D503-934).
+            $row = $this->pluginManager->getAPI()->getResponse($surveyId, $responseId, false);
+            $response = null;
+            if ($row !== null) {
+                Yii::app()->loadHelper('common');
+                $response = SuiteCRMDataTransformer::responseByCodes(createFieldMap(Survey::model()->findByPk($surveyId),
+                    'full', null, false, $row->attributes['startlanguage']), $row->attributes);
+            }
             // The answers themselves never go to a log.
             $this->debugLog("Response loaded: " . (is_array($response) ? count($response) : 0) . " values");
 
@@ -869,33 +851,16 @@ HTML;
         $this->debugLog("processWithDynamicMapping() called (v2.1 - one-to-many)");
 
         $schema = $this->getDbSchema();
-        $cacheManager = $this->getCacheManager();
         $transformer = $this->getDataTransformer();
         $apiClient = $this->getApiClient();
 
-        // Get mappings directly from question attributes (source of truth). The plugin's table of mappings is a copy
-        // that a question saved in the editor doesn't update, so a sync never reads it.
-        // A mapping to a module the plugin does not write to is left out there, and noted in $refused.
+        // The sync's config, from its own loaders: the plan reads it through the same function (D503-934).
         $refused = [];
-        $mappingsByModule = $schema->getMappingsFromQuestionAttributes($surveyId, $refused);
-
-        // Get CRM field definitions
-        $crmFields = [];
-        foreach (array_keys($mappingsByModule) as $module) {
-            $crmFields[$module] = $cacheManager->getFields($module);
-
-            // A mapping may only name a field that SuiteCRM lists for the module. A field that is missing from the
-            // cached list may be new in SuiteCRM, so the list is read again before the mapping is refused.
-            if ($this->unlistedFields($mappingsByModule[$module], $crmFields[$module])) {
-                $crmFields[$module] = $cacheManager->getFields($module, true);
-                foreach ($this->unlistedFields($mappingsByModule[$module], $crmFields[$module]) as [$questionId, $index]) {
-                    $refused[] = $questionId;
-                    unset($mappingsByModule[$module][$questionId][$index]);
-                }
-                $mappingsByModule[$module] = array_filter($mappingsByModule[$module]);
-            }
+        $encrypted = [];
+        [$mappingsByModule, $crmFields] = $this->syncConfig($surveyId, $refused, [], $encrypted);
+        foreach ($encrypted as $questionId) {
+            $this->log("Question {$questionId} is encrypted, so its answer was not sent to SuiteCRM.", 'error');
         }
-        $mappingsByModule = array_filter($mappingsByModule);
         $this->logRefusedMappings($refused, $surveyId, $responseId);
 
         if (empty($mappingsByModule)) {
@@ -905,6 +870,15 @@ HTML;
 
         // Get question info for the survey
         $questions = $this->getQuestionInfo($surveyId);
+
+        // The answers as a text field in SuiteCRM gets them. Without them (an error reading them) every field gets the
+        // stored code, as before.
+        $answers = [];
+        try {
+            $answers = $this->readableAnswers($surveyId, $responseId);
+        } catch (\Throwable $e) {
+            $this->debugLog("The answers could not be read as text (" . get_class($e) . "), so every field gets the stored code");
+        }
 
         // Count total mappings for logging
         $totalMappings = 0;
@@ -933,7 +907,8 @@ HTML;
                     $questionMappings,  // This is now: question_id => [array of mappings]
                     $questions,
                     $crmFields,
-                    ['surveyId' => $surveyId, 'responseId' => $responseId]
+                    ['surveyId' => $surveyId, 'responseId' => $responseId],
+                    $answers
                 );
 
                 if (!empty($transformResult['errors'])) {
@@ -943,6 +918,13 @@ HTML;
                 $moduleData = $transformResult['data'][$module] ?? [];
 
                 if (empty($moduleData)) {
+                    // An answered module none of whose answers arrived (a field's type took nothing of one, or its rule
+                    // left nothing, or an auto value didn't fit) gets no record, and a row of the sync log that says
+                    // why, with no answer in it.
+                    if (!empty($transformResult['empty'][$module])) {
+                        $schema->logSync($responseId, $surveyId, $module, 'partial', null, null, null,
+                            $this->emptiedMessage($module, $transformResult['empty'][$module], $transformer, $questions, $answers));
+                    }
                     $this->debugLog("No data to send for module {$module}");
                     continue;
                 }
@@ -1000,26 +982,6 @@ HTML;
                 );
             }
         }
-    }
-
-    /**
-     * The mappings of one module whose field is not on the module's field list.
-     *
-     * @param array $questionMappings question id => list of mappings
-     * @param array $fields The module's field list, by field name
-     * @return array A list of [question id, index in that question's list]
-     */
-    protected function unlistedFields(array $questionMappings, array $fields): array
-    {
-        $unlisted = [];
-        foreach ($questionMappings as $questionId => $mappingsList) {
-            foreach ($mappingsList as $index => $mapping) {
-                if (!isset($fields[$mapping['crm_field_name']])) {
-                    $unlisted[] = [$questionId, $index];
-                }
-            }
-        }
-        return $unlisted;
     }
 
     /**
@@ -1095,53 +1057,42 @@ HTML;
     }
 
     /**
-     * Get question information for a survey
+     * The sync log's words for an answered module that gets no record: the transformer's emptiedMessage().
      *
-     * @param int $surveyId Survey ID
-     * @return array Question info indexed by question ID
+     * @param string $module
+     * @param array $emptied the transformer's 'empty' entries for the module
+     * @param SuiteCRMDataTransformer $transformer
+     * @param array $questions
+     * @param array $answers
+     * @return string
      */
-    protected function getQuestionInfo($surveyId)
+    protected function emptiedMessage(string $module, array $emptied, $transformer, array $questions, array $answers): string
     {
-        $questions = [];
+        return $transformer->emptiedMessage($module, $emptied, $questions, $answers);
+    }
 
-        try {
-            // Use LimeSurvey's Question model
-            $questionModels = Question::model()->findAllByAttributes(['sid' => $surveyId]);
-
-            foreach ($questionModels as $question) {
-                // In LimeSurvey 6.x, question text is in a separate l10n table
-                // We only need title (code) and type for the transformation
-                $questionText = '';
-                try {
-                    // Try to get localized question text if available
-                    if (method_exists($question, 'questionl10ns') && $question->questionl10ns) {
-                        $l10n = $question->questionl10ns;
-                        if (is_array($l10n) && !empty($l10n)) {
-                            $firstL10n = reset($l10n);
-                            $questionText = $firstL10n->question ?? '';
-                        } elseif (is_object($l10n)) {
-                            $questionText = $l10n->question ?? '';
-                        }
-                    }
-                } catch (\Exception $e) {
-                    // Ignore l10n errors - question text is optional for transformation
-                }
-
-                $questions[$question->qid] = [
-                    'qid' => $question->qid,
-                    'title' => $question->title,
-                    'code' => $question->title,
-                    'type' => $question->type,
-                    'question' => $questionText
-                ];
-            }
-
-            $this->debugLog("Retrieved " . count($questions) . " questions for survey {$surveyId}");
-        } catch (\Exception $e) {
-            $this->debugLog("Error getting question info: " . $e->getMessage());
+    /**
+     * A response's answers as SuiteCRM's text fields get them, per question id: 'raw' (the stored code, or the ticked
+     * options' codes for a multiple choice), 'lines' (the readable parts), 'inline' (the parts read as one line,
+     * joined by ", "), 'question' (the question's text) and 'order' (its place in the survey). The transformer gives
+     * a text field the readable parts and any other field the code.
+     *
+     * LimeSurvey's own texts (an option, a row, Yes and No, a ranking's label) come in the response's language,
+     * without their HTML. What the respondent typed is kept as typed. getExtendedAnswer()'s "text [code]" form is never
+     * used: a list's option comes from the answer table, and the fixed words from LimeSurvey's translations.
+     *
+     * @param int $surveyId
+     * @param int $responseId
+     * @return array
+     */
+    protected function readableAnswers($surveyId, $responseId): array
+    {
+        $survey = Survey::model()->findByPk($surveyId);
+        $row = $this->pluginManager->getAPI()->getResponse($surveyId, $responseId, false);
+        if ($survey === null || $row === null) {
+            return [];
         }
-
-        return $questions;
+        return $this->answersOfRow((int) $surveyId, $survey, $row->attributes);
     }
 
     /**
@@ -1164,10 +1115,11 @@ HTML;
         $syncInfo = '';
         if (!empty($syncStats['total'])) {
             $syncInfo = sprintf(
-                "Total syncs: %d (Success: %d, Failed: %d). Last sync: %s",
+                "Total syncs: %d (Success: %d, Failed: %d, Not made: %d). Last sync: %s",
                 $syncStats['total'],
                 $syncStats['success'] ?? 0,
                 $syncStats['failed'] ?? 0,
+                $syncStats['partial'] ?? 0,
                 $syncStats['last_sync'] ?? 'Never'
             );
         }
@@ -1252,224 +1204,6 @@ HTML;
     }
 
     /**
-     * Initialize OAuth2 client in SuiteCRM database (LAZY INITIALIZATION)
-     *
-     * This method is called lazily when:
-     * 1. User first enables integration for a survey
-     * 2. User clicks "Test Connection" in the admin UI
-     * 3. User clicks "Initialize OAuth2" button in the status panel
-     *
-     * @return array Result with 'success', 'message', and optionally 'error' keys
-     */
-    protected function initializeOAuth2Client(): array
-    {
-        $this->debugLog("initializeOAuth2Client() called - attempting lazy OAuth2 setup");
-
-        try {
-            // First, check if OAuth2 is already initialized
-            $existingClientId = $this->get('oauth_client_id');
-            if (!empty($existingClientId) && $this->get('oauth_initialized') === '1') {
-                // The settings say a client was made. SuiteCRM may no longer have it: an admin deleted it there, or
-                // a restore brought back a database from before it was made. Then every sign-in fails, and this
-                // method is the way back ("Initialize OAuth2" on the settings page), so it makes a new client.
-                // When SuiteCRM's database can't be asked, the settings are believed.
-                if (!$this->oauth2ClientIsGone($existingClientId)) {
-                    $this->debugLog("OAuth2 already initialized with client ID: {$existingClientId}");
-                    return [
-                        'success' => true,
-                        'message' => 'OAuth2 client already initialized',
-                        'client_id' => $existingClientId
-                    ];
-                }
-                $this->debugLog("OAuth2 client {$existingClientId} is no longer in SuiteCRM: making a new one");
-            }
-
-            // Generate new credentials
-            $clientId = 'limesurvey-' . uniqid();
-            $clientSecret = bin2hex(random_bytes(32));
-            $secretHash = hash('sha256', $clientSecret);
-
-            // Try to connect to SuiteCRM database
-            $pdo = $this->getSuiteCRMDatabaseConnection();
-
-            // Check if oauth2clients table exists (SuiteCRM may not be fully initialized)
-            try {
-                $stmt = $pdo->query("SHOW TABLES LIKE 'oauth2clients'");
-                if ($stmt->rowCount() === 0) {
-                    $error = "SuiteCRM database not fully initialized - oauth2clients table does not exist";
-                    $this->debugLog($error);
-                    $this->set('oauth_init_error', $error);
-                    return [
-                        'success' => false,
-                        'message' => 'SuiteCRM not ready',
-                        'error' => $error,
-                        'retry_suggested' => true
-                    ];
-                }
-            } catch (Exception $e) {
-                $error = "Cannot check SuiteCRM database: " . $e->getMessage();
-                $this->debugLog($error);
-                $this->set('oauth_init_error', $error);
-                return [
-                    'success' => false,
-                    'message' => 'Cannot access SuiteCRM database',
-                    'error' => $error,
-                    'retry_suggested' => true
-                ];
-            }
-
-            // Check if client already exists in SuiteCRM. Only the client whose secret this plugin holds is of
-            // use: a deleted one, or one with this name that the plugin has no secret for, can't sign in.
-            $stmt = $pdo->prepare("SELECT id, secret FROM oauth2clients WHERE name = ? AND deleted = 0 AND id = ?");
-            $stmt->execute(['LimeSurvey Integration', (string) $existingClientId]);
-            $existing = !empty($this->get('oauth_client_secret')) ? $stmt->fetch() : false;
-
-            if ($existing) {
-                // Client exists - retrieve and use existing credentials
-                $this->debugLog("OAuth2 client already exists in SuiteCRM: " . $existing['id']);
-                $this->set('oauth_client_id', $existing['id']);
-                // Note: We can't retrieve the original secret since only hash is stored
-                // User may need to recreate if secret was lost
-                $this->set('oauth_initialized', '1');
-                $this->set('oauth_init_error', '');
-
-                return [
-                    'success' => true,
-                    'message' => 'Using existing OAuth2 client from SuiteCRM',
-                    'client_id' => $existing['id'],
-                    'note' => 'Client secret may need to be regenerated if lost'
-                ];
-            }
-
-            // Insert new OAuth2 client
-            $now = date('Y-m-d H:i:s');
-            $stmt = $pdo->prepare("
-                INSERT INTO oauth2clients (
-                    id, name, date_entered, date_modified,
-                    created_by, deleted, secret, is_confidential,
-                    allowed_grant_type, duration_value, duration_amount, duration_unit
-                ) VALUES (
-                    ?, ?, ?, ?,
-                    '1', 0, ?, 1,
-                    'password', 3600, 1, 'hour'
-                )
-            ");
-
-            $stmt->execute([
-                $clientId,
-                'LimeSurvey Integration',
-                $now,
-                $now,
-                $secretHash
-            ]);
-
-            // Store credentials in plugin settings
-            $this->set('oauth_client_id', $clientId);
-            $this->set('oauth_client_secret', $clientSecret);
-            $this->set('oauth_initialized', '1');
-            $this->set('oauth_init_error', '');
-
-            $this->log("OAuth2 client created successfully: {$clientId}", 'info');
-            $this->debugLog("OAuth2 client created successfully: {$clientId}");
-
-            return [
-                'success' => true,
-                'message' => 'OAuth2 client created successfully',
-                'client_id' => $clientId
-            ];
-
-        } catch (Exception $e) {
-            $error = $e->getMessage();
-            $this->log("Error initializing OAuth2 client: " . $error, 'error');
-            $this->debugLog("OAuth2 initialization failed: " . $error);
-            $this->set('oauth_init_error', $error);
-
-            return [
-                'success' => false,
-                'message' => 'OAuth2 initialization failed',
-                'error' => $error,
-                'retry_suggested' => true
-            ];
-        }
-    }
-
-    /**
-     * Whether SuiteCRM no longer has the OAuth2 client with this id (deleted there, or never restored). False when
-     * the client is there, and false when SuiteCRM's database can't be asked: then nothing is known.
-     *
-     * @param string $clientId The client id kept in the plugin's settings
-     * @return bool
-     */
-    protected function oauth2ClientIsGone(string $clientId): bool
-    {
-        try {
-            $pdo = $this->getSuiteCRMDatabaseConnection();
-            $stmt = $pdo->prepare("SELECT COUNT(*) AS n FROM oauth2clients WHERE id = ? AND deleted = 0");
-            $stmt->execute([$clientId]);
-            $row = $stmt->fetch();
-            return (int) ($row['n'] ?? 1) === 0;
-        } catch (\Throwable $e) {
-            return false;
-        }
-    }
-
-    /**
-     * Ensure OAuth2 is initialized before any SuiteCRM operation
-     * This is the main entry point for lazy initialization.
-     *
-     * @return array Status with 'ready' boolean and details
-     */
-    protected function ensureOAuth2Initialized(): array
-    {
-        // Check if already initialized
-        if ($this->get('oauth_initialized') === '1' && !empty($this->get('oauth_client_id'))) {
-            return [
-                'ready' => true,
-                'message' => 'OAuth2 is initialized'
-            ];
-        }
-
-        // Attempt lazy initialization
-        $result = $this->initializeOAuth2Client();
-
-        return [
-            'ready' => $result['success'],
-            'message' => $result['message'],
-            'error' => $result['error'] ?? null,
-            'initialization_result' => $result
-        ];
-    }
-
-    /**
-     * Get SuiteCRM database connection
-     */
-    protected function getSuiteCRMDatabaseConnection()
-    {
-        $host = $this->get('suitecrm_db_host');
-        $port = $this->get('suitecrm_db_port', null, null, '3306');
-        $dbname = $this->get('suitecrm_db_name');
-        $user = $this->get('suitecrm_db_user');
-        $password = $this->get('suitecrm_db_password');
-
-        if (empty($host) || empty($dbname) || empty($user)) {
-            throw new Exception("SuiteCRM database configuration is incomplete");
-        }
-
-        $dsn = "mysql:host={$host};port={$port};dbname={$dbname};charset=utf8mb4";
-
-        try {
-            $pdo = new PDO($dsn, $user, $password, [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
-            ]);
-            return $pdo;
-        } catch (PDOException $e) {
-            $this->log("Database connection error: " . $e->getMessage(), 'error');
-            throw $e;
-        }
-    }
-
-    /**
      * Get OAuth2 access token from SuiteCRM. The API client is the one place that asks SuiteCRM for a token: a sync,
      * the connection test and the status check all go through it.
      */
@@ -1479,35 +1213,95 @@ HTML;
     }
 
     /**
-     * The status check's sign-in to SuiteCRM: a token request, made the way a sync makes it (SuiteCRMApiClient), with
-     * a short timeout so that the status page doesn't hang. It is tried only when every earlier check of the status
-     * passed. Before that it would only fail for a reason an earlier row already gives, and with no OAuth2 client
-     * yet it would make one (getApiClient()), which a status check never does. The row names SuiteCRM's HTTP code.
-     * The token, the client secret, the password and SuiteCRM's answer never reach it, or a log.
+     * Check Status's first row: whether the plugin's link is switched on ("Enable SuiteCRM Integration"). With it off,
+     * no survey sends anything. LimeSurvey answers the plugin's addresses only while the plugin itself is active, so
+     * an answer means the plugin is on.
+     *
+     * @return array The row: 'status' (ok or error) and 'message'
+     */
+    protected function checkPluginOn(): array
+    {
+        $enabled = $this->get('enabled', null, null, '0');
+        if ($enabled === '1' || $enabled === 1) {
+            return ['status' => 'ok', 'message' => 'The plugin is on, and its link to SuiteCRM is enabled.'];
+        }
+        return [
+            'status' => 'error',
+            'message' => "The plugin's link to SuiteCRM is disabled, so no survey sends anything. Set Enable SuiteCRM Integration below to Enabled and save."
+        ];
+    }
+
+    /**
+     * Check Status's second row: whether SuiteCRM's address answers. A redirect is not followed: the check is whether
+     * this address answers, and the plugin never follows one with the client's secret either. A 301 or 302 still
+     * counts as an answer.
+     *
+     * @return array The row: 'status' (ok, warning or error) and 'message'
+     */
+    protected function checkSuiteCRMUrl(): array
+    {
+        $suitecrmUrl = (string) $this->get('suitecrm_url');
+        if ($suitecrmUrl === '') {
+            return ['status' => 'error', 'message' => "SuiteCRM's address is not set. Enter it in SuiteCRM URL below and save."];
+        }
+        try {
+            $ch = curl_init(rtrim($suitecrmUrl, '/') . '/');
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_TIMEOUT => self::SIGN_IN_CHECK_TIMEOUT,
+                CURLOPT_FOLLOWLOCATION => false,
+                CURLOPT_NOBODY => true  // HEAD request
+            ]);
+            curl_exec($ch);
+            $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $error = curl_error($ch);
+            curl_close($ch);
+        } catch (\Throwable $e) {
+            return ['status' => 'error', 'message' => "SuiteCRM's address could not be tried (" . get_class($e) . "). Check SuiteCRM URL below."];
+        }
+
+        if ($error) {
+            return [
+                'status' => 'error',
+                'message' => "SuiteCRM's address does not answer ({$error}). Check SuiteCRM URL below, and that SuiteCRM is running."
+            ];
+        }
+        if ($httpCode >= 200 && $httpCode < 400) {
+            return ['status' => 'ok', 'message' => "SuiteCRM's address answers (HTTP {$httpCode})."];
+        }
+        return [
+            'status' => 'warning',
+            'message' => "SuiteCRM's address answers with HTTP {$httpCode}. Check SuiteCRM URL below, then check again in a few minutes."
+        ];
+    }
+
+    /**
+     * Check Status's third row: the sign-in with the link's client, a token request made the way a sync makes it
+     * (SuiteCRMApiClient), with a short timeout so that the status page doesn't hang. It is tried only when SuiteCRM's
+     * address answered and the link's client ID and secret are set: before that it would only fail for a reason an
+     * earlier row already gives. The row names SuiteCRM's HTTP code and what to do. The token, the client secret and
+     * SuiteCRM's answer never reach it, or a log, and the token is signed out at the request's end.
      *
      * @param array $status The rows of the status check so far
      * @return array The sign-in's row: 'status' (ok, error or skipped) and 'message'
      */
     protected function checkSignIn(array $status): array
     {
-        if (($status['oauth2_client']['status'] ?? '') === 'pending') {
+        if (($status['suitecrm_http']['status'] ?? '') !== 'ok') {
             return [
                 'status' => 'skipped',
-                'message' => 'Not tried: LimeSurvey has no OAuth2 client yet. The plugin makes one the first time it talks to SuiteCRM, or click "Initialize OAuth2".'
+                'message' => 'Not tried, because a check above did not pass.'
             ];
         }
-        foreach (['suitecrm_http', 'suitecrm_database', 'oauth2_table', 'oauth2_client'] as $check) {
-            if (($status[$check]['status'] ?? '') !== 'ok') {
-                return [
-                    'status' => 'skipped',
-                    'message' => 'Not tried, because a check above did not pass.'
-                ];
-            }
+        if (!$this->linkClientIsSet()) {
+            return [
+                'status' => 'error',
+                'message' => "The link's client ID or secret is not set, so every sync fails. Enter both below and save. In a Customer Kit, ask Clouve support to restart LimeSurvey: its start sets both."
+            ];
         }
 
         $timeout = self::SIGN_IN_CHECK_TIMEOUT;
         try {
-            // The OAuth2 client is there (the row above says ok), so getApiClient() makes no new one.
             $result = $this->getApiClient()->trySignIn($timeout);
         } catch (\Throwable $e) {
             return ['status' => 'error', 'message' => 'The sign-in to SuiteCRM could not be tried.'];
@@ -1524,15 +1318,28 @@ HTML;
         } elseif ($code >= 300 && $code < 400) {
             $message = "SuiteCRM answered the sign-in with a redirect (HTTP {$code}), which the plugin does not follow. Set SuiteCRM's own address in the settings below.";
         } elseif ($code === 400 || $code === 401) {
-            // A client secret that SuiteCRM doesn't take gets 401.
-            $message = "SuiteCRM refused the sign-in (HTTP {$code}), so every sync fails. Check the SuiteCRM admin name and password in the settings below. "
-                . 'If they are right, delete the OAuth2 client "LimeSurvey Integration" in SuiteCRM, then click "Initialize OAuth2" to make a new one.';
+            // SuiteCRM answers a secret that isn't the client's, or a grant type that isn't, with league/oauth2-server's
+            // invalid_client: 401.
+            $message = "SuiteCRM refused the link's client ID or secret (HTTP {$code}), so every sync fails. Enter the ID and secret of the client SuiteCRM keeps for this link below and save. "
+                . 'In a Customer Kit, ask Clouve support to restart SuiteCRM and then LimeSurvey: their starts set the client and its secret again.';
+        } elseif ($result['client_missing']) {
+            $message = "SuiteCRM doesn't have the link's client (HTTP {$code}), so every sync fails. Enter the ID and secret of a client that SuiteCRM has below and save. "
+                . 'In a Customer Kit, ask Clouve support to restart SuiteCRM and then LimeSurvey: their starts set the client and its secret again.';
+        } elseif ($code === 500 && $result['not_authorized'] && (string) $this->get('oauth_cc_client_id') !== SuiteCRMApiClient::LINK_CLIENT_ID) {
+            // A client SuiteCRM's admin made by hand (a LimeSurvey linked to a SuiteCRM outside a Customer Kit): no
+            // start of SuiteCRM looks after its user, so that admin makes the user active again.
+            $message = "SuiteCRM says the user of the link's client is off (HTTP 500), so every sync fails. SuiteCRM's admin makes that user active again: "
+                . 'in SuiteCRM, Admin, then User Management. Then press Check Status again.';
+        } elseif ($code === 500 && $result['not_authorized']) {
+            // SuiteCRM 8.10 refuses a token for a client whose user is not active, or is gone, with "Not Authorized"
+            // (Api/V8/OAuth2/Repository/AccessTokenRepository.php), and so with 500. SuiteCRM's start turns the link's
+            // user off when it could not set the link up (link-setup.php), so the row never says to turn it on by
+            // hand: that would give the link a live user without the hooks that hold it to creating records.
+            $message = "SuiteCRM says the link's user is off (HTTP 500), so every sync fails. SuiteCRM's start turns that user off when it could not set the link up, "
+                . 'and turns it on again once a start sets the link up. Ask Clouve support to restart SuiteCRM, then press Check Status again. If the user stays off, '
+                . 'support finds the reason in SuiteCRM\'s log, in the line that starts with "[suitecrm] WARNING: the Customer Kit\'s link was not set up:".';
         } elseif ($code === 500) {
-            // SuiteCRM 8.10 answers a wrong admin name or password, or an admin account that is not active, with an
-            // exception of its own (Api/V8/OAuth2/Repository/UserRepository.php), and so with 500.
-            $message = "SuiteCRM's sign-in failed (HTTP 500), so every sync fails. SuiteCRM answers 500 when the admin name or password is wrong "
-                . 'or the admin account is not active, and on an error of its own. Check the SuiteCRM admin name and password in the settings below, '
-                . 'and that the account is active in SuiteCRM.';
+            $message = "SuiteCRM's sign-in failed with an error of its own (HTTP 500), so syncs fail now. Check again in a few minutes. If it stays like this, look at SuiteCRM's log.";
         } elseif ($code === 503) {
             $message = 'SuiteCRM is not taking sign-ins (HTTP 503), so syncs fail now. It answers 503 while it installs or upgrades. Check again in a few minutes.';
         } elseif ($code === 200) {
@@ -1542,6 +1349,83 @@ HTML;
         }
 
         return ['status' => 'error', 'message' => $message];
+    }
+
+    /**
+     * Check Status's fourth row: whether SuiteCRM gives the field lists of Leads and Cases to the link, each read
+     * fresh, with the sign-in's timeout per request. The editor's field lists and every sync's check of a mapping
+     * need them. Tried only when the sign-in worked.
+     *
+     * @param array $status The rows of the status check so far
+     * @return array The row: 'status' (ok, error or skipped) and 'message'
+     */
+    protected function checkFieldLists(array $status): array
+    {
+        if (($status['suitecrm_signin']['status'] ?? '') !== 'ok') {
+            return [
+                'status' => 'skipped',
+                'message' => 'Not tried, because a check above did not pass.'
+            ];
+        }
+
+        $timeout = self::SIGN_IN_CHECK_TIMEOUT;
+        $counts = [];
+        $failed = [];
+        foreach (self::SUPPORTED_MODULES as $module) {
+            try {
+                $result = $this->getApiClient()->tryModuleFields($module, $timeout);
+            } catch (\Throwable $e) {
+                $result = ['read' => false, 'http_code' => 0, 'timed_out' => false, 'fields' => 0];
+            }
+            if ($result['read']) {
+                $counts[] = "{$module} ({$result['fields']} fields)";
+            } elseif ($result['timed_out']) {
+                $failed[] = "{$module} (no answer within {$timeout} seconds)";
+            } else {
+                $failed[] = "{$module} (HTTP {$result['http_code']})";
+            }
+        }
+
+        if ($failed === []) {
+            return ['status' => 'ok', 'message' => 'SuiteCRM gave the field lists of ' . implode(' and ', $counts) . '.'];
+        }
+        return [
+            'status' => 'error',
+            'message' => 'SuiteCRM did not give these field lists: ' . implode(', ', $failed) . ". Mappings to them can't be checked, "
+                . "and their records may fail. Check again in a few minutes. If it stays like this, look at SuiteCRM's log."
+        ];
+    }
+
+    /**
+     * Check Status's last row (D503-151): the encrypted questions that have a mapping, which a sync skips. It never
+     * changes whether the link is ready.
+     *
+     * @return array The row: 'status' (ok or warning), 'message' and 'question_ids'
+     */
+    protected function checkEncryptedQuestions(): array
+    {
+        try {
+            $questions = $this->encryptedMappedQuestions();
+        } catch (\Throwable $e) {
+            return [
+                'status' => 'warning',
+                'message' => 'The encrypted questions could not be listed (' . get_class($e) . ').',
+                'question_ids' => []
+            ];
+        }
+        if ($questions === []) {
+            return ['status' => 'ok', 'message' => 'No mapped question is encrypted.', 'question_ids' => []];
+        }
+        $named = [];
+        foreach ($questions as $questionId => [$code, $surveyId]) {
+            $named[] = "{$questionId} ({$code}, survey {$surveyId})";
+        }
+        return [
+            'status' => 'warning',
+            'message' => 'These questions are encrypted, so their mapped answers are not sent: ' . implode(', ', $named)
+                . '. Their answers stay in LimeSurvey. Remove these mappings in the question editor.',
+            'question_ids' => array_keys($questions)
+        ];
     }
 
     /**
@@ -1708,6 +1592,9 @@ HTML;
             return;
         }
 
+        // The copy follows once LimeSurvey has committed the save, from what it committed.
+        $this->noteMappingsCopy((int) $model->qid);
+
         $value = (string) $model->value;
         if ($value === '' || $value === '[]') {
             return;
@@ -1723,6 +1610,197 @@ HTML;
         $questionId = (int) $model->qid;
         $question = Question::model()->findByPk($questionId);
         $this->logRefusedMappings(array_fill(0, $refused, $questionId), $question ? $question->sid : 0);
+    }
+
+    /**
+     * Notes a question whose mappings this request saves, and attaches copyNotedMappings() to the request's end once.
+     */
+    private function noteMappingsCopy(int $questionId): void
+    {
+        if ($questionId <= 0) {
+            return;
+        }
+        $this->copyQuestionIds[$questionId] = true;
+        if (!$this->copyHandlerAttached) {
+            $this->copyHandlerAttached = true;
+            Yii::app()->attachEventHandler('onEndRequest', [$this, 'copyNotedMappings']);
+        }
+    }
+
+    /**
+     * At the request's end: the plugin's table of mappings follows each noted question's committed attribute. A
+     * question save ends through Yii::app()->end() or a redirect, which raise onEndRequest once, after LimeSurvey's
+     * commit. With a transaction still open (a save that never committed) nothing is written, so the copy keeps
+     * matching what is committed. A named lock keeps two requests from writing the table at once. A request that waits
+     * 10 seconds for it writes nothing, sets the flag mappings_copy_stale and logs it; the next request that gets the
+     * lock, or Check Status, then rebuilds the whole table (reconcileMappingsCopy()). A failure is logged by its class
+     * and never reaches the editor.
+     *
+     * @param mixed $event Yii's event (unused)
+     */
+    public function copyNotedMappings($event = null): void
+    {
+        $questionIds = array_keys($this->copyQuestionIds);
+        $this->copyQuestionIds = [];
+        if (empty($questionIds)) {
+            return;
+        }
+        try {
+            $db = Yii::app()->db;
+            if ($db->getCurrentTransaction() !== null) {
+                $this->debugLog("A question save ended inside a transaction, so the table of mappings was left as it is");
+                return;
+            }
+            $locked = (int) $db->createCommand('SELECT GET_LOCK(:name, 10)')->queryScalar([':name' => self::COPY_LOCK]);
+            if ($locked !== 1) {
+                $this->markMappingsCopyStale();
+                $this->log("The plugin's table of mappings is out of date after a question save: another request held its lock for 10 seconds. The next question save or Check Status brings it up to date.", 'error');
+                return;
+            }
+            try {
+                if ($this->mappingsCopyIsStale()) {
+                    // The rebuild reads every question, the noted ones too.
+                    $this->reconcileMappingsCopy();
+                    return;
+                }
+                $read = $db->createCommand(
+                    "SELECT q.sid, qa.value FROM {{questions}} q
+                     LEFT JOIN {{question_attributes}} qa ON qa.qid = q.qid AND qa.attribute = 'suitecrm_mappings_json'
+                     WHERE q.qid = :qid
+                     ORDER BY qa.qaid DESC"
+                );
+                foreach ($questionIds as $questionId) {
+                    $row = $read->queryRow(true, [':qid' => $questionId]);
+                    if ($row === false) {
+                        // The question is gone: so are its rows.
+                        $this->getDbSchema()->deleteMapping($questionId);
+                        continue;
+                    }
+                    $this->storeQuestionMappings((int) $row['sid'], $questionId, (string) ($row['value'] ?? ''));
+                }
+            } finally {
+                $db->createCommand('SELECT RELEASE_LOCK(:name)')->queryScalar([':name' => self::COPY_LOCK]);
+            }
+        } catch (\Throwable $e) {
+            // The flag makes the next save or Check Status rebuild the table, as after a lock timeout. The line says
+            // so only when the flag was stored.
+            $line = "The plugin's table of mappings was not updated after a question save (" . get_class($e) . ")";
+            try {
+                $this->markMappingsCopyStale();
+                $line .= ". The next question save or Check Status brings it up to date.";
+            } catch (\Throwable $flagError) {
+                // The database refused the flag too.
+            }
+            $this->log($line, 'error');
+        }
+    }
+
+    /**
+     * The flag that a question save found the table of mappings' lock held for 10 seconds and wrote nothing. It is a
+     * row of the plugin's settings, written here with SQL of its own: LimeSurvey's set() looks the row up and then
+     * inserts it, so two requests that set it at once could make two rows, and get() would then read an array. Every
+     * write here sets all its rows, and a read counts any row that isn't 0, so a second row changes nothing.
+     */
+    private function markMappingsCopyStale(): void
+    {
+        $db = Yii::app()->db;
+        $where = 'plugin_id = :plugin AND model IS NULL AND model_id IS NULL AND `key` = :key';
+        $params = [':plugin' => $this->getId(), ':key' => self::COPY_STALE];
+        $rows = (int) $db->createCommand("SELECT COUNT(*) FROM {{plugin_settings}} WHERE $where")->queryScalar($params);
+        if ($rows > 0) {
+            $db->createCommand("UPDATE {{plugin_settings}} SET value = '1' WHERE $where")->execute($params);
+            return;
+        }
+        $db->createCommand()->insert('{{plugin_settings}}', [
+            'plugin_id' => $this->getId(),
+            'model' => null,
+            'model_id' => null,
+            'key' => self::COPY_STALE,
+            'value' => '1',
+        ]);
+    }
+
+    private function mappingsCopyIsStale(): bool
+    {
+        return (int) Yii::app()->db->createCommand(
+            "SELECT COUNT(*) FROM {{plugin_settings}} WHERE plugin_id = :plugin AND model IS NULL AND model_id IS NULL
+             AND `key` = :key AND value <> '0'"
+        )->queryScalar([':plugin' => $this->getId(), ':key' => self::COPY_STALE]) > 0;
+    }
+
+    /**
+     * Rebuilds the whole table of mappings from every question's committed attribute suitecrm_mappings_json, and
+     * removes the rows of questions that have none any more. The caller holds the table's lock. The flag is cleared
+     * first, so a request that times out during the rebuild sets it again and the next holder rebuilds once more: a
+     * save committed after this read is never left out of the table for good.
+     *
+     * @throws Exception When the table can't be written
+     */
+    protected function reconcileMappingsCopy(): void
+    {
+        $db = Yii::app()->db;
+        $db->createCommand(
+            "UPDATE {{plugin_settings}} SET value = '0' WHERE plugin_id = :plugin AND model IS NULL AND model_id IS NULL
+             AND `key` = :key"
+        )->execute([':plugin' => $this->getId(), ':key' => self::COPY_STALE]);
+
+        // From here a failure puts the flag back, so the next save or Check Status tries again.
+        try {
+            $rows = $db->createCommand(
+                "SELECT q.qid, q.sid, qa.value FROM {{questions}} q
+                 JOIN {{question_attributes}} qa ON qa.qid = q.qid AND qa.attribute = 'suitecrm_mappings_json'
+                 WHERE q.parent_qid = 0
+                 ORDER BY q.qid, qa.qaid DESC"
+            )->queryAll();
+            $seen = [];
+            foreach ($rows as $row) {
+                $questionId = (int) $row['qid'];
+                if (isset($seen[$questionId])) {
+                    // The newest attribute row is the one copyNotedMappings() reads too.
+                    continue;
+                }
+                $seen[$questionId] = true;
+                $this->storeQuestionMappings((int) $row['sid'], $questionId, (string) ($row['value'] ?? ''));
+            }
+            $schema = $this->getDbSchema();
+            $table = $schema->getTableName('survey_crm_mappings');
+            foreach ($db->createCommand("SELECT DISTINCT question_id FROM $table")->queryColumn() as $questionId) {
+                if (!isset($seen[(int) $questionId])) {
+                    $schema->deleteMapping((int) $questionId);
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->markMappingsCopyStale();
+            throw $e;
+        }
+        $this->log("The plugin's table of mappings was out of date and has been rebuilt from the questions' mappings.", 'error');
+    }
+
+    /**
+     * Check Status's part: when the flag says a question save left the table out of date, it takes the lock (waiting
+     * up to 10 seconds, as a save does) and rebuilds the table. Without the lock it leaves the flag for the next try.
+     * A failure is logged by its class and never changes what Check Status answers.
+     */
+    protected function reconcileMappingsCopyIfStale(): void
+    {
+        try {
+            $db = Yii::app()->db;
+            if ($db->getCurrentTransaction() !== null || !$this->mappingsCopyIsStale()) {
+                return;
+            }
+            if ((int) $db->createCommand('SELECT GET_LOCK(:name, 10)')->queryScalar([':name' => self::COPY_LOCK]) !== 1) {
+                return;
+            }
+            try {
+                if ($this->mappingsCopyIsStale()) {
+                    $this->reconcileMappingsCopy();
+                }
+            } finally {
+                $db->createCommand('SELECT RELEASE_LOCK(:name)')->queryScalar([':name' => self::COPY_LOCK]);
+            }
+        } catch (\Throwable $e) {
+            $this->log("The plugin's table of mappings could not be rebuilt (" . get_class($e) . ")", 'error');
+        }
     }
 
     /**
@@ -1828,7 +1906,7 @@ HTML;
         }
 
         // Verify who is asking. Without this, anyone on the internet could read a survey's sync log (which holds
-        // answers), see SuiteCRM's host names or start the OAuth2 setup.
+        // answers), see SuiteCRM's host names or make the plugin sign in to SuiteCRM.
         $denied = $this->denyDirectRequest($function);
         if ($denied !== null) {
             $this->sendJsonResponse(['error' => $denied[1]], $denied[0]);
@@ -1858,13 +1936,12 @@ HTML;
      * Every endpoint needs a signed-in LimeSurvey admin user. On top of that:
      * - the sync log of a survey needs the right to read that survey's settings and its responses (the log holds
      *   what was sent to SuiteCRM, which is answers);
-     * - reading a question's mappings needs the right to read its survey's settings, and saving them the right to
-     *   change that survey's content, which is the right LimeSurvey asks for when a question is saved. The question
-     *   has to belong to the survey that was named;
+     * - reading a question's mappings needs the right to read its survey's settings. No endpoint saves them: LimeSurvey's
+     *   own question save does;
      * - the lists the question editor loads (modules, fields, transformation rules) need either the global settings
      *   right or the right to read the settings or the content of the survey named in surveyId;
-     * - everything about the connection (status, test, cache, OAuth2 setup) needs the global right to update
-     *   settings, as the settings page does. A superadmin has every right.
+     * - everything about the connection (status, test, cache) needs the global right to update settings, as the
+     *   settings page does. A superadmin has every right.
      *
      * @param string $function The endpoint's method name
      * @return array|null null when the caller may go on, or [HTTP status, message]
@@ -1889,18 +1966,8 @@ HTML;
                     ? null : $forbidden;
 
             case 'actionGetMappings':
-            case 'actionSaveMappings':
                 $question = Question::model()->findByPk((int) $request->getParam('questionId', 0));
-                if ($question === null) {
-                    return $forbidden;
-                }
-                $questionSurveyId = (int) $question->sid;
-                if ($function === 'actionGetMappings') {
-                    return $mayReadSurvey($questionSurveyId) ? null : $forbidden;
-                }
-                return ($surveyId === $questionSurveyId
-                    && $permission->hasSurveyPermission($questionSurveyId, 'surveycontent', 'update'))
-                    ? null : $forbidden;
+                return $question !== null && $mayReadSurvey((int) $question->sid) ? null : $forbidden;
 
             case 'actionGetModules':
             case 'actionGetFields':
@@ -1914,8 +1981,7 @@ HTML;
                     ? null : $forbidden;
 
             default:
-                // actionCheckStatus, actionTestConnection, actionRefreshCache, actionInitializeOAuth2 and anything
-                // added later
+                // actionCheckStatus, actionTestConnection, actionRefreshCache and anything added later
                 return $permission->hasGlobalPermission('settings', 'update') ? null : $forbidden;
         }
     }
@@ -2068,52 +2134,6 @@ HTML;
     }
 
     /**
-     * AJAX: Save field mappings for a question (supports one-to-many)
-     */
-    public function actionSaveMappings()
-    {
-        $request = Yii::app()->request;
-        $surveyId = (int)$request->getParam('surveyId', 0);
-        $questionId = (int)$request->getParam('questionId', 0);
-        $mappingsJson = $request->getParam('mappings', '[]');
-
-        if ($surveyId <= 0 || $questionId <= 0) {
-            $this->sendJsonResponse(['error' => 'Invalid survey or question ID'], 400);
-            return;
-        }
-
-        try {
-            $mappings = is_string($mappingsJson) ? json_decode($mappingsJson, true) : null;
-            if (!is_array($mappings)) {
-                $this->sendJsonResponse(['error' => 'Invalid JSON in mappings'], 400);
-                return;
-            }
-
-            // Nothing is saved when one mapping of the list is refused.
-            [, $refused] = $this->checkMappings($mappings);
-            if ($refused > 0) {
-                $this->logRefusedMappings(array_fill(0, $refused, $questionId), $surveyId);
-                $this->sendJsonResponse([
-                    'error' => 'A mapping names a SuiteCRM module or field that the plugin does not write to. It writes only to '
-                        . implode(' and ', self::SUPPORTED_MODULES) . ', and only to fields that SuiteCRM lists for them.'
-                ], 400);
-                return;
-            }
-
-            $schema = $this->getDbSchema();
-            $result = $schema->saveMappings($surveyId, $questionId, $mappings);
-
-            $this->sendJsonResponse([
-                'success' => $result,
-                'questionId' => $questionId,
-                'mappingsCount' => count($mappings)
-            ]);
-        } catch (Exception $e) {
-            $this->sendJsonResponse(['error' => $e->getMessage()], 500);
-        }
-    }
-
-    /**
      * AJAX: Get field mappings for a question (supports one-to-many)
      */
     public function actionGetMappings()
@@ -2158,157 +2178,46 @@ HTML;
     }
 
     /**
-     * AJAX: Check SuiteCRM connectivity and OAuth2 status
-     *
-     * This endpoint provides a comprehensive status check including:
-     * - SuiteCRM HTTP endpoint availability
-     * - SuiteCRM database connectivity
-     * - oauth2clients table existence (indicates SuiteCRM is fully initialized)
-     * - OAuth2 client status in LimeSurvey
-     * - the sign-in to SuiteCRM's API with that client and the admin's name and password (checkSignIn())
+     * AJAX: Check Status, the link's rows (design-kit section 3):
+     * - plugin_on: the plugin's link is enabled (checkPluginOn());
+     * - suitecrm_http: SuiteCRM's address answers (checkSuiteCRMUrl());
+     * - suitecrm_signin: the sign-in with the link's client works (checkSignIn());
+     * - field_lists: SuiteCRM gives Leads' and Cases' field lists (checkFieldLists());
+     * - encrypted_questions: the mapped questions that are encrypted, which a sync skips (checkEncryptedQuestions()).
+     * The overall answer is "ready" when the first four are ok. Each request to SuiteCRM may take 10 seconds, a row is
+     * skipped when one it needs did not pass, and the tokens it gets are signed out at the request's end. No token,
+     * secret or password is in the answer. It also brings the plugin's table of mappings up to date when a question
+     * save left it out of date.
      */
     public function actionCheckStatus()
     {
+        $this->reconcileMappingsCopyIfStale();
+        $this->sendJsonResponse($this->linkStatus());
+    }
+
+    /**
+     * Check Status's rows and its overall answer, as actionCheckStatus() sends them: timestamp, plugin_on,
+     * suitecrm_http, suitecrm_signin, field_lists, encrypted_questions (with question_ids) and overall (ready, error or
+     * pending). The AI Assistant's limesurvey skill (crm-link.sh status) reads them through this method. The tokens the
+     * checks get stay with this plugin's API client: the caller ends with signOutOfSuiteCRM(), which a web request's
+     * end runs by itself. No token, secret or password is in the answer.
+     *
+     * @return array The status
+     */
+    public function linkStatus(): array
+    {
         $status = [
             'timestamp' => date('Y-m-d H:i:s'),
-            'suitecrm_http' => ['status' => 'unknown', 'message' => ''],
-            'suitecrm_database' => ['status' => 'unknown', 'message' => ''],
-            'oauth2_table' => ['status' => 'unknown', 'message' => ''],
-            'oauth2_client' => ['status' => 'unknown', 'message' => ''],
-            'suitecrm_signin' => ['status' => 'unknown', 'message' => ''],
-            'overall' => 'unknown'
+            'plugin_on' => $this->checkPluginOn(),
+            'suitecrm_http' => $this->checkSuiteCRMUrl(),
         ];
-
-        $suitecrmUrl = $this->get('suitecrm_url');
-
-        // Check 1: SuiteCRM HTTP endpoint
-        if (!empty($suitecrmUrl)) {
-            try {
-                // A redirect is not followed: the check is whether this address answers, and the plugin never
-                // follows one with the password either. A 301 or 302 still counts as reachable.
-                $ch = curl_init(rtrim($suitecrmUrl, '/') . '/');
-                curl_setopt_array($ch, [
-                    CURLOPT_RETURNTRANSFER => true,
-                    CURLOPT_TIMEOUT => 10,
-                    CURLOPT_FOLLOWLOCATION => false,
-                    CURLOPT_NOBODY => true  // HEAD request
-                ]);
-                curl_exec($ch);
-                $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                $error = curl_error($ch);
-                curl_close($ch);
-
-                if ($error) {
-                    $status['suitecrm_http'] = [
-                        'status' => 'error',
-                        'message' => "Connection failed: {$error}"
-                    ];
-                } elseif ($httpCode >= 200 && $httpCode < 400) {
-                    $status['suitecrm_http'] = [
-                        'status' => 'ok',
-                        'message' => "SuiteCRM is reachable (HTTP {$httpCode})"
-                    ];
-                } else {
-                    $status['suitecrm_http'] = [
-                        'status' => 'warning',
-                        'message' => "SuiteCRM returned HTTP {$httpCode}"
-                    ];
-                }
-            } catch (Exception $e) {
-                $status['suitecrm_http'] = [
-                    'status' => 'error',
-                    'message' => $e->getMessage()
-                ];
-            }
-        } else {
-            $status['suitecrm_http'] = [
-                'status' => 'error',
-                'message' => 'SuiteCRM URL not configured'
-            ];
-        }
-
-        // Check 2: SuiteCRM Database connectivity
-        try {
-            $pdo = $this->getSuiteCRMDatabaseConnection();
-            $status['suitecrm_database'] = [
-                'status' => 'ok',
-                'message' => 'Database connection successful'
-            ];
-
-            // Check 3: oauth2clients table exists
-            try {
-                $stmt = $pdo->query("SHOW TABLES LIKE 'oauth2clients'");
-                if ($stmt->rowCount() > 0) {
-                    $status['oauth2_table'] = [
-                        'status' => 'ok',
-                        'message' => 'oauth2clients table exists - SuiteCRM is fully initialized'
-                    ];
-                } else {
-                    $status['oauth2_table'] = [
-                        'status' => 'warning',
-                        'message' => 'oauth2clients table not found - SuiteCRM may still be initializing'
-                    ];
-                }
-            } catch (Exception $e) {
-                $status['oauth2_table'] = [
-                    'status' => 'error',
-                    'message' => 'Cannot check oauth2clients table: ' . $e->getMessage()
-                ];
-            }
-        } catch (Exception $e) {
-            $status['suitecrm_database'] = [
-                'status' => 'error',
-                'message' => 'Database connection failed: ' . $e->getMessage()
-            ];
-            $status['oauth2_table'] = [
-                'status' => 'unknown',
-                'message' => 'Cannot check - database not accessible'
-            ];
-        }
-
-        // Check 4: OAuth2 client status
-        $oauthInitialized = $this->get('oauth_initialized') === '1';
-        $oauthClientId = $this->get('oauth_client_id');
-        $oauthError = $this->get('oauth_init_error');
-
-        if ($oauthInitialized && !empty($oauthClientId) && $this->oauth2ClientIsGone((string) $oauthClientId)) {
-            // The settings say a client was made, and SuiteCRM no longer has it: an admin deleted it there, or a
-            // restore brought back a database from before it was made. Every sign-in fails then, so "ready" would
-            // be wrong. "Initialize OAuth2" on this page is the way back.
-            $status['oauth2_client'] = [
-                'status' => 'error',
-                'message' => "SuiteCRM no longer has the OAuth2 client that LimeSurvey holds ({$oauthClientId}). "
-                    . 'Click "Initialize OAuth2" to make a new one.',
-                'client_id' => $oauthClientId,
-                'needs_initialize' => true
-            ];
-        } elseif ($oauthInitialized && !empty($oauthClientId)) {
-            $status['oauth2_client'] = [
-                'status' => 'ok',
-                'message' => "OAuth2 client initialized: {$oauthClientId}",
-                'client_id' => $oauthClientId
-            ];
-        } elseif (!empty($oauthError)) {
-            $status['oauth2_client'] = [
-                'status' => 'error',
-                'message' => "OAuth2 initialization failed: {$oauthError}",
-                'last_error' => $oauthError
-            ];
-        } else {
-            $status['oauth2_client'] = [
-                'status' => 'pending',
-                'message' => 'OAuth2 client not yet initialized (will be created on first use)'
-            ];
-        }
-
-        // Check 5: the sign-in to SuiteCRM, as a sync makes it. A changed admin password, or a client secret that no
-        // longer matches, passes every check above and shows only here.
         $status['suitecrm_signin'] = $this->checkSignIn($status);
+        $status['field_lists'] = $this->checkFieldLists($status);
+        $status['encrypted_questions'] = $this->checkEncryptedQuestions();
 
-        // Determine overall status
         $hasErrors = false;
         $allOk = true;
-        foreach (['suitecrm_http', 'suitecrm_database', 'oauth2_table', 'oauth2_client', 'suitecrm_signin'] as $check) {
+        foreach (['plugin_on', 'suitecrm_http', 'suitecrm_signin', 'field_lists'] as $check) {
             if ($status[$check]['status'] === 'error') {
                 $hasErrors = true;
                 $allOk = false;
@@ -2316,44 +2225,9 @@ HTML;
                 $allOk = false;
             }
         }
+        $status['overall'] = $allOk ? 'ready' : ($hasErrors ? 'error' : 'pending');
 
-        if ($allOk) {
-            $status['overall'] = 'ready';
-        } elseif ($hasErrors) {
-            $status['overall'] = 'error';
-        } else {
-            $status['overall'] = 'pending';
-        }
-
-        $this->sendJsonResponse($status);
-    }
-
-    /**
-     * AJAX: Manually initialize OAuth2 client
-     *
-     * This endpoint allows administrators to manually trigger OAuth2 initialization
-     * from the plugin settings page.
-     */
-    public function actionInitializeOAuth2()
-    {
-        $this->debugLog("actionInitializeOAuth2() called - manual OAuth2 initialization");
-
-        $result = $this->initializeOAuth2Client();
-
-        if ($result['success']) {
-            $this->sendJsonResponse([
-                'success' => true,
-                'message' => $result['message'],
-                'client_id' => $result['client_id'] ?? null
-            ]);
-        } else {
-            $this->sendJsonResponse([
-                'success' => false,
-                'message' => $result['message'],
-                'error' => $result['error'] ?? 'Unknown error',
-                'retry_suggested' => $result['retry_suggested'] ?? false
-            ], 500);
-        }
+        return $status;
     }
 
     /**

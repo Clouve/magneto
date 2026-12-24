@@ -34,7 +34,7 @@
 #
 # --image REF uses an image already built (./build.sh ai-studio tags
 # r0.clv.zone/e2eorg/ai-studio). Without it the test builds the image and
-# removes it at the end. Every container it starts is named aistudio-page-t-*.
+# removes it at the end. Every container it starts is named aistudio-page-t-<pid>-*.
 #
 # Usage: bash tests/ai-studio-page.test.sh [--static | --image REF]
 # ============================================================================
@@ -44,7 +44,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP="$REPO_DIR/apps/ai-studio"
-PREFIX="aistudio-page-t-"
+PREFIX="aistudio-page-t-$$-"
 READY_SECONDS=180
 HOST_VALUE="acme-12.example.test"
 
@@ -154,7 +154,7 @@ trap 'exit 143' TERM
 remove_test_containers
 
 if [ -z "$IMAGE" ]; then
-  IMAGE="clouve-test/ai-studio:page-test"
+  IMAGE="clouve-test/ai-studio:page-test-$$"
   if log="$(docker build -t "$IMAGE" "$APP/image" 2>&1)"; then
     BUILT="$IMAGE"
   else

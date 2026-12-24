@@ -111,8 +111,8 @@
 #
 # --image NAME=REF uses an image that is already built (suitecrm,
 # suitecrm-mariadb, suitecrm-old, suitecrm-mariadb-old). Naming cases limits
-# the run. Everything the test makes is named sc-t-up-* (SUITECRM_TEST_PREFIX
-# changes the sc-t- part), runs on a network with no way out and no published
+# the run. Everything the test makes is named sc-t-<pid>-up-* (SUITECRM_TEST_PREFIX
+# changes the sc-t-<pid>- part), runs on a network with no way out and no published
 # port, and is removed at the end unless --keep is given. Every password is
 # made up. Needs Docker and git. About 80 minutes for all cases.
 #
@@ -176,7 +176,7 @@ APP_IMAGE="${SC_IMAGE[suitecrm]}"
 DB_IMAGE="${SC_IMAGE[suitecrm-mariadb]}"
 OLD_APP_IMAGE="${SC_IMAGE[suitecrm-old]}"
 OLD_DB_IMAGE="${SC_IMAGE[suitecrm-mariadb-old]}"
-BUILD="$(docker run --rm --network none --entrypoint cat "$APP_IMAGE" /clouve/suitecrm/BUILD 2>/dev/null)"
+BUILD="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none --entrypoint cat "$APP_IMAGE" /clouve/suitecrm/BUILD 2>/dev/null)"
 
 rand() { od -An -N8 -tx1 /dev/urandom | tr -d ' \n'; }
 DB_PW="db-pw-$(rand)"
@@ -190,7 +190,7 @@ ADMIN_USER="admin@example.test"
 # The 8.9.1 site of an earlier run (SUITECRM_TEST_GOLD), with the made-up passwords it was built with.
 GOLD_DATA="${SC_PREFIX}gold-data"
 GOLD_DBDATA="${SC_PREFIX}gold-dbdata"
-GOLD_KEPT="${SUITECRM_TEST_PREFIX:-sc-t-}gold-kept-"
+GOLD_KEPT="${SUITECRM_TEST_PREFIX:-sc-t-$$-}gold-kept-"
 GOLD_REUSED=false
 # A run with another prefix can start from the same kept site: DIR/volumes names its volumes.
 if [ -n "${SUITECRM_TEST_GOLD:-}" ] && [ -r "$SUITECRM_TEST_GOLD/volumes" ]; then
@@ -220,7 +220,7 @@ db_start() {
   local c="$1" image="${2:-$DB_IMAGE}"
   docker rm -f "$(db_of "$c")" >/dev/null 2>&1
   DB_STARTED=$SECONDS
-  docker run -d --name "$(db_of "$c")" --network "$NET" --memory 1g --memory-swap 1g --cpus 0.5 \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$(db_of "$c")" --network "$NET" --memory 1g --memory-swap 1g --cpus 0.5 \
     -v "$(dbdata_of "$c"):/var/lib/mysql" \
     -e MYSQL_DATABASE=suitecrm -e MYSQL_USER=suitecrm -e "MYSQL_PASSWORD=$DB_PW" -e "MYSQL_ROOT_PASSWORD=$ROOT_PW" \
     "$image" >/dev/null
@@ -231,9 +231,10 @@ db_start() {
 app_start() {
   local c="$1"
   shift
+  stream_check "$(app_of "$c")" "$OLD_APP_IMAGE"
   sc_save_log "$(app_of "$c")"
   docker rm -f "$(app_of "$c")" >/dev/null 2>&1
-  docker run -d --name "$(app_of "$c")" --network "$NET" --memory "${SC_APP_MEMORY:-1g}" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$(app_of "$c")" --network "$NET" --memory "${SC_APP_MEMORY:-1g}" \
     --memory-swap "${SC_APP_MEMORY:-1g}" --cpus 1 -v "$(data_of "$c"):/var/www/html" \
     -e "DATABASE_HOST=$(db_of "$c")" -e DATABASE_PORT=3306 -e DATABASE_NAME=suitecrm -e DATABASE_USER=suitecrm \
     -e "DATABASE_PASSWORD=$DB_PW" -e SUITECRM_URL=https://crm.example.test -e "SUITECRM_ADMIN_USER=$ADMIN_USER" \
@@ -263,7 +264,7 @@ wait_exit() {
 }
 in_app() { docker exec "$(app_of "$1")" bash -c "$2" 2>&1; }
 # on_volume CASE SCRIPT: runs a sh script with the case's app volume at /v, when the app container is not running.
-on_volume() { docker run --rm --network none -v "$(data_of "$1"):/v" "$SC_SHAPER" sh -c "$2" 2>&1; }
+on_volume() { docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$(data_of "$1"):/v" "$SC_SHAPER" sh -c "$2" 2>&1; }
 # state_of CASE KEY...: values from the upgrade's state file on the volume, in the order asked, when the app
 # container is not running. state_in CASE KEY...: the same through the running app container.
 state_of() {
@@ -281,7 +282,10 @@ state_in() {
 db_tables() { sc_sql "$(db_of "$1")" mysql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='suitecrm'"; }
 db_version_row() { sc_sql "$(db_of "$1")" suitecrm "SELECT value FROM config WHERE category='info' AND name='suitecrm_version'"; }
 show_log() { docker logs --tail "${2:-30}" "$(app_of "$1")" 2>&1 | sed 's/^/       | /'; }
+# docker logs: for a line that must be there; a check that one is not there reads read_log's $log or calls whole_log first
 app_log() { docker logs "$(app_of "$1")" 2>&1; }
+# read_log CASE: the whole log of the case's app container into log
+read_log() { whole_log "$(app_of "$1")"; log="$DOCKER_LOG"; }
 count_in_log() { app_log "$1" | grep -cF -- "$2"; }
 
 # db_hash CASE: a checksum of everything the app's database holds: its dump, a row a line, sorted. Two moments of
@@ -299,11 +303,11 @@ assert_waiting() {
   if sc_wait_log "$(app_of "$c")" "$text" 300; then pass "$c: the log says: $text"; else fail "$c: the log says: $text"; show_log "$c" 20; fi
   sc_wait_log "$(app_of "$c")" "SuiteCRM is not started" 60 >/dev/null
   sleep 8
-  log="$(app_log "$c")"
+  read_log "$c"
   assert_contains "$c: the log says that SuiteCRM is not started and why the container stays up" "$log" "SuiteCRM is not started"
   assert_lacks "$c: Apache was never started" "$log" "starting Apache"
-  assert_eq "$c: the container still runs, and PID 1 is the entrypoint, not Apache" "true entrypoint.sh" \
-    "$(docker inspect --format '{{.State.Running}}' "$(app_of "$c")" 2>/dev/null) $(sc_pid1 "$(app_of "$c")")"
+  assert_eq "$c: the container still runs, tini is PID 1 and the entrypoint its child, not Apache" "true tini entrypoint.sh" \
+    "$(docker inspect --format '{{.State.Running}}' "$(app_of "$c")" 2>/dev/null) $(sc_start_shape "$(app_of "$c")")"
   page="$(page_of "$c")"
   assert_contains "$c: the stand-in answers the health check" "$page" "X-Clouve-Standin: suitecrm"
   assert_contains "$c: and its page says that the site needs attention" "$page" "needs attention"
@@ -312,7 +316,7 @@ assert_waiting() {
   assert_note "$c" "$log"
 }
 # assert_note CASE LOG: the note the waiting container leaves for the AI Assistant, which can't read the
-# container's log: tmp/clouve-backup/needs-attention, root's, mode 600, with five key=value lines. Its reason and
+# container's log: tmp/clouve-backup/needs-attention, root's, mode 600, with six key=value lines. Its reason and
 # its two versions are the ones of the last FAILED line. While a state folder that was moved aside is on the
 # volume there is no note, because the image makes no new state folder then: staff put the old one back with mv,
 # and a new folder of that name would turn that step into a move into it.
@@ -332,7 +336,7 @@ assert_note() {
   assert_eq "$c: the note tmp/clouve-backup/needs-attention is root's, mode 600" "root 600" "$(in_app "$c" "stat -c '%U %a' $file" 2>&1)"
   assert_eq "$c: it has the FAILED line's words as its reason, both versions and the kind" \
     "reason=${rest#*: }|from=$from|to=$to|kind=repair" "$(grep -E '^(reason|from|to|kind)=' <<< "$note" | paste -sd'|')"
-  assert_eq "$c: and five lines, one of them the time in UTC" "5 1" \
+  assert_eq "$c: and six lines, one of them the time in UTC" "6 1" \
     "$(grep -c . <<< "$note") $(grep -cE '^since=20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' <<< "$note")"
 }
 # staff_puts_state_back CASE: the README's step for a state folder the image moved aside: look at it, give it
@@ -445,6 +449,7 @@ clone() {
 }
 drop_case() {
   [ "${SC_KEEP:-false}" = true ] && return 0
+  stream_check "$(app_of "$1")" "$OLD_APP_IMAGE"
   sc_save_log "$(app_of "$1")"
   docker rm -f -v "$(app_of "$1")" "$(db_of "$1")" >/dev/null 2>&1
   docker volume rm -f "$(data_of "$1")" "$(dbdata_of "$1")" >/dev/null 2>&1
@@ -527,7 +532,7 @@ if wants plain; then
   sc_watch_cmdlines "$(app_of $c)" /root/cmdlines.log 120
   if wait_up $c 400; then pass "$c: the site comes up"; else fail "$c: the site comes up"; show_log $c 40; fi
   sc_watch_stop "$(app_of $c)" /root/cmdlines.log
-  log="$(app_log $c)"
+  read_log "$c"
   done_line="$(grep -F '[clouve-upgrade] DONE' <<< "$log" | tail -n 1)"
   assert_contains "$c: the log has the upgrade's finishing line" "$done_line" "[clouve-upgrade] DONE suitecrm $OLD -> $NEW"
   for phase in backup upgrade; do
@@ -583,6 +588,7 @@ if wants plain; then
   # A second start.
   app_start $c
   if wait_up $c 180; then pass "$c: a second start comes up"; else fail "$c: a second start comes up"; show_log $c; fi
+  whole_log "$(app_of $c)"
   assert_eq "$c: and doesn't upgrade again" "0" "$(count_in_log $c "phase backup")"
   assert_eq "$c: the released scheduler stays released" "on released" "$(setting_of $c) $(in_app $c '[ -e /var/www/html/tmp/clouve-backup/scheduler-held ] || echo released')"
   assert_contains "$c: the admin still signs in" "$(admin_signs_in $c)" '"login_success"'
@@ -608,8 +614,8 @@ if wants slow; then
   assert_eq "$c: the plugin's token request gets 503, not a page" "503" "$(sc_http "$(app_of $c)" /Api/access_token -X POST)"
   assert_contains "$c: the stand-in names itself in a header" \
     "$(docker exec "$(app_of $c)" curl -s -D - -o /dev/null http://127.0.0.1/ 2>/dev/null | tr -d '\r')" "X-Clouve-Standin: suitecrm"
-  assert_eq "$c: PID 1 is the entrypoint, and the stand-in runs as nobody" "entrypoint.sh nobody" \
-    "$(sc_pid1 "$(app_of $c)") $(in_app $c 'ps -eo user:20,args | awk "/ -S 0\.0\.0\.0:80 /{print \$1}" | sort -u')"
+  assert_eq "$c: tini is PID 1 and the entrypoint its child, and the stand-in runs as nobody" "tini entrypoint.sh nobody" \
+    "$(sc_start_shape "$(app_of $c)") $(in_app $c 'ps -eo user:20,args | awk "/ -S 0\.0\.0\.0:80 /{print \$1}" | sort -u')"
   assert_ok "$c: sshd answers during the upgrade" docker exec "$(app_of $c)" bash -c '</dev/tcp/127.0.0.1/22'
   assert_eq "$c: the state file says phase upgrade, from $OLD to $NEW, first attempt" "upgrade $OLD $NEW 1" \
     "$(state_in $c phase from to attempts)"
@@ -645,7 +651,8 @@ if wants stale-cache; then
   app_start $c
   # For as long as the upgrade runs, the compiled container's file is given the current time five times a second.
   # touch -c never creates the file, so a cache folder that was removed stays removed.
-  docker exec -d "$(app_of $c)" bash -c 'end=$((SECONDS + 240)); while [ "$SECONDS" -lt "$end" ] && [ "$(cat /proc/1/comm)" != apache2 ]; do touch -c /var/www/html/cache/prod/*Container.php /var/www/html/cache/prod/Container*/*Container.php 2>/dev/null; sleep 0.2; done'
+  # It stops once Apache serves (tests/lib/apache-ready.sh's look, run in the container).
+  docker exec -d -e "T_LOOK=$APACHE_READY_LOOK" "$(app_of $c)" bash -c 'end=$((SECONDS + 240)); while [ "$SECONDS" -lt "$end" ] && ! sh -c "$T_LOOK" >/dev/null 2>&1; do touch -c /var/www/html/cache/prod/*Container.php /var/www/html/cache/prod/Container*/*Container.php 2>/dev/null; sleep 0.2; done'
   if wait_up $c 400; then pass "$c: the site comes up"; else fail "$c: the site comes up"; show_log $c 40; fi
   assert_contains "$c: the upgrade ran" "$(app_log $c)" "[clouve-upgrade] DONE suitecrm $OLD -> $NEW"
   site_is $c "$NEW"
@@ -662,7 +669,7 @@ if wants fail; then
   before="$(db_hash $c)"
   app_start $c "${BAD_ZIP[@]}"
   if wait_up $c 400; then pass "$c: the site comes up"; else fail "$c: the site comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_eq "$c: the upgrade was tried twice" "2" "$(grep -c "^\[clouve-upgrade\] suitecrm $OLD -> $NEW: phase upgrade" <<< "$log")"
   assert_eq "$c: and the way back ran twice" "2" "$(grep -c "^\[clouve-upgrade\] suitecrm $OLD -> $NEW: phase restore" <<< "$log")"
   assert_contains "$c: the log has the failure line" "$log" "[clouve-upgrade] FAILED suitecrm $OLD -> $NEW: "
@@ -681,13 +688,14 @@ if wants fail; then
   assert_eq "$c: SuiteCRM's upgrade leftovers are gone" "" "$(in_app $c 'ls /var/www/html/tmp/package 2>/dev/null')"
   app_start $c
   if wait_up $c 180; then pass "$c: the next start, with a good package and the same build, comes up"; else fail "$c: the next start comes up"; show_log $c; fi
+  whole_log "$(app_of $c)"
   assert_eq "$c: it doesn't try again" "0" "$(count_in_log $c "phase backup")"
   assert_contains "$c: and says why, and how to try again" "$(app_log $c)" "upgrade-failed to try again"
   assert_eq "$c: it still runs $OLD" "$OLD" "$(in_app $c 'cat /var/www/html/VERSION')"
   OTHER_BUILD=(-v "$SC_WORK/other-build:/clouve/suitecrm/BUILD:ro")
   app_start $c "${OTHER_BUILD[@]}" "${BAD_ZIP[@]}"
   if wait_up $c 400; then pass "$c: another build of the image comes up"; else fail "$c: another build of the image comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: it tried again by itself" "$log" "so this build tries again"
   assert_eq "$c: twice, from a new backup that replaced the earlier one" "2 1" \
     "$(grep -c "^\[clouve-upgrade\] suitecrm $OLD -> $NEW: phase upgrade" <<< "$log") $(grep -c "^\[clouve-upgrade\] suitecrm $OLD -> $NEW: phase backup" <<< "$log")"
@@ -714,7 +722,7 @@ if wants finalize; then
   sc_wait_log "$(app_of $c)" "test pause at upgrade" 180 || { fail "$c: the upgrade reaches the test's pause"; show_log $c; }
   plant_failing_migration $c
   if wait_up $c 400; then pass "$c: the site comes up"; else fail "$c: the site comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_eq "$c: the first try failed and the way back ran once" "2 1" \
     "$(grep -c "^\[clouve-upgrade\] suitecrm $OLD -> $NEW: phase upgrade" <<< "$log") $(grep -c "^\[clouve-upgrade\] suitecrm $OLD -> $NEW: phase restore" <<< "$log")"
   assert_contains "$c: the second try succeeded" "$log" "[clouve-upgrade] DONE suitecrm $OLD -> $NEW"
@@ -737,7 +745,7 @@ if wants kill-backup; then
   docker kill "$(app_of $c)" >/dev/null
   app_start $c
   if wait_up $c 400; then pass "$c: the next start comes up"; else fail "$c: the next start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: it removed the unfinished backup and started over" "$log" "the backup was cut off"
   assert_contains "$c: and upgraded" "$log" "[clouve-upgrade] DONE suitecrm $OLD -> $NEW"
   site_is $c "$NEW"
@@ -765,7 +773,7 @@ if wants kill-upgrade; then
   assert_eq "$c: after the way back the database is, table for table and row for row, what it was" "$before" "$(db_hash $c)"
   assert_eq "$c: and the code is $OLD's again" "$OLD" "$(in_app $c 'cat /var/www/html/VERSION')"
   if wait_up $c 400; then pass "$c: the next start comes up"; else fail "$c: the next start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: it found the upgrade cut off and put the old version back first" "$log" "the upgrade was cut off"
   assert_eq "$c: the way back ran once, then the upgrade" "1 1" \
     "$(grep -c "^\[clouve-upgrade\] suitecrm $OLD -> $NEW: phase restore" <<< "$log") $(grep -c "^\[clouve-upgrade\] DONE suitecrm $OLD -> $NEW" <<< "$log")"
@@ -792,7 +800,7 @@ if wants kill-restore; then
   docker kill "$(app_of $c)" >/dev/null
   app_start $c
   if wait_up $c 400; then pass "$c: the next start comes up"; else fail "$c: the next start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: it ran the way back again" "$log" "the way back was cut off"
   assert_lacks "$c: and loaded the dump, because the database had been changed" "$log" "the database is left as it is"
   assert_contains "$c: then it upgraded" "$log" "[clouve-upgrade] DONE suitecrm $OLD -> $NEW"
@@ -815,7 +823,7 @@ if wants kill-cleanup; then
   docker kill "$(app_of $c)" >/dev/null
   app_start $c
   if wait_up $c 400; then pass "$c: the next start comes up"; else fail "$c: the next start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: it found the upgrade finished and only cleaned up" "$log" "had finished"
   assert_eq "$c: nothing was put back and nothing ran twice" "0 0" \
     "$(grep -c "phase restore" <<< "$log") $(grep -c "phase backup" <<< "$log")"
@@ -836,7 +844,7 @@ if wants restore-fails; then
   docker stop -t 60 "$(db_of $c)" >/dev/null
   if wait_exit $c 300; then pass "$c: the container stops"; else fail "$c: the container stops"; show_log $c 40; fi
   assert_eq "$c: with a failing status" "1" "$(docker inspect --format '{{.State.ExitCode}}' "$(app_of $c)")"
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: the log has the failure line" "$log" "[clouve-upgrade] FAILED suitecrm $OLD -> $NEW: "
   assert_lacks "$c: Apache was never started" "$log" "starting Apache"
   assert_eq "$c: the state is kept, at phase restore" "restore" "$(state_of $c phase)"
@@ -844,7 +852,7 @@ if wants restore-fails; then
   sc_wait_for 240 docker exec "$(db_of $c)" healthcheck.sh --connect --innodb_initialized
   app_start $c
   if wait_up $c 400; then pass "$c: with the database back, the next start comes up"; else fail "$c: with the database back, the next start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: it ran the way back again, then the upgrade" "$log" "the way back was cut off"
   site_is $c "$NEW"
   drop_case $c
@@ -866,7 +874,7 @@ if wants bad-dump; then
   # A site between two versions with no backup the image can trust. Nothing a restart does can repair it, so
   # the container doesn't exit: it waits, with the stand-in and the sshd up, for staff or the AI Assistant.
   assert_waiting $c "no good backup"
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: as a failure line" "$log" "[clouve-upgrade] FAILED suitecrm $OLD -> $NEW: "
   assert_eq "$c: no table was dropped" "$tables" "$(db_tables $c)"
   assert_eq "$c: the files were left as they were, and the state is kept" "$NEW upgrade" \
@@ -908,7 +916,7 @@ if wants unfinished; then
   # A site between two versions with nothing to go back to is never started, and never backed up as if it were
   # a version: the container waits for someone to decide.
   assert_waiting $c "an upgrade was cut off"
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: the log has a failure line that names the runbook" "$log" "[clouve-upgrade] FAILED suitecrm "
   assert_contains "$c: and says that no backup is there to go back to" "$log" "no backup"
   assert_eq "$c: it made no backup of the half-upgraded site and changed nothing" "0 $NEW  $tables" \
@@ -935,14 +943,14 @@ if wants space; then
   # A volume just big enough for the site, in memory, with the site copied in.
   # Docker unmounts such a volume when no container uses it, so one holds it for the length of the case.
   docker volume create --driver local --opt type=tmpfs --opt device=tmpfs --opt o=size=620m "$(data_of $c)" >/dev/null
-  docker run -d --name "${SC_PREFIX}$c-hold" --network none -v "$(data_of $c):/v" "$SC_SHAPER" sleep 3600 >/dev/null
-  docker run --rm --network none -v "$GOLD_DATA:/from:ro" -v "$(data_of $c):/to" "$SC_SHAPER" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "${SC_PREFIX}$c-hold" --network none -v "$(data_of $c):/v" "$SC_SHAPER" sleep 3600 >/dev/null
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$GOLD_DATA:/from:ro" -v "$(data_of $c):/to" "$SC_SHAPER" \
     sh -c 'cp -a /from/. /to/ && chown "$(stat -c %u:%g /from)" /to && chmod "$(stat -c %a /from)" /to' >/dev/null
   sc_copy_volume "$GOLD_DBDATA" "$(dbdata_of $c)"
   db_start $c || fail "$c: the database starts"
   app_start $c
   if wait_up $c 400; then pass "$c: the site comes up"; else fail "$c: the site comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: the log says there is too little space, as a failure line" "$log" "[clouve-upgrade] FAILED suitecrm $OLD -> $NEW: not enough free space"
   assert_eq "$c: no backup was started and no state was written" "0 none" \
     "$(grep -c "phase backup" <<< "$log") $(in_app $c '[ -e /var/www/html/tmp/clouve-backup/state ] && echo state || echo none')"
@@ -974,19 +982,20 @@ if wants trust-old-image; then
   tables="$(db_tables $c)"
   app_start $c
   assert_waiting $c "is not a folder that only root can change"
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: the log has a failure line for staff and alerts" "$log" "[clouve-upgrade] FAILED suitecrm "
   assert_contains "$c: it says where the folder went" "$log" "tmp/clouve-backup.untrusted-"
   assert_contains "$c: and how staff put it back after a look" "$log" "chown -hR root:root"
   assert_lacks "$c: nothing tells anyone to remove a folder" "$log" "Remove it"
   assert_eq "$c: the backup is still on the volume, whole" "3" \
     "$(in_app $c "ls /var/www/html/tmp/clouve-backup.untrusted-*/$OLD-to-$NEW/code.tar.gz /var/www/html/tmp/clouve-backup.untrusted-*/$OLD-to-$NEW/db.sql.gz /var/www/html/tmp/clouve-backup.untrusted-*/$OLD-to-$NEW/complete 2>/dev/null | wc -l")"
+  whole_log "$(app_of $c)"
   assert_eq "$c: nothing was upgraded, backed up or dropped meanwhile" "$NEW  $tables 0" \
     "$(in_app $c 'cat /var/www/html/VERSION') $(db_version_row $c) $(db_tables $c) $(count_in_log $c "phase backup")"
   # The staff step from the README. The waiting container then goes on by itself.
   staff_puts_state_back $c >/dev/null
   if wait_up $c 400; then pass "$c: after the staff step the container goes on and the site comes up"; else fail "$c: after the staff step the container goes on and the site comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_eq "$c: it went back from the backup once, then upgraded" "1 1" \
     "$(grep -c "^\[clouve-upgrade\] suitecrm $OLD -> $NEW: phase restore" <<< "$log") $(grep -c "^\[clouve-upgrade\] DONE suitecrm $OLD -> $NEW" <<< "$log")"
   site_is $c "$NEW"
@@ -1019,7 +1028,7 @@ if wants trust-reset; then
   SC_APP_IMAGE="$OLD_APP_IMAGE" app_start $c
   sc_wait_log "$(app_of $c)" "already initialized" 120 >/dev/null
   sleep 15
-  old_log="$(app_log $c)"
+  read_log "$c"; old_log="$log"
   assert_contains "$c: the earlier image, started in between, finds its marker" "$old_log" "already initialized"
   assert_lacks "$c: and does not install over the site" "$old_log" "First-time initialization"
   assert_eq "$c: the database still has its tables and the customer's account" "$tables 1" \
@@ -1033,7 +1042,7 @@ if wants trust-reset; then
   # This time through a restart, as staff would do it.
   app_start $c
   if wait_up $c 400; then pass "$c: after the staff step the next start comes up"; else fail "$c: after the staff step the next start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: it put the customer's files back, went back and upgraded" "$log" "[clouve-upgrade] DONE suitecrm $OLD -> $NEW"
   assert_eq "$c: nothing is left aside" "" "$(in_app $c 'ls -A /var/www/html/tmp/clouve-backup/aside 2>/dev/null')"
   site_is $c "$NEW"
@@ -1051,7 +1060,7 @@ if wants root-owned; then
   db_start $c || fail "$c: the database starts"
   app_start $c "${BAD_ZIP[@]}"
   if wait_up $c 400; then pass "$c: the site comes up"; else fail "$c: the site comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: the upgrade was not tried, and the log names what is in the way" "$log" "public/legacy/include/sct-by-root.php"
   assert_eq "$c: no backup was started, nothing was removed" "0 $OLD" "$(grep -c "phase backup" <<< "$log") $(in_app $c 'cat /var/www/html/VERSION')"
   assert_eq "$c: the reason, the versions and the time are in upgrade-skipped, root's and closed" "root 600 $OLD $NEW 1 1" \
@@ -1066,14 +1075,24 @@ if wants root-owned; then
   assert_eq "$c: a note of a skipped upgrade goes when an upgrade runs" "gone" \
     "$(in_app $c '[ -e /var/www/html/tmp/clouve-backup/upgrade-skipped ] || echo gone')"
   in_app $c 'cd /var/www/html && mkdir -p core/sct-root-dir/deep cache/prod/sct-root && echo x > core/sct-root-dir/deep/file && echo x > public/legacy/include/sct-root-file.php && chmod 700 core/sct-root-dir' >/dev/null
+  # Root's things where the way back's rule for lost+found must not reach: a folder and a mode-700 file in the top
+  # folder that aren't 700 folders, a 700 folder in cache/ (not the top folder), and public/legacy/ itself, root's
+  # and 700, which is a folder the way back empties but can't be lost+found (it is not in the top folder). Each of
+  # the two folders holds a file of root's: www-data can remove an empty folder of root's from a folder of its own,
+  # so only a full one shows that the way back gave it to www-data.
+  in_app $c 'cd /var/www/html && mkdir sct-root-top && echo x > sct-root-top/file && echo x > sct-root-top700.sh && chmod 700 sct-root-top700.sh && mkdir -m 700 cache/sct-root-700 && echo x > cache/sct-root-700/file && chown root:root public/legacy && chmod 700 public/legacy' >/dev/null
   docker kill "$(app_of $c)" >/dev/null
   app_start $c "${BAD_ZIP[@]}" -e CLOUVE_TEST_PAUSE=removed:20
   # The test's pause in the middle of the way back: the upgraded code is gone and the old code is not back yet.
   sc_wait_log "$(app_of $c)" "test pause at removed" 240 || { fail "$c: the way back reaches the test's pause"; show_log $c; }
   assert_eq "$c: in the middle of the way back the code is gone, root's files with it, and the image's marker is still there" \
     "gone gone marker" "$(in_app $c 'cd /var/www/html; [ -e bin/console ] || printf "gone "; [ -e core/sct-root-dir ] || printf "gone "; [ -f .suitecrm_initialized ] && printf marker')"
+  assert_eq "$c: in the middle of the way back root's folder and 700 file in the top folder are gone too" "gone gone" \
+    "$(in_app $c 'cd /var/www/html; [ -e sct-root-top ] || printf "gone "; [ -e sct-root-top700.sh ] || printf gone')"
   if wait_up $c 400; then pass "$c: the way back removes root's files with the rest, twice, and $OLD comes up"; else fail "$c: the way back removes root's files with the rest, twice, and $OLD comes up"; show_log $c 40; fi
   assert_eq "$c: the way back ran for the cut-off try and for the failed one" "2" "$(count_in_log $c "phase restore")"
+  assert_eq "$c: root's 700 folder in cache/ is gone, and public/legacy/ is www-data's again" "gone www-data" \
+    "$(in_app $c 'cd /var/www/html; [ -e cache/sct-root-700 ] || printf "gone "; stat -c %U public/legacy')"
   site_is $c "$OLD"
   drop_case $c
 fi
@@ -1094,7 +1113,7 @@ if wants db-changed; then
   docker kill "$(app_of $c)" >/dev/null
   app_start $c "${BAD_ZIP[@]}"
   if wait_up $c 400; then pass "$c: the site comes up"; else fail "$c: the site comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: the first way back saw the change and loaded the dump" "$log" "so the dump is loaded"
   assert_eq "$c: the column and the row are gone" " " \
     "$(sc_sql "$(db_of $c)" suitecrm "SHOW COLUMNS FROM accounts LIKE 'sct_changed_c'" | cut -f1) $(sc_sql "$(db_of $c)" suitecrm "SELECT value FROM config WHERE category='sct'")"
@@ -1112,12 +1131,12 @@ if wants stale-list; then
   db_start $c || fail "$c: the database starts"
   # The image's library with the removal of the cache switched off: the compiled list stays the old one, in a form
   # SuiteCRM loads without complaint. The check before the first command is then the only thing that can say no.
-  docker run --rm --network none --entrypoint cat "$APP_IMAGE" /clouve/suitecrm/installer/lib.sh > "$SC_WORK/lib-nodrop.sh"
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none --entrypoint cat "$APP_IMAGE" /clouve/suitecrm/installer/lib.sh > "$SC_WORK/lib-nodrop.sh"
   echo 'sc_symfony_cache_drop() { return 0; }' >> "$SC_WORK/lib-nodrop.sh"
   chmod 644 "$SC_WORK/lib-nodrop.sh"
   app_start $c -v "$SC_WORK/lib-nodrop.sh:/clouve/suitecrm/installer/lib.sh:ro"
   if wait_up $c 400; then pass "$c: the site comes up"; else fail "$c: the site comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   # The first try meets the old compiled list and must stop before SuiteCRM's command. The way back then removes
   # the cache itself, as root, so the second try compiles the list anew and may run the command.
   assert_eq "$c: the first try stopped at the check" "1" "$(grep -c "try 1 failed: the keep-list is not in effect" <<< "$log")"
@@ -1153,7 +1172,7 @@ if wants files-gone; then
   docker kill "$(app_of $c)" >/dev/null
   app_start $c "${BAD_ZIP[@]}"
   assert_waiting $c "the backup recorded uploads/, and neither uploads/ nor media/ is on the volume"
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: as a failure line" "$log" "[clouve-upgrade] FAILED suitecrm $OLD -> $NEW: "
   assert_lacks "$c: the log never claims that everything is back" "$log" "is back, files and database"
   drop_case $c
@@ -1221,7 +1240,7 @@ if wants stop; then
   took=$((SECONDS - began))
   if [ "$took" -le 12 ]; then pass "$c: a stop between SuiteCRM's two commands ends the container in $took s"; else fail "$c: a stop between SuiteCRM's two commands ends the container promptly (it took $took s)"; fi
   assert_eq "$c: with a clean status" "0" "$(docker inspect --format '{{.State.ExitCode}}' "$(app_of $c)")"
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: the log says that a stop was asked for" "$log" "asked to stop"
   assert_lacks "$c: and has no failure line" "$log" "[clouve-upgrade] FAILED"
   assert_eq "$c: the state is kept, and the try that was stopped is not counted" "upgrade 0" "$(state_of $c phase attempts)"
@@ -1236,7 +1255,7 @@ if wants stop; then
     "$(docker inspect --format '{{.State.ExitCode}}' "$(app_of $c)") $(state_of $c phase attempts)"
   app_start $c
   if wait_up $c 500; then pass "$c: the third start comes up"; else fail "$c: the third start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   # Had the two stops counted as failed tries, this start would have given up and stayed on the old version.
   assert_contains "$c: it upgraded: two clean stops are not two failed tries" "$log" "[clouve-upgrade] DONE suitecrm $OLD -> $NEW"
   site_is $c "$NEW"
@@ -1254,7 +1273,7 @@ if wants restore-marker; then
   app_start $c
   if sc_wait_log "$(app_of $c)" "a restore is under way" 120; then pass "$c: a start that finds the marker says that a restore is under way"; else fail "$c: a start that finds the marker says that a restore is under way"; show_log $c; fi
   sleep 25
-  log="$(app_log $c)"
+  read_log "$c"
   assert_eq "$c: it says so once, and neither upgrades nor installs nor starts Apache" "1 0 0 0" \
     "$(grep -c "a restore is under way" <<< "$log") $(grep -c "phase backup" <<< "$log") $(grep -c "new install" <<< "$log") $(grep -c "starting Apache" <<< "$log")"
   page="$(page_of $c)"
@@ -1262,8 +1281,8 @@ if wants restore-marker; then
   assert_contains "$c: and its page says that SuiteCRM is being restored" "$page" "SuiteCRM is being restored"
   assert_ok "$c: the sshd answers, so the restore can go on" docker exec "$(app_of $c)" bash -c '</dev/tcp/127.0.0.1/22'
   note="$(in_app $c 'cat /var/www/html/tmp/clouve-backup/needs-attention' 2>&1)"
-  assert_eq "$c: the note for the AI Assistant says that a restore is why the container waits (root's, mode 600, five lines)" \
-    "kind=restore 5 root 600" \
+  assert_eq "$c: the note for the AI Assistant says that a restore is why the container waits (root's, mode 600, six lines)" \
+    "kind=restore 6 root 600" \
     "$(grep -x 'kind=restore' <<< "$note") $(grep -c . <<< "$note") $(in_app $c 'stat -c "%U %a" /var/www/html/tmp/clouve-backup/needs-attention' 2>&1)"
   assert_contains "$c: with the log line's words as its reason" "$note" "reason=a restore is under way ("
   began=$SECONDS
@@ -1316,7 +1335,7 @@ if wants state-lost; then
   docker kill "$(app_of $c)" >/dev/null
   app_start $c
   if wait_up $c 500; then pass "$c: the next start comes up"; else fail "$c: the next start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: it found the backup of the upgrade that was cut off" "$log" "the complete backup $OLD-to-$NEW"
   assert_eq "$c: went back from it, and upgraded from $OLD again" "1 1" \
     "$(grep -c "^\[clouve-upgrade\] suitecrm $OLD -> $NEW: phase restore" <<< "$log") $(grep -c "^\[clouve-upgrade\] DONE suitecrm $OLD -> $NEW" <<< "$log")"
@@ -1389,11 +1408,11 @@ if wants runbook; then
   # What the image leaves when it could not merge the customer's upload folders back into place: the folders stay
   # next to their place as <name>.clouve-aside, with the customer's files in them. The image's own way back keeps
   # them (up_remove_code), so the commands in the README have to keep them too.
-  docker run --rm --name "$(app_of $c)-plant" --network none -v "$(data_of $c):/v" "$SC_SHAPER" sh -c '
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --name "$(app_of $c)-plant" --network none -v "$(data_of $c):/v" "$SC_SHAPER" sh -c '
     for d in /v/media.clouve-aside /v/public/media.clouve-aside; do
       mkdir -p "$d" && echo "a file of the customer" > "$d/clv-customer-file.txt" && chown -R 33:33 "$d" || exit 1
     done' >/dev/null 2>&1 || fail "$c: two <name>.clouve-aside folders are on the volume before the commands run"
-  docker run --rm --name "$(app_of $c)-hand" --network "$NET" --memory 2g -v "$(data_of $c):/var/www/html" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --name "$(app_of $c)-hand" --network "$NET" --memory 2g -v "$(data_of $c):/var/www/html" \
     -e "DATABASE_HOST=$(db_of $c)" -e DATABASE_PORT=3306 -e DATABASE_NAME=suitecrm -e DATABASE_USER=suitecrm \
     -e "DATABASE_PASSWORD=$DB_PW" -v "$SC_WORK/go-back.sh:/root/go-back.sh:ro" --entrypoint bash "$APP_IMAGE" \
     -e /root/go-back.sh > "$SC_WORK/go-back.out" 2>&1
@@ -1403,14 +1422,14 @@ if wants runbook; then
   # handling of such folders has its own cases.
   assert_eq "$c: the commands keep the customer's files in <name>.clouve-aside folders, as the image's own way back does" \
     "kept kept" \
-    "$(docker run --rm --name "$(app_of $c)-plant" --network none -v "$(data_of $c):/v" "$SC_SHAPER" sh -c '
+    "$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --name "$(app_of $c)-plant" --network none -v "$(data_of $c):/v" "$SC_SHAPER" sh -c '
       for d in /v/media.clouve-aside /v/public/media.clouve-aside; do
         if [ "$(cat "$d/clv-customer-file.txt" 2>/dev/null)" = "a file of the customer" ]; then printf "kept "; else printf "gone "; fi
       done
       rm -rf /v/media.clouve-aside /v/public/media.clouve-aside' 2>/dev/null | sed 's/ $//')"
   app_start $c
   if wait_up $c 400; then pass "$c: the container starts the usual way"; else fail "$c: the container starts the usual way"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: it stays on $OLD" "$log" "suitecrm stays on $OLD"
   assert_eq "$c: and doesn't upgrade again, with a new backup over the one that was used" "0 $OLD-to-$NEW" \
     "$(grep -c "phase backup" <<< "$log") $(in_app $c 'cd /var/www/html/tmp/clouve-backup && ls -d *-to-* | xargs')"
@@ -1433,7 +1452,7 @@ if wants password-change; then
   sc_sql "$(db_of $c)" mysql "ALTER USER 'suitecrm'@'%' IDENTIFIED BY '$DB_PW2';" >/dev/null
   app_start $c -e "DATABASE_PASSWORD=$DB_PW2"
   if wait_up $c 500; then pass "$c: the next start comes up"; else fail "$c: the next start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   # The way back unpacks the old code with the old password in its settings. The upgrade's commands read them.
   assert_eq "$c: the way back ran, and the try after it reached the database with the new password" "1 1" \
     "$(grep -c "^\[clouve-upgrade\] suitecrm $OLD -> $NEW: phase restore" <<< "$log") $(grep -c "^\[clouve-upgrade\] DONE suitecrm $OLD -> $NEW" <<< "$log")"
@@ -1456,7 +1475,7 @@ if wants build-reset; then
   assert_eq "$c: the state is of the earlier build's second try" "upgrade 2 0000000000000000" "$(state_of $c phase attempts build)"
   app_start $c
   if wait_up $c 500; then pass "$c: the next start comes up"; else fail "$c: the next start comes up"; show_log $c 40; fi
-  log="$(app_log $c)"
+  read_log "$c"
   assert_contains "$c: this build went back and then made a try of its own" "$log" "[clouve-upgrade] DONE suitecrm $OLD -> $NEW"
   site_is $c "$NEW"
   drop_case $c

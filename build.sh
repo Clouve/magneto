@@ -50,11 +50,20 @@
 # devenv/rig --set <rig> on a rig's own machine or set REGISTRY); a local build
 # tags r0.clv.zone/e2eorg/<image>, the names the compose files run.
 #
+# Clouve's own label: the app images' Dockerfiles set io.clouve.signal=1, which
+# only Clouve's own listings may carry. A push to a project that isn't Clouve's
+# own (e2eorg, a plain push's, is one) sets it to 0 on every image, on both
+# platforms. Pushes to clouveinc, clouveinc4, clouveinc8, clouveinc327 and
+# gcr.io, and every local build, keep what the Dockerfiles say.
+#
 # New-disk gate: build-uat.sh and build-prod.sh set NEW_DISK_GATE=1. With it and
 # --push, every app about to be pushed must have passed
 # tests/new-disk-start.test.sh on its current source (it starts the app the way
 # a cluster starts a new install, lib/new-disk-passes.sh keeps the record), or
 # nothing is built or pushed. --skip-new-disk-check overrides that, and says so.
+#
+# Closed files: a target whose image/ has a file or folder that others can't
+# read is refused before anything is built (refuse_closed_files below).
 #
 # Examples:
 #   ./build.sh gibbon                      # Build Gibbon multi-platform images locally (amd64 + arm64)
@@ -399,10 +408,43 @@ new_disk_gate() {
 }
 
 # ============================================================================
+# Files that only their owner can read
+# ============================================================================
+# refuse_closed_files TARGET_DIR...: stops the whole run, before any docker call,
+# when a target's image/ has a file or folder that others can't read. COPY keeps
+# the modes, so in the image the app's own user couldn't read it, and the build
+# says nothing (release 5.0.4: a Gibbon image built from a copy made under umask
+# 077 ran no scheduled task). It names up to three for each target and the
+# command that puts them right, and changes nothing itself.
+refuse_closed_files() {
+    local dir closed bad=0
+    for dir in "$@"; do
+        [ -d "$dir/image" ] || continue
+        closed="$(find "$dir/image" \( -type f ! -perm -004 -o -type d ! -perm -005 \) | head -n 3)"
+        [ -n "$closed" ] || continue
+        bad=1
+        echo "✗ Not building $(basename "$dir"): others than the owner can't read these, and the image would keep that:"
+        echo "$closed" | sed 's/^/    /'
+        echo "  Put it right with this command, then build again:"
+        printf '    chmod -R u=rwX,go=rX %q\n' "$dir/image"
+    done
+    [ "$bad" -eq 0 ] || exit 1
+}
+
+# ============================================================================
 # Parse command line arguments
 # ============================================================================
 # Determine script directory early for usage function
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# -h or --help, alone, prints the usage (status 0). An argument it doesn't take is refused with status 2 below, before
+# any docker call (D503-1306).
+case "$#:${1:-}" in
+    1:-h | 1:--help)
+        show_usage
+        exit 0
+        ;;
+esac
 
 if [ $# -lt 1 ]; then
     echo "Error: Application/bundle name or option is required"
@@ -540,10 +582,10 @@ while [ $# -gt 0 ]; do
             exit 1
             ;;
         *)
-            echo "Unknown argument: $1"
-            echo ""
-            show_usage
-            exit 1
+            echo "Unknown argument: $1. Nothing was changed." >&2
+            echo "" >&2
+            show_usage >&2
+            exit 2
             ;;
     esac
     shift
@@ -726,11 +768,12 @@ if [ "$BUILD_ALL" = true ]; then
     echo "============================================================================"
     echo ""
 
-    # The new-disk gate checks every app before anything is cleaned, pruned or built.
+    # Both checks look at every app before anything is cleaned, pruned or built.
     GATE_DIRS=()
     for target in $(discover_targets); do
         GATE_DIRS+=("$SCRIPT_DIR/$target")
     done
+    refuse_closed_files ${GATE_DIRS[@]+"${GATE_DIRS[@]}"}
     new_disk_gate ${GATE_DIRS[@]+"${GATE_DIRS[@]}"}
 
     # The new-tag rule for every target before any is built: a tag one target
@@ -865,7 +908,8 @@ if [ "$BUILD_ALL" = true ]; then
     exit 0
 fi
 
-# The new-disk gate, before any docker call for this target.
+# Closed files and the new-disk gate, before any docker call for this target.
+refuse_closed_files "$TARGET_DIR"
 new_disk_gate "$TARGET_DIR"
 
 # ============================================================================
@@ -907,6 +951,45 @@ print_tags_for() {
         echo "  - $base"
     fi
 }
+
+# ============================================================================
+# Clouve's own image label (D503-1272)
+# ============================================================================
+# The Dockerfiles of the images with the signal writer set io.clouve.signal=1.
+# thermo (src/utils/marketplace/firstParty.js) refuses to stage or download a
+# listing whose image says 1 unless its organization is a house organization
+# (CLV_HOUSE_ORG_IDS), so an image pushed for anyone else must say 0. buildx's
+# --label wins over the Dockerfile's LABEL; a label can't be removed, only set.
+# HOUSE_PROJECTS are Clouve's own Harbor projects: clouveinc (the AI Assistant's
+# image) everywhere, and the house organizations' clouveinc4 on the rigs,
+# clouveinc8 on dev and UAT and clouveinc327 on prod. A new environment's goes
+# here too: at 0, thermo couldn't refuse Clouve's own listing when
+# CLV_HOUSE_ORG_IDS misses its organization, and its alerts would stay silent.
+# gcr.io holds Clouve's own images only.
+HOUSE_PROJECTS="clouveinc clouveinc4 clouveinc8 clouveinc327"
+
+# house_registry REF: true when REF (a registry and its project) is one of
+# HOUSE_PROJECTS on any host, or is on gcr.io.
+house_registry() {
+    local ref="${1#*://}" host project p
+    host="$(registry_host "$ref")"
+    if [ "$host" = gcr.io ] || [[ "$host" == *.gcr.io ]]; then
+        return 0
+    fi
+    [[ "$ref" == */* ]] || return 1
+    project="${ref#*/}"
+    project="${project%%/*}"
+    for p in $HOUSE_PROJECTS; do
+        [ "$project" = "$p" ] && return 0
+    done
+    return 1
+}
+
+LABEL_ARGS=()
+if [ "$PUSH_IMAGES" = true ] && ! house_registry "$IMAGE_REGISTRY"; then
+    LABEL_ARGS=(--label io.clouve.signal=0)
+    echo "Images get the label io.clouve.signal=0: $IMAGE_REGISTRY isn't one of Clouve's own projects"
+fi
 
 # ============================================================================
 # Determine target image directory
@@ -1142,6 +1225,7 @@ if [ "$PUSH_IMAGES" = true ]; then
         "${TAG_ARGS[@]}" \
         --provenance=false \
         --pull \
+        "${LABEL_ARGS[@]}" \
         --push \
         .; then
         echo "✓ $DISPLAY_NAME multi-platform image built and pushed successfully!"
@@ -1199,6 +1283,7 @@ if [ ${#CONTAINER_CONFIGS[@]} -gt 0 ]; then
                 "${TAG_ARGS[@]}" \
                 --provenance=false \
                 --pull \
+                "${LABEL_ARGS[@]}" \
                 --push \
                 "${dockerfile_args[@]}" \
                 "$build_context"; then

@@ -47,12 +47,18 @@
 # Usage: bash tests/moodle-site-upgrade.test.sh --from TAG [--to TAG] [--plugin-zips DIR] [--cut-off]
 #                                              [--newer-core-plugin] [--keep]
 #   --to defaults to latest. Exit status: 0 when every check passes, 1 when one
-#   fails, 2 when the test can't run (no image, Docker missing).
+#   fails, 2 when the test can't run (no image, Docker missing, or two images
+#   with the same Moodle: there is no upgrade to test, and the test says which
+#   run checks such a release, new-disk-start.test.sh's --upgrade-from).
 # ============================================================================
 
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# docker_log_caught_up, docker_log_lines and docker_log_after: a log read once Docker has copied everything the
+# container printed so far (D503-146)
+# shellcheck source=lib/docker-log-wait.sh
+. "$SCRIPT_DIR/lib/docker-log-wait.sh"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=../lib/new-disk-volumes.sh
 . "$REPO/lib/new-disk-volumes.sh"
@@ -93,6 +99,24 @@ for image in "$OLD_IMAGE" "$NEW_IMAGE" "$DB_IMAGE"; do
     exit 2
   fi
 done
+# image_moodle_version IMAGE: the Moodle $version in the image's package, or nothing.
+image_moodle_version() {
+  # shellcheck disable=SC2016  # runs in the container
+  docker run --rm --network none --entrypoint sh "$1" -c \
+    'sed -nE "s/^[[:space:]]*\\\$version[[:space:]]*=[[:space:]]*([0-9.]+).*/\\1/p" "/clouve/$MOODLE_PATH/public/version.php"' \
+    2>/dev/null | head -n 1
+}
+FROM_MOODLE="$(image_moodle_version "$OLD_IMAGE")"
+TO_MOODLE="$(image_moodle_version "$NEW_IMAGE")"
+if [[ ! "$FROM_MOODLE" =~ ^[0-9]{10} ]] || [[ ! "$TO_MOODLE" =~ ^[0-9]{10} ]]; then
+  echo "Can't read the Moodle \$version in $OLD_IMAGE or $NEW_IMAGE." >&2
+  exit 2
+fi
+if [ "${FROM_MOODLE%%.*}" = "${TO_MOODLE%%.*}" ]; then
+  echo "$OLD_IMAGE and $NEW_IMAGE carry the same Moodle (\$version $TO_MOODLE): there is no upgrade to test." >&2
+  echo "A release that keeps Moodle's version is checked with: bash tests/new-disk-start.test.sh moodle --upgrade-from $FROM" >&2
+  exit 2
+fi
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -143,6 +167,7 @@ start_app() {
 wait_for_log() {
   local end=$((SECONDS + $3)) log
   while (( SECONDS < end )); do
+    # docker logs: read again until the line is there
     log="$(docker logs "$1" 2>&1)"
     grep -qF -- "$2" <<< "$(tail -n +"$((${4:-0} + 1))" <<< "$log")" && return 0
     [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ] || return 1
@@ -156,8 +181,12 @@ in_app() { docker exec -u www-data "$APP" "$@"; }
 sql() { docker exec "$DB" mysql -umoodle -pmoodle_password moodle -N -B -e "$1" 2>/dev/null; }
 # http_status: GET / on the site, from inside its container: the first answer's status (what the platform's probe
 # sees), then the status at the end of the site's redirects (Moodle forces login by default, so / sends a visitor to
-# the login page).
+# the login page). The image's stand-in answers / with 200 while a first install runs, until just before Apache
+# starts, which is after the log's DONE!: an answer with its X-Clouve-Standin header counts as none (000).
 http_status() {
+  local h
+  h="$(docker exec "$APP" curl -s -o /dev/null -D - http://localhost/)"
+  if grep -qi '^x-clouve-standin:' <<< "$h"; then printf '000 000'; return; fi
   printf '%s %s' "$(docker exec "$APP" curl -s -o /dev/null -w '%{http_code}' http://localhost/)" \
     "$(docker exec "$APP" curl -s -L --max-redirs 5 -o /dev/null -w '%{http_code}' http://localhost/)"
 }
@@ -208,7 +237,7 @@ done
 docker run -d --name "$DB" --network "$NET" "${DB_ENV[@]}" -v "$RUN-db_data:/var/lib/mysql" "$DB_IMAGE" >/dev/null || exit 2
 start_app "$OLD_IMAGE" || exit 2
 if ! wait_for_log "$APP" "DONE!" 900; then
-  docker logs "$APP" 2>&1 | tail -n 30 | sed 's/^/    old: /'
+  docker logs --tail 30 "$APP" 2>&1 | sed 's/^/    old: /'
   echo "The old image's site did not install." >&2
   exit 1
 fi
@@ -319,8 +348,13 @@ if [ "$CUT_OFF" = true ]; then
   # container at the first one cuts the upgrade off in the middle.
   if wait_for_log "$APP" "Running database upgrade" 600 && wait_for_log "$APP" "-->" 300; then
     docker kill "$APP" >/dev/null
-    echo "  Cut off: killed the new container while Moodle's database upgrade ran ($(docker logs "$APP" 2>&1 |
-      grep -m1 -e '-->'))"
+    # docker kill returns once the signal is sent. After docker wait the container has exited, and Docker copies the
+    # rest of its output into the log before it says so, so cut.log below is whole (D503-146).
+    docker wait "$APP" >/dev/null
+    # docker logs: the container has exited (docker wait), so its log is whole
+    echo "  Cut off: killed the new container while Moodle's database upgrade ran ($(grep -m1 -e '-->' \
+      <<< "$(docker logs "$APP" 2>&1)"))"
+    # docker logs: the same
     docker logs "$APP" > "$WORK/cut.log" 2>&1
     start_app "$NEW_IMAGE" || exit 2
   else
@@ -329,10 +363,10 @@ if [ "$CUT_OFF" = true ]; then
 fi
 if ! wait_for_log "$APP" "DONE!" 1200; then
   fail "the new image starts the site"
-  docker logs "$APP" 2>&1 | tail -n 40 | sed 's/^/    new: /'
+  docker logs --tail 40 "$APP" 2>&1 | sed 's/^/    new: /'
   exit 1
 fi
-LOG="$(docker logs "$APP" 2>&1)"
+LOG="$(docker_log_after "$APP" 0)" || fail "the container's log is read whole before it's searched"
 if [ "$NEWER_CORE" = true ]; then
   assert_contains "the new image leaves the site on its old code" "$LOG" "NOT UPGRADED"
   assert_contains "and says why" "$LOG" "report_aiusage: the site has version 2026110100 of it"
@@ -346,10 +380,10 @@ if [ "$NEWER_CORE" = true ]; then
   assert_get_root "GET / answers 200 on the old code"
   # An admin who deletes only the folder: Moodle still records the newer version, so the site still isn't upgraded.
   docker exec "$APP" rm -rf /var/www/html/public/report/aiusage
-  BEFORE="$(docker logs "$APP" 2>&1 | wc -l)"
+  BEFORE="$(docker_log_lines "$APP")"
   docker restart -t 30 "$APP" >/dev/null
   if wait_for_log "$APP" "Cron daemon started" 600 "$BEFORE"; then
-    NEXT="$(docker logs "$APP" 2>&1 | tail -n +"$((BEFORE + 1))")"
+    NEXT="$(docker_log_after "$APP" "$BEFORE")"
     assert_contains "with only its folder deleted, the site still isn't upgraded" "$NEXT" "NOT UPGRADED"
     assert_contains "because Moodle still records the newer version" "$NEXT" \
       "report_aiusage: Moodle has version 2026110100 of it recorded"
@@ -360,10 +394,10 @@ if [ "$NEWER_CORE" = true ]; then
   # The way out the log gives: uninstall it in Moodle while the site runs its old code, then start again.
   assert_contains "Moodle's CLI uninstalls it" \
     "$(in_app php /var/www/html/admin/cli/uninstall_plugins.php --plugins=report_aiusage --run 2>&1)" "Uninstalling"
-  BEFORE="$(docker logs "$APP" 2>&1 | wc -l)"
+  BEFORE="$(docker_log_lines "$APP")"
   docker restart -t 30 "$APP" >/dev/null
   if wait_for_log "$APP" "Cron daemon started" 900 "$BEFORE"; then
-    NEXT="$(docker logs "$APP" 2>&1 | tail -n +"$((BEFORE + 1))")"
+    NEXT="$(docker_log_after "$APP" "$BEFORE")"
     assert_contains "then the next start upgrades the site" "$NEXT" "Moodle upgrade completed successfully"
     NEW_VERSION="$(in_app sed -nE 's/^[[:space:]]*\$version[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' \
       /var/www/html/public/version.php)"
@@ -456,13 +490,14 @@ if [ "$CRON_OK" = false ]; then
   # shellcheck disable=SC2016  # the script is for the sh inside the container
   docker exec "$APP" sh -c 'echo "PID 1 age: $(ps -o etime= -p 1)"; ls -la /var/log/moodle-cron.log; cat /etc/cron.d/moodle-cron
     tail -n 25 /var/log/moodle-cron.log; ps -eo pid,ppid,etime,args | grep -v -E "ps -eo|grep"' 2>&1 | sed 's/^/    cron: /'
+  # docker logs: printed for a look
   docker logs "$APP" 2>&1 | grep -n -E "DONE!|cron|Cron" | tail -n 8 | sed 's/^/    cron: /'
 fi
 assert_eq "and no cron run failed" "0" "$(docker exec "$APP" sh -c 'grep -c "Moodle Cron Failed" /var/log/moodle-cron.log')"
-BEFORE_RESTART="$(docker logs "$APP" 2>&1 | wc -l)"
+BEFORE_RESTART="$(docker_log_lines "$APP")"
 docker restart -t 30 "$APP" >/dev/null
 if wait_for_log "$APP" "Cron daemon started" 600 "$BEFORE_RESTART"; then
-  RESTART_LOG="$(docker logs "$APP" 2>&1 | tail -n +"$((BEFORE_RESTART + 1))")"
+  RESTART_LOG="$(docker_log_after "$APP" "$BEFORE_RESTART")" || fail "the container's log is read whole before it's searched"
   assert_not_contains "a restart doesn't upgrade again" "$RESTART_LOG" "UPGRADING Moodle"
   assert_get_root "and GET / still answers 200"
 else
@@ -474,6 +509,7 @@ if [[ "$FAILED" -eq 0 ]]; then
   printf "${GREEN}All checks passed.${NC}\n"
 else
   printf "${RED}Some checks failed.${NC}\n"
+  # docker logs: printed for a look
   docker logs "$APP" 2>&1 | grep -E 'UPGRAD|WARNING|held back|Kept|maintenance|error|Error' | tail -n 40 | sed 's/^/    log: /'
 fi
 exit "$FAILED"

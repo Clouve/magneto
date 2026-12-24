@@ -1,7 +1,9 @@
 <?php
 // Small jobs that the entrypoint's shell scripts can't do safely: reading LimeSurvey's version file, and writing and
 // changing its PHP configuration files. Run as www-data, never as root: these files are PHP that www-data can change.
-// Values come from the environment, never from the command line, and no value is ever printed.
+// Values come from the environment, never from the command line, and no value is ever printed. The database password
+// is the one exception to the environment: write-config and sync-config read it on stdin (release 5.0.3: only tini,
+// PID 1, holds it in its environment), and stop with status 2 when none comes.
 //
 //   php tool.php version DIR        prints "<versionnumber> <dbversionnumber> <buildnumber>" of the LimeSurvey code in
 //                                   DIR, or nothing when DIR has no readable version file
@@ -21,6 +23,22 @@ function env(string $name, string $default = ''): string
 {
     $value = getenv($name);
     return ($value === false || $value === '') ? $default : $value;
+}
+
+// The database password: stdin, its one trailing newline dropped. Status 2 when it is empty: a config.php with no
+// password would take the site down.
+function db_password(): string
+{
+    static $password = null;
+    if ($password === null) {
+        $in = stream_get_contents(STDIN);
+        $password = is_string($in) ? (string) preg_replace('/\n\z/', '', $in) : '';
+        if ($password === '') {
+            fwrite(STDERR, "no database password came on stdin, so config.php was left as it is\n");
+            exit(2);
+        }
+    }
+    return $password;
 }
 
 // A PHP single-quoted string literal for any value.
@@ -191,7 +209,7 @@ if ($command === 'write-config') {
             . "      'connectionString' => " . quote(connection_string()) . ",\n"
             . "      'emulatePrepare' => true,\n"
             . "      'username' => " . quote(env('DB_USERNAME', 'limesurvey')) . ",\n"
-            . "      'password' => " . quote(env('DB_PASSWORD')) . ",\n"
+            . "      'password' => " . quote(db_password()) . ",\n"
             . "      'charset' => " . quote($charset) . ",\n"
             . "      'tablePrefix' => " . quote(preg_replace('/\s/', '', env('DB_TABLE_PREFIX', 'lime_'))) . ",\n"
             . "    ),\n"
@@ -244,7 +262,7 @@ if ($command === 'sync-config') {
     $want = [
         'connectionString' => connection_string(),
         'username' => env('DB_USERNAME', 'limesurvey'),
-        'password' => env('DB_PASSWORD'),
+        'password' => db_password(),
     ];
     $have = $config['components']['db'] ?? [];
     $changed = [];

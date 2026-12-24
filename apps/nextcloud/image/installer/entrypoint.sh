@@ -1,87 +1,162 @@
 #!/bin/bash
 # Entrypoint of the Nextcloud image. It runs as root, gets the container ready and then hands over to the official
-# image's /entrypoint.sh, which copies the code onto the volume, installs or upgrades Nextcloud (running our hooks in
-# /docker-entrypoint-hooks.d/) and starts Apache. In order:
+# image's /entrypoint.sh, which starts Apache (running our hooks in /docker-entrypoint-hooks.d/). In order:
 #
-#   0. It runs itself a second time, with the cleaned admin login in NEXTCLOUD_ADMIN_USER and the decoded admin email
-#      in NEXTCLOUD_ADMIN_EMAIL. The AI Assistant reads this container's environment once, from /proc/1/environ, as
-#      soon as sshd answers (step 5), and this script is PID 1 until its last line. /proc/1/environ shows the
-#      environment a program was started with, not what it exported later, so only a new exec puts the cleaned values
-#      there. CLV_NC_ENTRYPOINT_REEXEC marks the second run, which removes it again.
-#   1. Before the first install only (no version.php on the volume yet), it stops when NEXTCLOUD_ADMIN_PASSWORD is
-#      missing, and gives the official entrypoint the database settings as MYSQL_HOST, MYSQL_DATABASE, MYSQL_USER and
-#      MYSQL_PASSWORD, so later starts don't carry copies of them in PID 1's environment. Then, at every start, the
-#      volume's top folder becomes www-data's when it is root's, as on a new Kubernetes disk (nc_claim_new_volume), so
-#      that www-data can make the init lock in step 8.
+#   0. tini becomes PID 1 (release 5.0.3), with the cleaned admin login in NEXTCLOUD_ADMIN_USER and the decoded admin
+#      email in NEXTCLOUD_ADMIN_EMAIL. The AI Assistant reads this container's environment from /proc/1/environ as soon
+#      as sshd answers (step 5), and /proc/1/environ shows the environment PID 1 was started with, so the values it
+#      must see go in first: the login and email, the database settings as MYSQL_* before the first install, the
+#      preview concurrency and Apache's envvars, as 5.0.2's PID 1 (Apache) had them. tini keeps that environment, the
+#      passwords included, for the container's life, runs this script again as its child, passes the stop signal
+#      (SIGWINCH) on to it and reaps what SSH sessions leave behind.
+#   1. As tini's child, it traps the stop signal, copies the passwords into shell variables and takes every one out of
+#      its environment, so nothing it starts later has one: not Valkey, sshd, cron, the hooks or Apache. A step that
+#      needs one gets it on its stdin.
 #   2. PHP's limits go into conf.d/zz-clouve.ini as plain values. The official nextcloud.ini reads them from the
 #      environment, and occ run through sudo has none, so it would run at 128 MB with a warning on stdout.
 #   3. Apache's worker count and the preview concurrency follow the container's memory limit (the sizing is in lib.sh).
 #   4. Valkey, the in-container cache, has to answer before the official entrypoint starts: once the cache settings
 #      are in config.php, occ fails without it. /run/clouve/tmp is the private folder for files that carry a secret.
 #      When a restore was cut off, a note in /run/clouve says so, for the hooks, which can't see the restore marker.
-#   5. The clouve-ops sshd for the AI Assistant. Its script starts sshd only when CLOUVE_OPS_PASSWORD is set. Then
-#      CLOUVE_OPS_PASSWORD leaves this environment, so nothing started later (www-data's processes above all) has it.
+#   5. The clouve-ops sshd for the AI Assistant. Its script reads CLOUVE_OPS_PASSWORD on its stdin, and starts sshd
+#      only when there is one.
 #   6. It waits up to 5 minutes for the database, then exits 1, so that nothing after it runs occ against a database
-#      that is not up yet. Then, when config.php exists, it makes config.php's database settings match NEXTCLOUD_DB_*.
-#      A cloned deployment's config.php still names the database it was copied from, and the official entrypoint's
-#      own occ upgrade would fail on it.
+#      that is not up yet. Then the install gate (design-kit 14.2 and 14.3, D503-217; installer/install-gate.sh and
+#      install-record.sh) decides from root's record in /var/www/html/.clouve-state and Nextcloud's own test (version.php
+#      and config.php's 'installed' => true) whether this start installs Nextcloud, redoes a first install that was cut
+#      off, starts the installed site, or stops: a site that isn't installed on a volume that holds one gets the STOPPED
+#      line, the note and the stand-in's stopped page, and no Apache, cron or install, so no start ever serves
+#      Nextcloud's web installer. A first install needs NEXTCLOUD_ADMIN_PASSWORD (checked before anything is written),
+#      and runs under the set-up's limit with the stand-in's set-up page on port 80. Only then, at every start that goes
+#      on, the volume's top folder becomes www-data's when it is root's, as on a new Kubernetes disk
+#      (nc_claim_new_volume), so that www-data can make the init lock in step 8; and when config.php exists, config.php's
+#      database settings are made to match NEXTCLOUD_DB_* (nc_repair_db_config as www-data, the password on its stdin).
+#      A cloned deployment's config.php still names the database it was copied from, and the official entrypoint's own
+#      occ upgrade and the hooks' occ would fail on it.
 #   7. A backup that the old container cut off: it turns maintenance mode off and removes the backup's marker.
 #   8. The init lock file belongs to www-data, so that the hooks (run as www-data) can lock it too. www-data makes it
 #      (nc_make_init_lock): root never creates anything at that path, it only opens it read-only.
 #   9. Cron starts once config.php says Nextcloud is installed and the volume's version.php is the image's.
-#  10. exec /entrypoint.sh apache2-foreground. While a restore is cut off and the code on the volume is not this image's,
-#      it starts Apache on the volume's code instead (nc_hold_upgrade_for_restore), so no upgrade runs on a half-restored
-#      database and the AI Assistant can still reach Nextcloud to finish or undo the restore. The build changed two lines
-#      of the official entrypoint (patch-official-entrypoint.sh): it opens the init lock read-only, and it runs the
-#      volume's version.php as www-data.
+#  10. A first install (or its redo) only: a child step, `NEXTCLOUD_UPDATE=1 /entrypoint.sh true`, copies the code onto
+#      the volume and installs Nextcloud. The build replaced the official entrypoint's install line with Clouve's
+#      occ-install.sh, which gives the passwords to occ on its stdin, never on a command line. This step is upstream's
+#      code, whose helpers keep their environment (su -p), so it gets the admin and database passwords in its
+#      environment, and it runs only on an empty volume and ends before Apache starts (the design's one exception). The
+#      hooks skip their work in it (CLV_NC_FIRST_INSTALL_STEP); the next step runs them. A failure ends the start with
+#      one line, and no Apache. When it ends, the install gate records that Nextcloud is installed (14.3), and the
+#      stand-in lets go of port 80.
+#  11. exec /entrypoint.sh apache2-foreground, which installs or upgrades nothing on a site of its version, runs the
+#      before-starting hook (the settings, and the first-install steps while they aren't done) and becomes Apache,
+#      tini's child. While a restore is cut off and the code on the volume is not this image's, it starts Apache on
+#      the volume's code instead (nc_hold_upgrade_for_restore), so no upgrade runs on a half-restored database and the
+#      AI Assistant can still reach Nextcloud to finish or undo the restore. The build changed three lines of the
+#      official entrypoint (patch-official-entrypoint.sh): it opens the init lock read-only, it runs the volume's
+#      version.php as www-data, and it installs through occ-install.sh.
 #
-# This script never logs or echoes a password and never puts one on a command line: PHP reads the database
-# credentials from the environment.
+# This script never logs or echoes a password and never puts one on a command line. Its first command starts the
+# signal writer (installer/clouve-signal.sh): everything it and the programs it starts print goes to the container's
+# stderr, Apache's logs and crond's included, and the container's stdout carries only the lines Clouve's alerts count.
 
 set -eu
 
 installer=/clouve/nextcloud/installer
+# The signal writer comes first, before anything that can fork (D503-570, installer/clouve-signal.sh): from here on
+# this shell's stdout, and that of everything it starts, is the container's stderr, and only signal_line reaches the
+# container's stdout. The run again under tini below finds the writer alive and only moves stdout.
+# shellcheck source=/dev/null
+. "$installer/clouve-signal.sh" || { printf '[nextcloud] ERROR: cannot read %s\n' "$installer/clouve-signal.sh" >&2; exit 1; }
+signal_start
 # shellcheck source=/dev/null
 . "$installer/lib.sh" || { printf '[nextcloud] ERROR: cannot read %s\n' "$installer/lib.sh" >&2; exit 1; }
+# The install gate (design-kit 14.2; D503-217): installer/install-gate.sh, the same file as the Moodle, Gibbon,
+# ownCloud, Odoo and WordPress images', and Nextcloud's own test and redo (installer/install-record.sh).
+# shellcheck source-path=SCRIPTDIR source=install-gate.sh
+. "$installer/install-gate.sh" || { printf '[nextcloud] ERROR: cannot read %s\n' "$installer/install-gate.sh" >&2; exit 1; }
+# shellcheck source-path=SCRIPTDIR source=install-record.sh
+. "$installer/install-record.sh" || { printf '[nextcloud] ERROR: cannot read %s\n' "$installer/install-record.sh" >&2; exit 1; }
+# The stand-in (/clouve/standin/standin.sh, the same files in every image that has one): a static page on port 80 for
+# visitors while the site is stopped at the install gate (gate_wait starts it) or a first install or its redo runs. The
+# platform's probe is healthcheck.sh, which reads the gate's record for both cases. It stops before Apache takes the port.
+# shellcheck source=../standin/standin.sh
+. /clouve/standin/standin.sh
+STANDIN_APP=nextcloud
+STANDIN_TITLE=Nextcloud
+STANDIN_PORT=80
+STANDIN_PATHS=/status.php
+# The stopped page says to ask the AI Assistant only where there is one: the platform gives the container
+# CLOUVE_OPS_PASSWORD only then (read before step 1 takes it out of the environment).
+STANDIN_ASSISTANT=no
+if [ -n "${CLOUVE_OPS_PASSWORD:-}" ]; then STANDIN_ASSISTANT=yes; fi
 
-# --- 0. the admin login and email, in PID 1's environment ------------------------------------------------------------
+# --- 0. tini, and what PID 1's environment holds ---------------------------------------------------------------------
 
-if [ "${CLV_NC_ENTRYPOINT_REEXEC-}" != 1 ]; then
+# pid1_environment: the values PID 1 holds for the AI Assistant, the same in tini and in its child (a container started
+# with Docker's --init gets them too): the cleaned login and email; before the first install, the database settings as
+# the official entrypoint reads them (MYSQL_*), as 5.0.2 gave them; and the preview concurrency, which step 3 sizes.
+pid1_environment() {
+    local mem preview_new preview_all
     NEXTCLOUD_ADMIN_USER=$(nc_clean_admin_user "${NEXTCLOUD_ADMIN_USER:-admin}")
     NEXTCLOUD_ADMIN_EMAIL=$(nc_decode_entities "${NEXTCLOUD_ADMIN_EMAIL:-}")
     export NEXTCLOUD_ADMIN_USER NEXTCLOUD_ADMIN_EMAIL
-    export CLV_NC_ENTRYPOINT_REEXEC=1
-    nc_log "admin login: $NEXTCLOUD_ADMIN_USER"
-    exec "$0" "$@"
+    if [ ! -f /var/www/html/version.php ]; then
+        export MYSQL_HOST=${NEXTCLOUD_DB_HOST-} MYSQL_DATABASE=${NEXTCLOUD_DB_NAME-} MYSQL_USER=${NEXTCLOUD_DB_USER-} \
+            MYSQL_PASSWORD=${NEXTCLOUD_DB_PASSWORD-}
+    fi
+    mem=$(nc_memory_limit_mb)
+    read -r preview_new preview_all <<<"$(nc_preview_concurrency "$mem")"
+    export CLV_PREVIEW_CONCURRENCY_NEW=$preview_new CLV_PREVIEW_CONCURRENCY_ALL=$preview_all
+}
+pid1_environment
+
+if [ "$$" = 1 ]; then
+    # Apache's own settings, as apache2-foreground reads them: 5.0.2's PID 1 was Apache, started with them.
+    : "${APACHE_CONFDIR:=/etc/apache2}"
+    : "${APACHE_ENVVARS:=$APACHE_CONFDIR/envvars}"
+    if [ -f "$APACHE_ENVVARS" ]; then
+        # shellcheck source=/dev/null
+        . "$APACHE_ENVVARS"
+    fi
+    exec /usr/bin/tini -- "$0" "$@"
 fi
-unset CLV_NC_ENTRYPOINT_REEXEC
 
-# --- 1. the database settings ----------------------------------------------------------------------------------------
+# --- 1. the stop signal, the passwords and the volume ----------------------------------------------------------------
 
-for var in NEXTCLOUD_DB_HOST NEXTCLOUD_DB_NAME NEXTCLOUD_DB_USER NEXTCLOUD_DB_PASSWORD; do
+# The image's stop signal is SIGWINCH (Apache's graceful stop), and tini passes it, and SIGTERM, on to this script.
+# The trap only records it: a wait (pause) ends at once, stopped then ends the start with status 0, and a foreground
+# step (an occ call, the first install) runs to its end first, or the platform's grace ends it.
+stop_asked=0
+trap 'stop_asked=1' TERM INT WINCH
+pause() {
+    sleep "$1" &
+    wait "$!" || :
+}
+stopped() {
+    if [ "$stop_asked" = 1 ]; then
+        nc_log 'a stop was asked for, so the start ends here'
+        exit 0
+    fi
+}
+
+nc_log "admin login: $NEXTCLOUD_ADMIN_USER"
+
+admin_password=${NEXTCLOUD_ADMIN_PASSWORD-}
+db_password=${NEXTCLOUD_DB_PASSWORD-}
+ops_password=${CLOUVE_OPS_PASSWORD-}
+unset NEXTCLOUD_ADMIN_PASSWORD NEXTCLOUD_DB_PASSWORD MYSQL_PASSWORD CLOUVE_OPS_PASSWORD MYSQL_HOST MYSQL_DATABASE \
+    MYSQL_USER
+
+for var in NEXTCLOUD_DB_HOST NEXTCLOUD_DB_NAME NEXTCLOUD_DB_USER; do
     if [ -z "${!var-}" ]; then
         printf '[nextcloud] ERROR: %s is not set, so Nextcloud cannot reach its database\n' "$var" >&2
         exit 1
     fi
 done
-
-if [ ! -f /var/www/html/version.php ]; then
-    # Without an admin password the official entrypoint copies the code and version.php but skips the install, and
-    # every later start finds version.php and never installs. So the first start stops here instead, with the volume
-    # still empty.
-    if [ -z "${NEXTCLOUD_ADMIN_PASSWORD-}" ]; then
-        printf '[nextcloud] ERROR: NEXTCLOUD_ADMIN_PASSWORD is not set, so the first install cannot run\n' >&2
-        exit 1
-    fi
-    export MYSQL_HOST=$NEXTCLOUD_DB_HOST MYSQL_DATABASE=$NEXTCLOUD_DB_NAME MYSQL_USER=$NEXTCLOUD_DB_USER \
-        MYSQL_PASSWORD=$NEXTCLOUD_DB_PASSWORD
+if [ -z "$db_password" ]; then
+    printf '[nextcloud] ERROR: %s is not set, so Nextcloud cannot reach its database\n' NEXTCLOUD_DB_PASSWORD >&2
+    exit 1
 fi
 
-# The volume's top folder. On a new Kubernetes disk it is root's, mode 755, and www-data could make nothing in it: not
-# the init lock of step 8, and the official entrypoint's read-only open of the lock would then stop every start. Docker
-# fills a new volume from the image, where the folder is www-data's and 1777, so there it is already as it should be.
-# The checks above come first, so a start that stops there leaves the volume as it was.
-nc_claim_new_volume /var/www/html || :
+# Whether the owner's password matters is the install gate's call (step 6): only a first install needs it.
 
 # --- 2. PHP's limits -------------------------------------------------------------------------------------------------
 
@@ -96,8 +171,7 @@ fi
 
 mem=$(nc_memory_limit_mb)
 workers=$(nc_apache_workers "$mem")
-read -r preview_new preview_all <<<"$(nc_preview_concurrency "$mem")"
-export CLV_PREVIEW_CONCURRENCY_NEW=$preview_new CLV_PREVIEW_CONCURRENCY_ALL=$preview_all
+preview_new=$CLV_PREVIEW_CONCURRENCY_NEW preview_all=$CLV_PREVIEW_CONCURRENCY_ALL
 
 mpm_conf=/etc/apache2/conf-enabled/zz-clouve-mpm.conf
 if ! printf '# Written by %s at every start, from the memory limit.\n<IfModule mpm_prefork_module>\n\tServerLimit %s\n\tMaxRequestWorkers %s\n</IfModule>\n' \
@@ -121,49 +195,48 @@ fi
 # (nc_note_restore_marker and nc_restore_cut_off in lib.sh).
 nc_note_restore_marker
 
-# Valkey's restart loop and cron (step 9) ignore SIGHUP. Apache, once it is PID 1, passes an ungraceful restart's
-# SIGHUP (apache2ctl restart, kill -HUP 1) on with killpg(1), and for PID 1 that is every process in the container.
-# Both would end for good, and a session of their own does not help. valkey-server ignores SIGHUP itself, and sshd
-# reloads on it. An ignored signal stays ignored across exec.
-#
-# Valkey starts before step 5 drops CLOUVE_OPS_PASSWORD from this environment, so it drops it itself: valkey-server
-# runs as www-data, and www-data can read the environment of its own processes.
+# Valkey's restart loop and cron (step 9) ignore SIGHUP: an ungraceful Apache restart's SIGHUP (apache2ctl restart)
+# reaches its process group, and they would end for good. valkey-server ignores SIGHUP itself, and sshd reloads on
+# it. An ignored signal stays ignored across exec. Each starts as a program of its own (exec), so its environment is
+# the one this script has now, with no password in it (a forked shell that execs nothing would show the environment
+# this script was started with).
 valkey_sock=/run/clouve/valkey/valkey.sock
 (
     trap '' HUP
-    unset CLOUVE_OPS_PASSWORD
     exec "$installer/start-valkey.sh"
 ) &
 deadline=$((SECONDS + 30))
 until [ "$(timeout 3 valkey-cli -s "$valkey_sock" ping 2>/dev/null)" = PONG ]; do
+    stopped
     if [ "$SECONDS" -ge "$deadline" ]; then
         printf '[nextcloud] ERROR: Valkey did not answer PING on %s within 30 s\n' "$valkey_sock" >&2
         exit 1
     fi
-    sleep 1
+    pause 1
 done
 nc_log "Valkey answers on $valkey_sock"
 
 # --- 5. the clouve-ops sshd ------------------------------------------------------------------------------------------
 
-"$installer/start-clouve-ops-sshd.sh" &
-
-# The kit was forked with CLOUVE_OPS_PASSWORD and has its own copy, which it gives to chpasswd. Nothing started from
-# here on may have it: every www-data process (Apache's PHP, the hooks, cron jobs) inherits this environment, and the
-# password logs in as clouve-ops, who has passwordless sudo. The AI Assistant does not read it from this container
-# (its env fetcher drops it), and sshd does not need it once the account's password is set.
-unset CLOUVE_OPS_PASSWORD
+# The password goes on its stdin, and it gives it to chpasswd the same way. sshd itself gets none.
+"$installer/start-clouve-ops-sshd.sh" < <(printf '%s\n' "$ops_password") &
+unset ops_password
 
 # --- 6. the database -------------------------------------------------------------------------------------------------
 
-# One try: a plain PDO connection with the credentials from the environment. It prints only the error message, never
-# the stack trace, whose arguments would include the password. PDO::ATTR_TIMEOUT bounds only the TCP connect: the
-# server's greeting is read under mysqlnd.net_read_timeout (86400 s in this image), so a server that accepts and never
-# greets would hold a try past the deadline. timeout 10 bounds the whole try.
+# One try: a plain PDO connection with the host, database and user from the environment and the password from stdin. It
+# prints only the error message, never the stack trace, whose arguments would include the password.
+# PDO::ATTR_TIMEOUT bounds only the TCP connect: the server's greeting is read under mysqlnd.net_read_timeout (86400 s
+# in this image), so a server that accepts and never greets would hold a try past the deadline. timeout 10 bounds the
+# whole try. It runs in the background and this script waits for it, so a stop request ends the wait at once.
 IFS= read -r -d '' db_check <<'PHP' || :
+$password = (string) stream_get_contents(STDIN);
+if (substr($password, -1) === "\n") {
+    $password = substr($password, 0, -1);
+}
 try {
     new PDO("mysql:host=" . getenv('NEXTCLOUD_DB_HOST') . ";dbname=" . getenv('NEXTCLOUD_DB_NAME'),
-        getenv('NEXTCLOUD_DB_USER'), getenv('NEXTCLOUD_DB_PASSWORD'), [PDO::ATTR_TIMEOUT => 5]);
+        getenv('NEXTCLOUD_DB_USER'), $password, [PDO::ATTR_TIMEOUT => 5]);
 } catch (Throwable $e) {
     echo $e->getMessage(), "\n";
     exit(1);
@@ -174,9 +247,14 @@ db_wait=300
 nc_log "waiting for the database at $NEXTCLOUD_DB_HOST (at most $db_wait s)"
 deadline=$((SECONDS + db_wait))
 next_log=$SECONDS
+db_out=$(mktemp)
+trap 'rm -f -- "$db_out"' EXIT
 while :; do
     rc=0
-    reason=$(timeout 10 php -d display_errors=stderr -r "$db_check" 2>&1) || rc=$?
+    timeout 10 php -d display_errors=stderr -r "$db_check" < <(printf '%s\n' "$db_password") >"$db_out" 2>&1 &
+    wait "$!" || rc=$?
+    stopped
+    reason=$(cat -- "$db_out")
     if [ "$rc" -eq 0 ]; then
         break
     fi
@@ -197,17 +275,83 @@ while :; do
         nc_log "the database does not answer yet: $reason"
         next_log=$((SECONDS + 30))
     fi
-    sleep 5
+    pause 5
+    stopped
 done
+rm -f -- "$db_out"
+trap - EXIT
 nc_log "the database answers"
 
+# The install gate: it only reads (version.php, config.php as www-data, the database) and decides; on installed it
+# also writes the record's installed (when missing) and last-good (15.4).
+image_version=$(nc_version_of /usr/src/nextcloud/version.php)
+GATE_APP=nextcloud
+GATE_TITLE=Nextcloud
+GATE_TOP=/var/www/html
+GATE_VOLUMES=(/var/www/html)
+# install-record.sh's gate_app_installed sets both for a site that isn't installed.
+GATE_GONE="version.php is gone"
+GATE_REPAIR=no
+# Nextcloud names no check to run before the record (GATE_BEFORE_RECORD), so status 3 doesn't come today; the case keeps
+# the library's contract, as Odoo's and Gibbon's do (D503-939).
+gate_status=0
+gate_decide || gate_status=$?
+case $gate_status in
+    0) ;;
+    # shellcheck disable=SC2119  # no command to start: sshd is up already
+    3) gate_wait ;;
+    *) exit 1 ;;
+esac
+case $GATE_DECISION in
+    install | redo)
+        # The first install sets the admin's password from NEXTCLOUD_ADMIN_PASSWORD, and there is no default: with
+        # none, the start stops as below (D503-665), and its note is all it writes. The check reads an unexported copy.
+        declare +x NEXTCLOUD_ADMIN_PASSWORD="$admin_password"
+        if ! gate_password_check NEXTCLOUD_ADMIN_PASSWORD "" "$image_version"; then
+            unset NEXTCLOUD_ADMIN_PASSWORD
+            # shellcheck disable=SC2119  # no command to start: sshd is up already
+            gate_wait
+        fi
+        unset NEXTCLOUD_ADMIN_PASSWORD
+        standin_start setup
+        # The set-up's limit (D503-381; install-gate.sh's gate_limit_start): past it the start stops with its own
+        # STOPPED line, the note and the stopped page, instead of showing the set-up page for good. 2400 s is above
+        # the slowest first install measured (the image's README), and CLOUVE_INSTALL_LIMIT_SECONDS can set another.
+        # The stop starts sshd again from PID 1's copy of the password (its first start is killed with the rest).
+        gate_limit_start 2400 "$image_version" "$installer/start-clouve-ops-sshd.sh" --from-pid1
+        if [ "$GATE_DECISION" = install ]; then
+            gate_set installing || exit 1
+        else
+            nc_redo_cut_install || exit 1
+        fi
+        ;;
+    stop)
+        # The site isn't installed, but the volume holds one: no install, no cron and no Apache. The STOPPED line, the
+        # note, the stand-in's stopped page and the wait; sshd is up already (step 5).
+        gate_stop "$(nc_version_of /var/www/html/version.php)" "$image_version"
+        # shellcheck disable=SC2119  # no command to start: sshd is up already
+        gate_wait
+        ;;
+esac
+gate_clear_note || exit 1
+stopped
+
+# The volume's top folder. On a new Kubernetes disk it is root's, mode 755, and www-data could make nothing in it: not
+# the init lock of step 8, and the official entrypoint's read-only open of the lock would then stop every start. Docker
+# fills a new volume from the image, where the folder is www-data's and 1777, so there it is already as it should be.
+# The install gate comes first, so a start that stops there leaves the volume as it was; the record's folder in it
+# stays root's.
+nc_claim_new_volume /var/www/html || :
+
 # The repair runs as www-data, which owns config.php: PHP includes config.php to read it, and config.php is code that
-# www-data can change, so root must not run it. It needs no database. Its status is 0 when it changed config.php (it
-# logs that), 1 when there was nothing to change and 2 when it could not (it warns). None of them stops the start.
+# www-data can change, so root must not run it. It needs no database, and reads the password on its stdin. Its status
+# is 0 when it changed config.php (it logs that), 1 when there was nothing to change and 2 when it could not (it
+# warns). None of them stops the start. It runs at every start, before the official entrypoint and the hooks, which
+# get no database password and need none: a clone's config.php names the right database before any occ call.
 if [ -f /var/www/html/config/config.php ]; then
     rc=0
     # shellcheck disable=SC2016  # $1 is for the inner bash, which gets the path of lib.sh as its first argument.
-    runuser -u www-data -- bash -c '. "$1" && nc_repair_db_config' _ "$installer/lib.sh" || rc=$?
+    printf '%s\n' "$db_password" | nc_www bash -c '. "$1" && nc_repair_db_config' _ "$installer/lib.sh" || rc=$?
     case $rc in
         0 | 1 | 2) ;;
         *) nc_warn "the check of the database settings in config.php failed (exit status $rc)" ;;
@@ -224,7 +368,7 @@ fi
 # runs as www-data, which owns config.php, and needs the database, so this comes after the wait (nc_clear_cut_off_backup
 # in lib.sh).
 if [ -f /var/www/html/config/config.php ]; then
-    OCC='runuser -u www-data -- php /var/www/html/occ' nc_clear_cut_off_backup
+    OCC='nc_www php /var/www/html/occ' nc_clear_cut_off_backup
 fi
 
 # --- 8. the init lock ------------------------------------------------------------------------------------------------
@@ -238,21 +382,33 @@ nc_make_init_lock /var/www/html/nextcloud-init-sync.lock || :
 # --- 9. cron ---------------------------------------------------------------------------------------------------------
 
 # BusyBox crond runs the image's root-owned crontab for www-data (*/5 * * * * php -f /var/www/html/cron.php), and its
-# jobs inherit this environment. SIGHUP: see step 4.
-#
-# Cron also waits until the volume's version.php is the image's. On a start that upgrades, config.php already says
-# installed while the official entrypoint is still copying the new code over the old, and cron.php must not run on
-# that mix. version.php is the last file the copy writes. From then on cron.php itself skips until occ upgrade is done.
+# jobs inherit this environment. SIGHUP: see step 4. start-cron.sh waits until config.php says Nextcloud is installed
+# and the volume's version.php is the image's, then becomes crond.
 (
     trap '' HUP
-    until grep -q "'installed' => true" /var/www/html/config/config.php 2>/dev/null &&
-        cmp -s /var/www/html/version.php /usr/src/nextcloud/version.php; do
-        sleep 10
-    done
-    exec busybox crond -f -L /dev/stdout
+    exec "$installer/start-cron.sh"
 ) &
 
-# --- 10. the official entrypoint -------------------------------------------------------------------------------------
+# --- 10. the first install -------------------------------------------------------------------------------------------
+
+if [ "$GATE_DECISION" != installed ]; then
+    nc_log 'a new volume: the official entrypoint copies the code and installs Nextcloud'
+    rc=0
+    CLV_NC_FIRST_INSTALL_STEP=1 NEXTCLOUD_UPDATE=1 NEXTCLOUD_ADMIN_PASSWORD="$admin_password" \
+        MYSQL_HOST="$NEXTCLOUD_DB_HOST" MYSQL_DATABASE="$NEXTCLOUD_DB_NAME" MYSQL_USER="$NEXTCLOUD_DB_USER" \
+        MYSQL_PASSWORD="$db_password" /entrypoint.sh true || rc=$?
+    stopped
+    if [ "$rc" -ne 0 ]; then
+        printf '[nextcloud] ERROR: the first install stopped with exit status %s, so Nextcloud is not started; the next start installs it again from the start\n' "$rc" >&2
+        exit 1
+    fi
+    # The install's last write is done (the hooks' work follows in step 11 and runs again while it isn't finished), and
+    # no code of the site has been served yet: from here on the install gate counts Nextcloud as installed (14.3).
+    gate_set installed || exit 1
+fi
+unset admin_password db_password
+
+# --- 11. the official entrypoint -------------------------------------------------------------------------------------
 
 # While a restore is cut off, an upgrade to this image waits. The official entrypoint would copy the new code over the
 # old and run occ upgrade on a half-restored database, and a failure there would stop the container at every start.
@@ -260,6 +416,11 @@ nc_make_init_lock /var/www/html/nextcloud-init-sync.lock || :
 # meanwhile (step 9 needs the image's version.php).
 if nc_hold_upgrade_for_restore; then
     nc_warn "A restore was cut off ($(nc_marker_path restore) is there), and the code on the volume is not this image's, so the upgrade waits until the AI Assistant finishes or undoes the restore. Apache starts on the code that is there, without the official entrypoint."
+    gate_limit_end
+    standin_stop
     exec "$@"
 fi
+# The set-up's limit ends, and the stand-in lets go of port 80 (both do nothing when they didn't run).
+gate_limit_end
+standin_stop
 exec /entrypoint.sh "$@"

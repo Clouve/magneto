@@ -20,6 +20,7 @@
 # (a test: 0 when a cut-off restore holds back an upgrade to this image),
 # nc_claim_new_volume (1 when a new disk's top folder could not be given to
 # www-data) and nc_make_init_lock (1 when the init lock file could not be made).
+# nc_www runs a command as www-data and has its status.
 #
 # The functions that run occ (nc_occ, nc_try_occ, nc_post_upgrade_steps,
 # nc_first_install_steps) pass occ's own stdout and stderr through as they are.
@@ -39,7 +40,8 @@
 #
 # tests/nextcloud-image.test.sh covers each function.
 
-# nc_log MSG...: "[nextcloud] MSG" on stdout.
+# nc_log MSG...: "[nextcloud] MSG" on stdout, which the entrypoint has moved to the container's stderr (installer/
+# clouve-signal.sh).
 nc_log() {
     local IFS=' '
     printf '[nextcloud] %s\n' "$*"
@@ -51,13 +53,41 @@ nc_warn() {
     printf '[nextcloud] WARNING: %s\n' "$*" >&2
 }
 
+# The settings that the start's www-data steps read from their environment: the database's (but its password), the
+# site's address, the admin's login and email, and the data folder that the install takes when one is set.
+NC_WWW_NAMES=(NEXTCLOUD_DB_HOST NEXTCLOUD_DB_NAME NEXTCLOUD_DB_USER NEXTCLOUD_URL NEXTCLOUD_ADMIN_USER NEXTCLOUD_ADMIN_EMAIL
+    NEXTCLOUD_DATA_DIR)
+
+# nc_www COMMAND...: COMMAND as www-data, the owner of the site's files, in the caller's working folder. A subshell takes
+# every exported variable but PATH, LANG and NC_WWW_NAMES out of COMMAND's environment and sets HOME to www-data's,
+# then execs setpriv, which becomes COMMAND, so the exit status and any signal are COMMAND's own. So no password reaches
+# a www-data step through its environment (the admin's, the database's, CLOUVE_OPS_PASSWORD), whoever runs the script,
+# and no value goes on a command line, which every process can read; a step that needs a password reads it on its
+# stdin (release 5.0.3, the design's section 1).
+nc_www() (
+    _nc_keep=" PATH LANG ${NC_WWW_NAMES[*]} "
+    while IFS= read -r _nc_name; do
+        case "$_nc_keep" in *" $_nc_name "*) ;; *) unset "$_nc_name" 2>/dev/null ;; esac
+    done < <(compgen -e)
+    export HOME=/var/www USER=www-data LOGNAME=www-data
+    exec setpriv --reuid=www-data --regid=www-data --init-groups -- "$@"
+)
+
 # _nc_php CODE [ARG...]: runs the PHP program CODE with ARG... in $argv. The "--"
 # keeps php from reading an argument such as --version as one of its own options.
-_nc_php() {
-    local code=$1
+# php gets no variable whose name holds PASSWORD, SECRET or TOKEN, in any case (the
+# rule of admin-password.test.sh's I2): the start calls it before it unsets the
+# passwords too (pid1_environment runs again in tini's child), and a program started
+# then would hold them. The other names stay: php's ini reads PHP_MEMORY_LIMIT and
+# PHP_UPLOAD_LIMIT from the environment.
+_nc_php() (
+    local code=$1 _nc_name
     shift
-    php -d display_errors=stderr -r "$code" -- "$@"
-}
+    while IFS= read -r _nc_name; do
+        case ${_nc_name^^} in *PASSWORD* | *SECRET* | *TOKEN*) unset "$_nc_name" 2>/dev/null ;; esac
+    done < <(compgen -e)
+    exec php -d display_errors=stderr -r "$code" -- "$@"
+)
 
 # _nc_is_mb VALUE: succeeds when VALUE is a plain number of MB. That means digits
 # only, and few enough of them that the shell's arithmetic can't wrap around
@@ -225,7 +255,9 @@ nc_memory_limit_mb() {
     else
         return 0
     fi
-    value=$(cat "$file" 2>/dev/null) || return 0
+    # bash reads the file itself: a cat started here, before the start unsets the
+    # passwords, would hold them (I2).
+    { value=$(< "$file"); } 2>/dev/null || return 0
     case $value in
         '' | *[!0-9]*) return 0 ;;                   # "max", or anything else that isn't a number
     esac
@@ -352,8 +384,8 @@ nc_first_lines() {
 # /var/www/html/occ" when that is empty or unset, split at white space. What occ
 # prints and its exit status come back as they are. Two callers set OCC: the
 # tests, to a fake occ, and the root entrypoint, which runs as root, to
-# "runuser -u www-data -- php /var/www/html/occ" for its step 7 only. The hooks
-# and nextcloud-config.sh run as www-data and never get it.
+# "nc_www php /var/www/html/occ" for its step 7 only. The hooks and
+# nextcloud-config.sh run as www-data and never get it.
 nc_occ() {
     local IFS=$' \t\n'
     local -a cmd
@@ -802,7 +834,7 @@ nc_claim_new_volume() {
 nc_make_init_lock() {
     local file=${1:-/var/www/html/nextcloud-init-sync.lock}
     # shellcheck disable=SC2016  # $1 is for the inner sh, which gets the path as its first argument
-    if runuser -u www-data -- sh -c '
+    if nc_www sh -c '
         if [ -L "$1" ] || { [ -e "$1" ] && { [ ! -f "$1" ] || [ ! -O "$1" ]; }; }; then
             rm -rf -- "$1" || exit 1
         fi
@@ -925,13 +957,16 @@ nc_clear_cut_off_backup() {
 # nc_sweep_leftovers [CONFIG_FILE]: removes what a run that was killed leaves
 # behind. There are two kinds. The private file of the database settings,
 # $NC_TMP_DIR/db.XXXXXX (/run/clouve/tmp when NC_TMP_DIR is not set), comes from
-# nextcloud-config.sh. The half-written copy of config.php, .config.php.<12 hex
+# nextcloud-config.sh in images older than 5.0.3 (from 5.0.3 the root entrypoint
+# repairs those settings without one). The half-written copy of config.php, .config.php.<12 hex
 # digits> next to CONFIG_FILE, comes from nc_repair_db_config. CONFIG_FILE is
 # $NC_CONFIG_FILE, or /var/www/html/config/config.php, when not given.
 #
 # The EXIT traps that delete these files do not run when the container is
-# stopped, because PID 1 ignores SIGTERM and the container is then killed, and a
-# PHP fatal error in the middle of the write leaves the copy as well. So the next
+# stopped: the stop signal goes to PID 1 alone (from 5.0.3 tini, which passes it
+# on to its one child, the start-up or Apache), never to these scripts, and the
+# container is then killed. A PHP fatal error in the middle of the write leaves
+# the copy as well. So the next
 # run clears them. Only plain files with exactly those names go, never a symlink,
 # and nothing else is using them, because the scripts run one after another. It
 # prints nothing and returns 0.
@@ -962,16 +997,17 @@ nc_sweep_leftovers() {
 
 # nc_repair_db_config [CONFIG_FILE]: makes dbhost, dbname, dbuser and dbpassword
 # in config.php equal to NEXTCLOUD_DB_HOST, NEXTCLOUD_DB_NAME, NEXTCLOUD_DB_USER
-# and NEXTCLOUD_DB_PASSWORD, without starting occ. CONFIG_FILE is $NC_CONFIG_FILE,
-# or /var/www/html/config/config.php, when not given.
+# and the deployment's NEXTCLOUD_DB_PASSWORD, which it reads on its stdin (one
+# line), without starting occ. CONFIG_FILE is $NC_CONFIG_FILE, or
+# /var/www/html/config/config.php, when not given.
 #
 # occ cannot start while config.php names a database it cannot reach, not even for
 # config:system:set, and a clone's config.php names the database of the deployment
-# it was copied from. So nextcloud-config.sh calls this, as www-data, when occ
-# status fails. The root entrypoint calls it too, as www-data through runuser (not
-# as root: config.php is code that www-data can change), before it hands over to the
-# official entrypoint, whose own occ upgrade would otherwise fail on a clone whose
-# image is newer than its volume. Either way config.php keeps its owner and mode.
+# it was copied from. So the root entrypoint calls this at every start, as www-data
+# through nc_www (not as root: config.php is code that www-data can change), before
+# it hands over to the official entrypoint, whose own occ upgrade would otherwise
+# fail on a clone whose image is newer than its volume, and before any hook or occ
+# call. config.php keeps its owner and mode.
 #
 # The status is 0 when it changed config.php (it logs that, with no value), 1 when
 # config.php was already right, and 2 when it could not (a warning says why). It
@@ -985,9 +1021,9 @@ nc_sweep_leftovers() {
 # gets config.php's mode and owner, and nc_sweep_leftovers (called first) removes
 # one that a kill or a PHP fatal error left behind.
 #
-# The password reaches PHP through the environment of the PHP process, so it is on
-# no command line, and PHP's display_errors is off so that nothing PHP says can
-# quote it. config.php is code, and what it prints while PHP includes it (text
+# The password reaches PHP on its stdin, so it is on no command line and in no
+# environment, and PHP's display_errors is off so that nothing PHP says can quote
+# it. config.php is code, and what it prints while PHP includes it (text
 # outside <?php ?>, an echo, a warning that quotes a string) can hold a secret, so
 # that output is thrown away.
 nc_repair_db_config() {
@@ -996,8 +1032,7 @@ nc_repair_db_config() {
 
     IFS= read -r -d '' code <<'PHP' || :
 $file = $argv[1];
-$want = ['dbhost' => 'NEXTCLOUD_DB_HOST', 'dbname' => 'NEXTCLOUD_DB_NAME',
-         'dbuser' => 'NEXTCLOUD_DB_USER', 'dbpassword' => 'NEXTCLOUD_DB_PASSWORD'];
+$want = ['dbhost' => 'NEXTCLOUD_DB_HOST', 'dbname' => 'NEXTCLOUD_DB_NAME', 'dbuser' => 'NEXTCLOUD_DB_USER'];
 $new = [];
 foreach ($want as $key => $var) {
     $value = getenv($var);
@@ -1007,6 +1042,15 @@ foreach ($want as $key => $var) {
     }
     $new[$key] = $value;
 }
+$value = (string) stream_get_contents(STDIN);
+if (substr($value, -1) === "\n") {
+    $value = substr($value, 0, -1);
+}
+if ($value === '') {
+    echo "NEXTCLOUD_DB_PASSWORD is not set";
+    exit(2);
+}
+$new['dbpassword'] = $value;
 if (!is_file($file) || !is_readable($file)) {
     echo "cannot read $file";
     exit(2);
@@ -1056,7 +1100,7 @@ if (!$ok || !rename($tmp, $file)) {
 PHP
 
     reason=$(NEXTCLOUD_DB_HOST=${NEXTCLOUD_DB_HOST-} NEXTCLOUD_DB_NAME=${NEXTCLOUD_DB_NAME-} \
-             NEXTCLOUD_DB_USER=${NEXTCLOUD_DB_USER-} NEXTCLOUD_DB_PASSWORD=${NEXTCLOUD_DB_PASSWORD-} \
+             NEXTCLOUD_DB_USER=${NEXTCLOUD_DB_USER-} \
              php -d display_errors=0 -d log_errors=0 -r "$code" -- "$file" 2>&1) || rc=$?
     case $rc in
         0) nc_log 'database settings in config.php updated to match the environment'; return 0 ;;

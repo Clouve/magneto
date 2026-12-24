@@ -159,6 +159,18 @@ session — the safety gates documented in the skill's `SKILL.md`.
     them locally. Specifically: never `apachectl stop` /
     `mysqld kill` / drop schema / `rm -rf` inside those containers
     without an explicit user ack.
+11. **A stopped site leaves a note: read it first, and never remove
+    it.** When Apache isn't serving and `sudo cat
+    /var/www/html/.clouve-state/needs-attention` (in the moodle
+    container, over `clouve-ops`) shows a note, the site is stopped, not
+    starting. Tell the owner the note's reason. Never remove the note or
+    `/var/www/html/.clouve-state/installed`, and never empty a volume:
+    Clouve support repairs the site, or restores it from a backup when
+    the repair can't. While Moodle is stopped or its first install runs, a
+    stand-in page answers on port 80 with the header
+    `X-Clouve-Standin: moodle`, titled "Moodle needs Clouve support" or
+    "Moodle is being set up", and
+    `~/.claude/skills/moodle/scripts/verify-health.sh` says which.
 
 If your confidence in the correct course of action is below **9 out of
 10**, pause and ask the user clarifying questions before proceeding.

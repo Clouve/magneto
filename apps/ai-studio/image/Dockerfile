@@ -80,8 +80,9 @@ RUN groupadd --system --gid 990 mongodb \
 
 # mongo-express — browser access to the seeded MongoDB. It is an HTTP app, so
 # it rides clv-proxy like any other dev-server port (the raw MongoDB wire
-# protocol cannot — no Host header to route on; native clients use the SSH
-# tunnel instead). Built from the GitHub tag because the npm tarballs are
+# protocol cannot: no Host header to route on, and there is no outside SSH or
+# raw TCP path, so native clients don't reach it; the AI Assistant runs mongosh
+# inside). Built from the GitHub tag because the npm tarballs are
 # unusable for direct install: every published version omits both src/ and
 # the webpack dist/ + build-assets.json the app needs at startup, and 1.0.2
 # (the last stable) additionally carries a github:-hosted dependency whose
@@ -154,9 +155,9 @@ RUN sed -i "s|@SLUG@|${SEED_SLUG}|g" \
         "/home/clouve-ops/projects/${SEED_SLUG}/README.md" \
         "/home/clouve-ops/projects/${SEED_SLUG}/NOTES.md" \
     && cd "/home/clouve-ops/projects/${SEED_SLUG}/backend" \
-    && npm install --no-audit --no-fund \
+    && npm ci --no-audit --no-fund \
     && cd "/home/clouve-ops/projects/${SEED_SLUG}/frontend" \
-    && npm install --no-audit --no-fund \
+    && npm ci --no-audit --no-fund \
     && npm cache clean --force \
     && chmod 600 "/home/clouve-ops/projects/${SEED_SLUG}/backend/.env" \
     && chown -R clouve-ops:clouve-ops /home/clouve-ops

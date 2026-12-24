@@ -11,14 +11,15 @@
 # 1. Before the database answers (the database host can't be resolved):
 #    PID 1's environment, which the AI Assistant reads once its sshd answers,
 #    holds LIMESURVEY_DB_USER and DB_MYSQL_ENGINE=InnoDB; clouve-ops signs in
-#    over SSH; both volumes' top folders are www-data's; the stand-in for the
+#    over SSH; both volumes' top folders are still root's (the install
+#    gate hasn't decided yet); the stand-in for the
 #    health check answers GET / with 200 and everything else with 503 and
 #    Retry-After, and has no CLOUVE_OPS_PASSWORD; no command line holds a
 #    password while the entrypoint asks the database; the image's state
 #    folder, clouve/, is root's with mode 700; docker stop and SIGTERM end
 #    the wait at once, with status 0; and a database that never answers ends
 #    the container with status 1.
-# 2. A start without DB_PASSWORD or ADMIN_PASSWORD stops with status 1,
+# 2. A start without DB_PASSWORD stops with status 1,
 #    prints no value and leaves the volumes as they were.
 # 3. A new install: no password is on any command line while it runs (the
 #    process list is sampled about ten times a second) or in the log; the
@@ -44,18 +45,18 @@
 #    AI Assistant (clouve/needs-attention) says kind=restore, and clouve-ops signs
 #    in; the wait outlasts DB_WAIT_SECONDS; docker stop ends it at once; and
 #    when the marker goes, the same container starts the site.
-# 9. An installed site whose database was lost: the install into the empty
-#    database is killed halfway, and the next start clears it and installs
-#    again, with the security.php from before.
+# 9. An installed site whose database was lost: the start stops at the
+#    install gate, and nothing is installed into the empty database. With the
+#    database back from its dump, the site starts (10's PUBLIC_URL start).
 # 10. tool.php changes the real settings of a config.php that also has the
 #    same settings commented out, and a PUBLIC_URL without http:// gets a
 #    warning.
-# 11. A volume with no code and a database with tables: the start waits for
-#    repair (no Apache, the "needs attention" page, the sshd, a FAILED line,
-#    and the note clouve/needs-attention with the line's words, kind=repair),
+# 11. A volume with no code and a database with tables: the start stops
+#    at the install gate (no Apache, the "needs attention" page, the sshd, a
+#    STOPPED line, and the note clouve/needs-attention with its words),
 #    and nothing is changed.
 #
-# Every container, volume and network is named ls-ep-t-* (LS_TEST_PREFIX
+# Every container, volume and network is named ls-ep-t-<pid>-* (LS_TEST_PREFIX
 # changes that) and is removed at the end, with the images the test built.
 #
 # Usage: bash tests/limesurvey-entrypoint.test.sh [--image limesurvey=REF] [--image limesurvey-mariadb=REF] [--keep]
@@ -66,9 +67,12 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PREFIX="${LS_TEST_PREFIX:-ls-ep-t-}"
+PREFIX="${LS_TEST_PREFIX:-ls-ep-t-$$-}"
 # shellcheck source=lib/limesurvey-test-lib.sh
 . "$SCRIPT_DIR/lib/limesurvey-test-lib.sh"
+# stdout_check: only the signal writer holds the container's stdout (installer/clouve-signal.sh, D503-570)
+# shellcheck source=lib/stdout-check.sh
+. "$SCRIPT_DIR/lib/stdout-check.sh"
 
 VERSION=7.10.0
 DB_VERSION=718
@@ -92,7 +96,7 @@ docker network create "${PREFIX}net" >/dev/null
 
 # top_folder VOLUME: "<owner>:<group> <mode>" of a volume's top folder, and whether lost+found is still root's.
 top_folder() {
-  docker run --rm --network none -v "$1:/v:ro" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "$1:/v:ro" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" \
     sh -c 'echo "$(stat -c "%u:%g %a" /v) lost+found=$(stat -c "%u:%g %a" /v/lost+found 2>/dev/null)"'
 }
 # environ_of CONTAINER PID: the environment of a process, one NAME=value per line, read as root.
@@ -122,9 +126,10 @@ whoami=""
 for _ in $(seq 1 30); do whoami="$(ls_ssh_whoami "$A" "$LS_OPS_PW")"; [ -n "$whoami" ] && break; sleep 1; done
 assert_eq "clouve-ops signs in over SSH while the entrypoint waits" "clouve-ops" "$whoami"
 assert_eq "a wrong password is refused" "" "$(ls_ssh_whoami "$A" "not-$LS_OPS_PW")"
-assert_eq "the code volume's top folder is www-data's, lost+found untouched" "33:33 755 lost+found=0:0 700" \
+# The install gate decides first, and it needs the database: until then nothing on a volume changes (D503-1222).
+assert_eq "the code volume's top folder is still root's, lost+found untouched" "0:0 755 lost+found=0:0 700" \
   "$(top_folder "${PREFIX}wait-html")"
-assert_eq "the upload volume's top folder is www-data's, lost+found untouched" "33:33 755 lost+found=0:0 700" \
+assert_eq "the upload volume's top folder is still root's, lost+found untouched" "0:0 755 lost+found=0:0 700" \
   "$(top_folder "${PREFIX}wait-upload")"
 assert_eq "the stand-in answers GET / with 200" "200" "$(ls_http "$A" /)"
 assert_contains "with a short page that says what is going on" \
@@ -141,7 +146,8 @@ standin_pid="$(docker exec "$A" pgrep -f 'php -S' | head -n 1)"
 standin_user="$(docker exec "$A" ps -o user= -p "${standin_pid:-0}" 2>/dev/null | tr -d ' ')"
 assert_eq "the stand-in runs as www-data" "www-data" "$standin_user"
 assert_eq "the stand-in has no CLOUVE_OPS_PASSWORD" "0" "$(environ_of "$A" "${standin_pid:-0}" | grep -c '^CLOUVE_OPS_PASSWORD=')"
-assert_eq "the log holds no password" "0" "$(ls_secrets_in "$(docker logs "$A" 2>&1)")"
+whole_log "$A"
+assert_eq "the log holds no password" "0" "$(ls_secrets_in "$DOCKER_LOG")"
 assert_eq "the image's state folder, clouve/, is root's with mode 700" "root:root 700" \
   "$(docker exec "$A" stat -c '%U:%G %a' /var/www/html/clouve 2>/dev/null)"
 assert_eq "www-data can't list it" "denied" \
@@ -152,53 +158,56 @@ docker stop -t 30 "$A" >/dev/null 2>&1
 took=$(( $(date +%s) - t0 ))
 if [ "$took" -le 8 ]; then pass "docker stop ends the wait in $took s (it may wait 30)"; else fail "docker stop ends the wait in $took s (it may wait 30)"; fi
 assert_eq "the container ends with status 0, not with a kill's 137" "0" "$(docker inspect --format '{{.State.ExitCode}}' "$A")"
-assert_contains "the log says it was asked to stop" "$(docker logs "$A" 2>&1)" "the container was asked to stop before LimeSurvey was started"
-docker rm -f -v "$A" >/dev/null 2>&1
+whole_log "$A"
+assert_contains "the log says it was asked to stop" "$DOCKER_LOG" "the container was asked to stop before LimeSurvey was started"
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 ls_start_app "$A" "${PREFIX}db.invalid" "${PREFIX}wait-html" "${PREFIX}wait-upload" "$IMAGE"
 ls_wait_log "$A" "waiting for the database at ${PREFIX}db.invalid" 60 || fail "the entrypoint waits for the database again"
 sleep 2
 docker kill -s TERM "$A" >/dev/null 2>&1
 code="$(ls_wait_exit "$A" 8)"
 assert_eq "SIGTERM ends the wait too, with status 0, within 8 s" "0" "${code:-still running}"
-docker rm -f -v "$A" >/dev/null 2>&1
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 
 A="${PREFIX}nodb"
 ls_start_app "$A" "${PREFIX}db.invalid" "${PREFIX}wait-html" "${PREFIX}wait-upload" "$IMAGE" -e DB_WAIT_SECONDS=6
 code="$(ls_wait_exit "$A" 90)"
-log="$(docker logs "$A" 2>&1)"
+whole_log "$A"; log="$DOCKER_LOG"
 assert_eq "a database that never answers ends the container with status 1" "1" "$code"
 assert_contains "and the log says so" "$log" "did not answer within 6 s"
 assert_lacks "Apache never started" "$log" "starting Apache"
-docker rm -f -v "$A" >/dev/null 2>&1
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 # A database host that takes the connection and never greets: the client waits, so the process list shows it.
-docker run -d --name "${PREFIX}mute" --network "${PREFIX}net" --memory 64m "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" \
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "${PREFIX}mute" --network "${PREFIX}net" --memory 64m "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" \
   sh -c 'while :; do tail -f /dev/null | nc -l -p 3306 > /dev/null; done' >/dev/null
 A="${PREFIX}slowdb"
 ls_start_app "$A" "${PREFIX}mute" "${PREFIX}wait-html" "${PREFIX}wait-upload" "$IMAGE" -e "CLOUVE_OPS_PASSWORD=$LS_OPS_PW"
 ls_wait_log "$A" "waiting for the database at ${PREFIX}mute" 60 || fail "the entrypoint waits for the mute database"
 ls_watch_ps "$A" "$WORK/ps-wait" &
-sleep 12
+# The process list is sampled until the first try has ended.
+rc=0; ls_wait_log "$A" "no answer within 10 s" 60 || rc=$?
 touch "$WORK/ps-wait.stop"; wait
 if grep -q "mariadb -h ${PREFIX}mute" "$WORK/ps-wait"; then pass "the process list was sampled while the entrypoint asked the database"; else
   fail "the process list was sampled while the entrypoint asked the database"; fi
 assert_eq "no command line held a password during the wait" "0" "$(ls_secrets_in "$(cat "$WORK/ps-wait")")"
-assert_contains "a database that doesn't greet is given 10 s per try" "$(docker logs "$A" 2>&1)" "no answer within 10 s"
-docker rm -f -v "$A" "${PREFIX}mute" >/dev/null 2>&1
+assert_eq "a database that doesn't greet is given 10 s per try" "0" "$rc"
+stream_check "$A"; docker rm -f -v "$A" "${PREFIX}mute" >/dev/null 2>&1
 docker volume rm -f "${PREFIX}wait-html" "${PREFIX}wait-upload" >/dev/null 2>&1
 
 # --- 2. missing passwords -------------------------------------------------------------------------------------------
 echo
 echo "A start without a password"
 ls_new_disk "${PREFIX}miss-html" "${PREFIX}miss-upload"
-for var in DB_PASSWORD ADMIN_PASSWORD; do
+# Without ADMIN_PASSWORD a new site stops at the install gate and waits: install-gate.test.sh, no-password.
+for var in DB_PASSWORD; do
   A="${PREFIX}miss"
   ls_start_app "$A" "${PREFIX}db.invalid" "${PREFIX}miss-html" "${PREFIX}miss-upload" "$IMAGE" -e "$var="
   code="$(ls_wait_exit "$A" 60)"
-  log="$(docker logs "$A" 2>&1)"
+  whole_log "$A"; log="$DOCKER_LOG"
   assert_eq "without $var the container stops with status 1" "1" "$code"
   assert_contains "the log names $var" "$log" "$var is not set"
   assert_eq "and holds no password" "0" "$(ls_secrets_in "$log")"
-  docker rm -f -v "$A" >/dev/null 2>&1
+  stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 done
 assert_eq "the code volume is as it was (root's top folder)" "0:0 755 lost+found=0:0 700" "$(top_folder "${PREFIX}miss-html")"
 docker volume rm -f "${PREFIX}miss-html" "${PREFIX}miss-upload" >/dev/null 2>&1
@@ -228,7 +237,7 @@ if [ "$samples" -ge 1 ]; then pass "the process list was sampled while console.p
 assert_eq "no command line held a password during the install" "0" "$(ls_secrets_in "$(cat "$WORK/ps-install")")"
 echo "       command lines seen during the install (php and the database client):"
 grep -E '^(php|mariadb|bash /clouve)' "$WORK/ps-install" | sort -u | head -n 8 | cut -c1-150 | sed 's/^/         /'
-log="$(docker logs "$A" 2>&1)"
+whole_log "$A"; log="$DOCKER_LOG"
 assert_eq "the log holds no password" "0" "$(ls_secrets_in "$log")"
 assert_eq "the code on the volume is LimeSurvey $VERSION" "$VERSION $DB_VERSION" "$(ls_code_version "$A")"
 assert_eq "the database is at version $DB_VERSION" "$DB_VERSION" "$(ls_db_version "$DB")"
@@ -249,9 +258,14 @@ assert_eq "the upload skeleton is on the nested volume" "" \
 assert_eq "no install stamp is left" "0" "$(docker exec "$A" sh -c 'ls /var/www/html/clouve/install-in-progress 2>/dev/null | wc -l')"
 assert_eq "nor the install's marker table" "0" \
   "$(ls_sql "$DB" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='limesurvey' AND table_name LIKE 'clouve%'")"
-assert_eq "Apache is PID 1" "apache2" "$(ls_pid1 "$A")"
+assert_eq "Apache serves (as PID 1, or as tini's child)" "apache2" "$(ls_serving "$A")"
 echo "       ps for PID 1: $(docker exec "$A" ps -o pid=,user=,args= -p 1 | tr -s ' ')"
-assert_eq "PID 1 (Apache) has no CLOUVE_OPS_PASSWORD" "0" "$(environ_of "$A" 1 | grep -c '^CLOUVE_OPS_PASSWORD=')"
+# Apache's own process: PID 1 up to 5.0.2, tini's child from 5.0.3 (apache_ready's APACHE_PID); from 5.0.3 PID 1, tini,
+# keeps CLOUVE_OPS_PASSWORD for the AI Assistant (tests/admin-password.test.sh checks the rest).
+apache_ready "$A" || :
+assert_eq "Apache's own process has no CLOUVE_OPS_PASSWORD" "0" \
+  "$(environ_of "$A" "${APACHE_PID:-1}" | grep -c '^CLOUVE_OPS_PASSWORD=')"
+assert_eq "once Apache serves, only the signal writer holds the container's stdout (D503-570)" "" "$(stdout_check "$A")"
 # shellcheck disable=SC2016  # PHP code
 docker exec -i -u www-data "$A" sh -c 'cat > /var/www/html/clv-ops-probe.php' <<'PHP'
 <?php
@@ -265,10 +279,10 @@ docker exec "$A" rm -f /var/www/html/clv-ops-probe.php
 assert_eq "clouve-ops still signs in over SSH" "clouve-ops" "$(ls_ssh_whoami "$A" "$LS_OPS_PW")"
 # The container has no syslog daemon, so sshd logs to the container's log (sshd -D -e): staff see the guessing.
 assert_eq "a wrong password signs nobody in" "" "$(ls_ssh_whoami "$A" "wrong-$LS_OPS_PW")"
-sleep 1
-log="$(docker logs "$A" 2>&1)"
-assert_eq "and the container's log has the failed sign-in, and the accepted one" "yes yes" \
-  "$(grep -q 'Failed password for clouve-ops' <<< "$log" && echo yes || echo no) $(grep -q 'Accepted password for clouve-ops' <<< "$log" && echo yes || echo no)"
+failed=0; ls_wait_log "$A" "Failed password for clouve-ops" 30 || failed=$?
+accepted=0; ls_wait_log "$A" "Accepted password for clouve-ops" 30 || accepted=$?
+assert_eq "and the container's log has the failed sign-in, and the accepted one" "0 0" "$failed $accepted"
+whole_log "$A"; log="$DOCKER_LOG"
 assert_eq "still with no password in the log" "0" "$(ls_secrets_in "$log")"
 assert_eq "the stand-in is gone" "0" "$(docker exec "$A" pgrep -fc 'php -S')"
 assert_eq "and Apache's answers carry no X-Clouve-Standin header" "0" \
@@ -295,13 +309,14 @@ rc=0; ls_wait_log "$A" "nothing to install or upgrade" 120 || rc=$?
 assert_eq "the second start finds nothing to install or upgrade" "0" "$rc"
 rc=0; ls_wait_apache "$A" 120 || rc=$?
 assert_eq "and Apache answers again" "0" "$rc"
-assert_eq "the install ran once" "1" "$(docker logs "$A" 2>&1 | grep -c 'new install: copying LimeSurvey')"
+whole_log "$A"
+assert_eq "the install ran once" "1" "$(grep -c 'new install: copying LimeSurvey' <<< "$DOCKER_LOG")"
 assert_eq "there is one admin account" "1" "$(ls_sql "$DB" "SELECT COUNT(*) FROM lime_users")"
 
 # --- 5. another address and a rotated database password -------------------------------------------------------------
 echo
 echo "Another PUBLIC_URL and a rotated database password"
-docker rm -f -v "$A" >/dev/null 2>&1
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 NEW_DB_PW="db-pw-rotated-'q\"\$x\\-91c2"
 LS_EXTRA_SECRETS=("$NEW_DB_PW")
 docker exec -i -e "MYSQL_PWD=$LS_DB_ROOT_PW" -e "T_PW=$NEW_DB_PW" "$DB" sh -c \
@@ -309,7 +324,7 @@ docker exec -i -e "MYSQL_PWD=$LS_DB_ROOT_PW" -e "T_PW=$NEW_DB_PW" "$DB" sh -c \
   || fail "the database password could be rotated"
 # A host that an admin added by hand stays.
 # shellcheck disable=SC2016  # PHP code
-docker run --rm --network none -u www-data -v "${PREFIX}html:/var/www/html" --entrypoint php "$IMAGE" -r '
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -u www-data -v "${PREFIX}html:/var/www/html" --entrypoint php "$IMAGE" -r '
   $f = "/var/www/html/application/config/allowed_hosts.php";
   file_put_contents($f, "<?php if (!defined(\"BASEPATH\")) exit(\"No direct script access allowed\");\nreturn array(\"allowedHosts\" => array(\"localhost\", \"alias.example.test\"));\n");'
 old_pw="$LS_DB_PW"
@@ -334,11 +349,11 @@ assert_eq "and on the host added by hand" "200" \
 assert_eq "a host nobody listed gets 400" "400" \
   "$(ls_http "$A" /index.php/admin/authentication/sa/login -H 'Host: other.example.test')"
 assert_eq "the site reads its database with the new password" "200" "$(ls_http "$A" /index.php/admin/authentication/sa/login -H 'Host: localhost')"
-log="$(docker logs "$A" 2>&1)"
+whole_log "$A"; log="$DOCKER_LOG"
 assert_eq "the log holds no password, old or new" "0" "$(( $(ls_secrets_in "$log") + $(grep -cF -- "$old_pw" <<< "$log") ))"
 assert_lacks "an https:// PUBLIC_URL gets no warning" "$log" "PUBLIC_URL does not begin with"
-docker rm -f -v "$A" >/dev/null 2>&1
-SECURITY_SUM="$(docker run --rm --network none -v "${PREFIX}html:/v:ro" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" sha256sum /v/application/config/security.php | cut -d' ' -f1)"
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
+SECURITY_SUM="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "${PREFIX}html:/v:ro" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" sha256sum /v/application/config/security.php | cut -d' ' -f1)"
 
 # --- 6. an install that is cut off ----------------------------------------------------------------------------------
 echo
@@ -356,19 +371,20 @@ assert_eq "its tables are there" "1" "$(ls_sql "$DB2" "SELECT COUNT(*) FROM lime
 assert_eq "the install stamp is on the volume" "1" "$(docker exec "$A" sh -c 'ls /var/www/html/clouve/install-in-progress 2>/dev/null | wc -l')"
 assert_eq "the stand-in answers the health check meanwhile" "200" "$(ls_http "$A" /)"
 docker kill "$A" >/dev/null 2>&1
-docker rm -f -v "$A" >/dev/null 2>&1
+docker wait "$A" >/dev/null 2>&1   # the last lines are in the log once it has stopped (D503-1393)
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 ls_sql "$DB2" "INSERT INTO lime_settings_global (stg_name, stg_value) VALUES ('clv_test_leftover', 'from the cut-off install')" >/dev/null
 ls_start_app "$A" "$DB2" "${PREFIX}cut-html" "${PREFIX}cut-upload" "$IMAGE"
 rc=0; ls_wait_apache "$A" 300 || rc=$?
 assert_eq "the next start installs again and Apache answers" "0" "$rc"
-log="$(docker logs "$A" 2>&1)"
-assert_contains "the log says it cleared the unfinished install" "$log" "an install was cut off"
+whole_log "$A"; log="$DOCKER_LOG"
+assert_contains "the log says it cleared the unfinished install" "$log" "LimeSurvey's first install on this volume was cut off"
 assert_eq "the cut-off install's tables were dropped (its leftover row is gone)" "0" \
   "$(ls_sql "$DB2" "SELECT COUNT(*) FROM lime_settings_global WHERE stg_name='clv_test_leftover'")"
 assert_eq "there is one admin account" "1" "$(ls_sql "$DB2" "SELECT COUNT(*) FROM lime_users")"
 assert_eq "the site is LimeSurvey $VERSION" "$VERSION $DB_VERSION" "$(ls_code_version "$A")"
 assert_eq "no install stamp is left" "0" "$(docker exec "$A" sh -c 'ls /var/www/html/clouve/install-in-progress 2>/dev/null | wc -l')"
-docker rm -f -v "$A" >/dev/null 2>&1
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 
 # --- 7. a demo survey import that is cut off ------------------------------------------------------------------------
 echo
@@ -379,10 +395,11 @@ assert_eq "the import reaches the pause after the survey is in" "0" "$rc"
 assert_eq "the survey is in the database, and the marker is not yet on the volume" "1 0" \
   "$(ls_sql "$DB2" "SELECT COUNT(*) FROM lime_surveys") $(docker exec "$A" sh -c 'ls /var/www/html/.demo_data_installed 2>/dev/null | wc -l')"
 docker kill "$A" >/dev/null 2>&1
-docker rm -f -v "$A" >/dev/null 2>&1
+docker wait "$A" >/dev/null 2>&1   # the same
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 ls_start_app "$A" "$DB2" "${PREFIX}cut-html" "${PREFIX}cut-upload" "$IMAGE" -e INSTALL_DEMO_DATA=true
 rc=0; ls_wait_apache "$A" 300 || rc=$?
-log="$(docker logs "$A" 2>&1)"
+whole_log "$A"; log="$DOCKER_LOG"
 assert_eq "the next start comes up" "0" "$rc"
 assert_contains "it found the survey that the last start had imported, and did not import again" "$log" "It is not imported again"
 assert_eq "there is one demo survey, not two" "1" "$(ls_sql "$DB2" "SELECT COUNT(*) FROM lime_surveys")"
@@ -392,14 +409,14 @@ assert_eq "the start logged no warning" "" "$(grep -F '[limesurvey] WARNING' <<<
 docker restart "$A" >/dev/null
 rc=0; ls_wait_apache "$A" 120 || rc=$?
 assert_eq "a restart imports nothing again" "0 1" "$rc $(ls_sql "$DB2" "SELECT COUNT(*) FROM lime_surveys")"
-docker rm -f -v "$A" >/dev/null 2>&1
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 
 # --- 8. a restore that the skill has under way ----------------------------------------------------------------------
 echo
 echo "The AI Assistant's skill has a restore under way when the container starts"
 # What the skill's restore.sh leaves when the container restarts in the middle: its marker, a folder and a file of
 # root's, and a database that is half loaded (here: LimeSurvey's settings table is not there yet).
-docker run --rm --network none -v "${PREFIX}cut-html:/v" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" sh -c \
+docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "${PREFIX}cut-html:/v" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" sh -c \
   'mkdir -p -m 700 /v/clouve/backups && printf "20261112-101500\nstarted 20261112-101502 UTC\n" > /v/clouve/backups/RESTORE-IN-PROGRESS &&
    chmod 600 /v/clouve/backups/RESTORE-IN-PROGRESS && chown -R 0:0 /v/clouve/backups' || fail "the marker could be written"
 ls_sql "$DB2" "RENAME TABLE lime_settings_global TO clv_not_loaded_yet" >/dev/null
@@ -408,10 +425,10 @@ A="${PREFIX}rest"
 ls_start_app "$A" "$DB2" "${PREFIX}cut-html" "${PREFIX}cut-upload" "$IMAGE" -e "CLOUVE_OPS_PASSWORD=$LS_OPS_PW" -e DB_WAIT_SECONDS=5
 rc=0; ls_wait_log "$A" "a restore from a backup is under way" 60 || rc=$?
 assert_eq "the start says that a restore is under way" "0" "$rc"
-sleep 12
-log="$(docker logs "$A" 2>&1)"
-assert_eq "it is still waiting after 12 s, though DB_WAIT_SECONDS is 5" "true entrypoint.sh" \
-  "$(docker inspect --format '{{.State.Running}}' "$A") $(ls_pid1 "$A")"
+sleep 12    # how long it must go on waiting, not a wait for the log
+whole_log "$A"; log="$DOCKER_LOG"
+assert_eq "it is still waiting after 12 s, though DB_WAIT_SECONDS is 5: tini's child is the entrypoint" \
+  "true tini entrypoint.sh" "$(docker inspect --format '{{.State.Running}}' "$A") $(ls_start_shape "$A")"
 assert_eq "it said so once" "1" "$(grep -c 'a restore from a backup is under way' <<< "$log")"
 assert_contains "the line says how to finish the restore or give it up" "$log" "To give the restore up, remove the marker as root"
 assert_eq "it decided nothing about the site: no install, no upgrade, no refusal" "0" \
@@ -432,7 +449,7 @@ docker stop -t 30 "$A" >/dev/null 2>&1
 took=$(( $(date +%s) - t0 ))
 if [ "$took" -le 8 ]; then pass "docker stop ends the wait in $took s"; else fail "docker stop ends the wait in $took s"; fi
 assert_eq "with status 0" "0" "$(docker inspect --format '{{.State.ExitCode}}' "$A")"
-docker rm -f -v "$A" >/dev/null 2>&1
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 ls_start_app "$A" "$DB2" "${PREFIX}cut-html" "${PREFIX}cut-upload" "$IMAGE" -e "CLOUVE_OPS_PASSWORD=$LS_OPS_PW"
 rc=0; ls_wait_log "$A" "a restore from a backup is under way" 60 || rc=$?
 assert_eq "a new container waits again" "0" "$rc"
@@ -440,52 +457,43 @@ assert_eq "a new container waits again" "0" "$rc"
 ls_sql "$DB2" "RENAME TABLE clv_not_loaded_yet TO lime_settings_global" >/dev/null
 docker exec "$A" rm -f /var/www/html/clouve/backups/RESTORE-IN-PROGRESS
 rc=0; ls_wait_apache "$A" 120 || rc=$?
-log="$(docker logs "$A" 2>&1)"
+whole_log "$A"; log="$DOCKER_LOG"
 assert_eq "with the marker gone, the same container starts the site" "0" "$rc"
 assert_contains "the log says the start goes on" "$log" "the restore's marker is gone: the start goes on"
 assert_eq "and the note is gone" "gone" "$(docker exec "$A" sh -c 'if [ -e /var/www/html/clouve/needs-attention ]; then echo there; else echo gone; fi')"
 assert_contains "and the site is the one from before" "$log" "nothing to install or upgrade"
 assert_eq "the page is LimeSurvey's again" "0" "$(docker exec "$A" curl -s -m 10 http://127.0.0.1:8080/ | grep -c 'is being restored')"
-docker rm -f -v "$A" >/dev/null 2>&1
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 
 # --- 9. an installed site whose database was lost -------------------------------------------------------------------
 echo
-echo "An installed site whose database was lost: the install into the empty database is killed halfway"
+echo "An installed site whose database was lost: nothing is installed into the empty database (D503-1222)"
 LS_DB_PW="$NEW_DB_PW"
+docker exec -e "MYSQL_PWD=$LS_DB_ROOT_PW" "$DB" mariadb-dump -u root limesurvey > "$WORK/first-site.sql" || fail "the first site's database could be dumped"
 docker exec -e "MYSQL_PWD=$LS_DB_ROOT_PW" "$DB" mariadb -u root -e 'DROP DATABASE limesurvey; CREATE DATABASE limesurvey' >/dev/null 2>&1 ||
   fail "the first site's database could be emptied"
 A="${PREFIX}app"
-ls_start_app "$A" "$DB" "${PREFIX}html" "${PREFIX}upload" "$IMAGE" -e CLV_LS_TEST_PAUSE=install-done:600
-rc=0; ls_wait_log "$A" "test pause at install-done" 120 || rc=$?
-assert_eq "the start installs into the empty database" "0" "$rc"
-docker kill "$A" >/dev/null 2>&1
-# What a kill in the middle of the installer leaves: some of the tables. LimeSurvey's settings table, which says
-# that a site is installed, is among them, and the users table is not.
-ls_sql "$DB" "DROP TABLE lime_users, lime_surveys, lime_questions, lime_permissions" >/dev/null
-echo "       killed, with $(ls_sql "$DB" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='limesurvey'") tables left in the database"
-assert_eq "the install's stamp is on the volume, and says that only the database was being installed" "mode=database" \
-  "$(docker run --rm --network none -v "${PREFIX}html:/v:ro" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" sh -c 'grep "^mode=" /v/clouve/install-in-progress 2>/dev/null')"
-docker rm -f -v "$A" >/dev/null 2>&1
 ls_start_app "$A" "$DB" "${PREFIX}html" "${PREFIX}upload" "$IMAGE"
-rc=0; ls_wait_apache "$A" 300 || rc=$?
-log="$(docker logs "$A" 2>&1)"
-assert_eq "the next start comes up" "0" "$rc"
+rc=0; ls_wait_stopped "$A" 120 || rc=$?
+whole_log "$A"; log="$DOCKER_LOG"
+assert_eq "the start stops at the install gate" "0" "$rc"
 [ "$rc" -eq 0 ] || printf '%s\n' "$log" | tail -n 15 | sed 's/^/       | /'
-assert_contains "it cleared the cut-off install and installed again" "$log" "an install was cut off"
-assert_eq "the database is whole: version $DB_VERSION, one admin account" "$DB_VERSION 1" \
-  "$(ls_db_version "$DB") $(ls_sql "$DB" "SELECT COUNT(*) FROM lime_users")"
-assert_eq "security.php is the one from before the database was lost" "$SECURITY_SUM" \
-  "$(docker exec "$A" sha256sum /var/www/html/application/config/security.php | cut -d' ' -f1)"
-assert_eq "the code on the volume was not copied again" "0" "$(grep -c 'new install: copying LimeSurvey' <<< "$log")"
-assert_eq "no install stamp is left" "0" "$(docker exec "$A" sh -c 'ls /var/www/html/clouve/install-in-progress 2>/dev/null | wc -l')"
-docker rm -f -v "$A" >/dev/null 2>&1
+ls_assert_hold "a lost database" "$A" stopped
+ls_assert_note "a lost database" "$A" stopped
+assert_contains "the line says what is gone" "$log" "LimeSurvey's database tables are gone (the database limesurvey is empty)"
+assert_eq "the database is still empty" "0" "$(ls_sql "$DB" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='limesurvey'")"
+assert_eq "security.php is as it was, and no install began" "$SECURITY_SUM 0" \
+  "$(docker exec "$A" sha256sum /var/www/html/application/config/security.php | cut -d' ' -f1) $(docker exec "$A" sh -c 'ls /var/www/html/clouve/install-in-progress 2>/dev/null | wc -l')"
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
+# The database comes back from its dump, as support restores it. The start of "A PUBLIC_URL without http://" below serves it.
+docker exec -i -e "MYSQL_PWD=$LS_DB_ROOT_PW" "$DB" mariadb -u root limesurvey < "$WORK/first-site.sql" || fail "the first site's database could be put back"
 LS_DB_PW="$old_pw"
 
 # --- 10. config.php with commented-out settings, and a PUBLIC_URL that is no web address ----------------------------
 echo
 echo "A config.php that has its settings commented out as well"
 # shellcheck disable=SC2016  # the script is for the bash in the container
-out="$(docker run --rm --network none -u www-data -e LS_ROOT=/tmp/site -e DB_PASSWORD=new-pw-61f0 -e DB_HOST=new-host \
+out="$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -u www-data -e LS_ROOT=/tmp/site -e DB_HOST=new-host \
   -e DB_USERNAME=new-user -e DB_NAME=limesurvey -e PUBLIC_URL=https://new.example.test --entrypoint bash "$IMAGE" -c '
   mkdir -p /tmp/site/application/config && cat > /tmp/site/application/config/config.php <<"PHP"
 <?php if (!defined("BASEPATH")) exit("No direct script access allowed");
@@ -508,7 +516,7 @@ return array(
   ),
 );
 PHP
-  changed="$(php /clouve/limesurvey/installer/tool.php sync-config 2>&1)"; echo "status=$? changed=$changed"
+  changed="$(printf "%s\n" new-pw-61f0 | php /clouve/limesurvey/installer/tool.php sync-config 2>&1)"; echo "status=$? changed=$changed"
   php -r "define(\"BASEPATH\", \".\"); \$c = include \"/tmp/site/application/config/config.php\";
     echo \$c[\"components\"][\"db\"][\"password\"], \" \", \$c[\"components\"][\"db\"][\"username\"], \" \",
       \$c[\"components\"][\"db\"][\"connectionString\"], \" \", \$c[\"config\"][\"publicurl\"], \"\n\";"
@@ -527,10 +535,11 @@ ls_start_app "$A" "$DB" "${PREFIX}html" "${PREFIX}upload" "$IMAGE"
 rc=0; ls_wait_apache "$A" 120 || rc=$?
 LS_DB_PW="$old_pw"
 LS_PUBLIC_URL="http://localhost:8080"
-assert_eq "the site starts" "0" "$rc"
-assert_contains "and the log warns that PUBLIC_URL is no web address" "$(docker logs "$A" 2>&1)" \
+assert_eq "the site starts, its database back from the dump" "0" "$rc"
+whole_log "$A"
+assert_contains "and the log warns that PUBLIC_URL is no web address" "$DOCKER_LOG" \
   "[limesurvey] WARNING: PUBLIC_URL does not begin with http:// or https://"
-docker rm -f -v "$A" >/dev/null 2>&1
+stream_check "$A"; docker rm -f -v "$A" >/dev/null 2>&1
 
 # --- 11. no code, but tables in the database ------------------------------------------------------------------------
 echo
@@ -539,17 +548,22 @@ A="${PREFIX}lost"
 ls_new_disk "${PREFIX}lost-html" "${PREFIX}lost-upload"
 tables_before="$(ls_sql "$DB2" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='limesurvey'")"
 ls_start_app "$A" "$DB2" "${PREFIX}lost-html" "${PREFIX}lost-upload" "$IMAGE" -e "CLOUVE_OPS_PASSWORD=$LS_OPS_PW"
-rc=0; ls_wait_hold "$A" 120 || rc=$?
-log="$(docker logs "$A" 2>&1)"
-assert_eq "the start waits for repair" "0" "$rc"
-ls_assert_hold "no code, but tables" "$A"
-ls_assert_note "no code, but tables" "$A" repair
-assert_contains "the log says why" "$log" "the volume holds no LimeSurvey code, but the database limesurvey has $tables_before tables"
+rc=0; ls_wait_stopped "$A" 120 || rc=$?
+whole_log "$A"; log="$DOCKER_LOG"
+assert_eq "the start stops at the install gate" "0" "$rc"
+ls_assert_hold "no code, but tables" "$A" stopped
+ls_assert_note "no code, but tables" "$A" stopped
+assert_contains "the log says why" "$log" "the volume holds no LimeSurvey code, but the database limesurvey already has $tables_before tables"
+# docker logs: its stdout alone, after whole_log's read above
+out="$(docker logs "$A" 2>/dev/null)"
+assert_contains "its STOPPED line is on the container's stdout, for the alerts (D503-570)" "$out" "[clouve-start] STOPPED limesurvey: "
+assert_eq "while it waits, only the signal writer holds the container's stdout" "" "$(stdout_check "$A")"
 assert_eq "clouve-ops can sign in" "clouve-ops" "$(ls_ssh_whoami "$A" "$LS_OPS_PW")"
 assert_eq "the database is as it was" "$tables_before 1" \
   "$(ls_sql "$DB2" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='limesurvey'") $(ls_sql "$DB2" "SELECT COUNT(*) FROM lime_users")"
 assert_eq "no code was copied onto the volume" "0" \
-  "$(docker run --rm --network none -v "${PREFIX}lost-html:/v:ro" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" sh -c 'ls /v/index.php /v/application 2>/dev/null | wc -l')"
+  "$(docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} --rm --network none -v "${PREFIX}lost-html:/v:ro" "${ND_SHAPER_IMAGE:-mirror.gcr.io/library/alpine:3.20}" sh -c 'ls /v/index.php /v/application 2>/dev/null | wc -l')"
+stream_check "$A"
 t0=$(date +%s)
 docker stop -t 30 "$A" >/dev/null 2>&1
 took=$(( $(date +%s) - t0 ))

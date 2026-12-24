@@ -18,6 +18,7 @@ services:
       GIBBON_LASTNAME: '{user.lastName}'
       GIBBON_EMAIL: '{user.userEmail}'
       GIBBON_USERNAME: '{user.firstName}_{user.lastName}'
+      GIBBON_TIMEZONE: '{browser.timeZone}'
       GIBBON_PASSWORD: bundle-password
       GIBBON_AUTOINSTALL: '1'
       DEMO_DATA: 'N'
@@ -81,6 +82,7 @@ services:
       GIBBON_LASTNAME: userConfigurable
       GIBBON_EMAIL: applicationUsername
       GIBBON_USERNAME: applicationUsername
+      GIBBON_TIMEZONE: userConfigurable
       GIBBON_PASSWORD: applicationPassword
       GIBBON_AUTOINSTALL: static
       DEMO_DATA: static
@@ -101,7 +103,7 @@ services:
     x-clouve-bundle-metadata:
       appVersion: 30.0.1
       appTitle: Gibbon
-      appDescription: "Gibbon runs the school office: student records, timetables and attendance. In this kit it is linked to Moodle™, which is set up to use Gibbon's student and staff accounts, courses and enrolments. You tell the AI Assistant what you need in plain English, in a chat in your browser. It upgrades Gibbon when you choose, installs modules, adds staff, students and parents, takes and restores backups, moves the school to the next academic year, and finds out why a page shows an error. By default it asks before it changes anything. On a paid plan, the price of the AI Assistant includes an AI usage allowance, and you can buy more. On a free trial, or with free services, you use it with your own Claude subscription. You can turn it on or off. Your data stays yours. Moodle™ is a registered trademark of Moodle Pty Ltd."
+      appDescription: "Gibbon runs the school office: student records, timetables and attendance. In this kit it is linked to Moodle™, which is set up to use Gibbon's student and staff accounts, courses and enrolments. You tell the AI Assistant what you need in plain English, in a chat in your browser. It upgrades Gibbon when you choose, installs modules, takes and restores backups, moves the school to the next academic year, and finds out why a page shows an error. To add a student, a member of staff or a parent, it checks the details and points you to Gibbon's own form. Then, when you say so, it runs Moodle's sync, which gives new students and staff their Moodle accounts. By default it asks before it changes anything. On a paid plan, the price of the AI Assistant includes an AI usage allowance, and you can buy more. On a free trial, or with free services, you use it with your own Claude subscription. You can turn it on or off. Your data stays yours. Moodle™ is a registered trademark of Moodle Pty Ltd."
     x-clouve-healthcheck:
       enabled: true
       type: HTTP
@@ -115,9 +117,10 @@ services:
     healthcheck:
       test:
         - CMD
-        - wget
-        - '--spider'
-        - '-q'
+        - curl
+        - '-fsS'
+        - '-o'
+        - /dev/null
         - http://localhost:80/index.php
       interval: 30s
       timeout: 15s
@@ -182,6 +185,7 @@ services:
       MOODLE_FULLNAME: '{user.firstName} {user.lastName}'
       MOODLE_EMAIL: '{user.userEmail}'
       MOODLE_USERNAME: '{user.firstName}_{user.lastName}'
+      MOODLE_TIMEZONE: '{browser.timeZone}'
       MOODLE_PASSWORD: bundle-password
       MOODLE_LOG_LEVEL: info
       ENABLE_GIBBON_INTEGRATION: 'true'
@@ -263,6 +267,7 @@ services:
       MOODLE_FULLNAME: userConfigurable
       MOODLE_EMAIL: userConfigurable
       MOODLE_USERNAME: applicationUsername
+      MOODLE_TIMEZONE: userConfigurable
       MOODLE_PASSWORD: applicationPassword
       MOODLE_LOG_LEVEL: static
       ENABLE_GIBBON_INTEGRATION: static
@@ -281,7 +286,7 @@ services:
       purpose: Frontend
       protocol: TCP
       isPublic: true
-      memoryBase: 1
+      memoryBase: 2
       cpuBase: 1
     x-clouve-bundle-metadata:
       appVersion: '5.3'
@@ -300,9 +305,10 @@ services:
     healthcheck:
       test:
         - CMD
-        - wget
-        - '--spider'
-        - '-q'
+        - curl
+        - '-fsS'
+        - '-o'
+        - /dev/null
         - http://localhost:80/
       interval: 30s
       timeout: 15s
@@ -336,7 +342,7 @@ services:
       purpose: Database
       protocol: TCP
       isPublic: false
-      memoryBase: 1
+      memoryBase: 2
       cpuBase: 0.5
     x-clouve-database-password:
       engine: mysql

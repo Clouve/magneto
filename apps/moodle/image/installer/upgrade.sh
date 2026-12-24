@@ -59,6 +59,9 @@ PICKED_UP=0                                   # 1 when this start picks up an up
 # in_folder and stamp_folders: root's work inside a folder of the volume, and clouve/ and clouve/installed/ as real
 # folders.
 . "$(dirname -- "${BASH_SOURCE[0]}")/stamp.sh"
+# site_tree_chown and INSTALL_STATE_NAME: the install record's folder, root's, stays in place and root's (D503-212).
+# shellcheck source=install-record.sh
+. "$(dirname -- "${BASH_SOURCE[0]}")/install-record.sh"
 
 # Runs a command as www-data, the owner of the code tree, so that this script
 # never runs a plugin file as root. su -p keeps the environment, but never
@@ -151,7 +154,7 @@ make_stash() {
 # Everything in the code tree except what stays in place across upgrades.
 code_entries() {
   find "$MOODLE_INSTALL_PATH" -mindepth 1 -maxdepth 1 \
-    ! -name config.php ! -name clouve ! -name 'lost+found' -print0
+    ! -name config.php ! -name clouve ! -name 'lost+found' ! -name "$INSTALL_STATE_NAME" -print0
 }
 
 # own_folders: clouve/ and the folders this script keeps there must be real folders, so that nothing is ever moved
@@ -225,7 +228,7 @@ elif [[ -f "$MOODLE_INSTALL_PATH/config.php" ]]; then
   mv "$PARTIAL" "$PREV"
 else
   # A new site: no code to keep.
-  echo "  Removing previous code (preserving config.php, clouve/, lost+found) ..."
+  echo "  Removing previous code (preserving config.php, clouve/, lost+found, $INSTALL_STATE_NAME/) ..."
   code_entries | xargs -0 -r rm -rf
 fi
 
@@ -309,7 +312,8 @@ if [[ -d "$PREV" ]]; then
   fi
 fi
 
-chown -R www-data:www-data "$MOODLE_INSTALL_PATH"/
+# chown -R www-data, except the install record's folder, which stays root's.
+site_tree_chown
 
 # Saves the held-back plugins and drops the old code, once Moodle's upgrade is done. Moodle's CLI ran as www-data
 # since the plan was checked, so own_folders and the checks run again first.

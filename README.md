@@ -210,7 +210,7 @@ This approach is useful when you want to:
 
 An image the AI Assistant works in runs an sshd for the `clouve-ops` account,
 which its entrypoint starts in the background (`start-clouve-ops-sshd.sh`).
-Three rules come with it:
+Five rules come with it:
 
 - **No SSH host keys in the image.** Installing openssh-server makes host keys.
   Delete them in the same `RUN` (`rm -f /etc/ssh/ssh_host_*`): kept, they ship
@@ -256,6 +256,14 @@ Three rules come with it:
   Gibbon, Moodle, LimeSurvey and SuiteCRM, `tests/db-image-zombies.test.sh` for
   the database images); a new image does it too. Where tini is PID 1 it keeps the password, in an environment only
   root can read, and the AI Assistant never copies it.
+- **Root reads `/etc/shadow` by its mode.** Oracle Linux, the MySQL images'
+  base, ships that file with mode 000, which root reads only with a capability.
+  On a host with Ubuntu's AppArmor profile for `unix_chkpwd`, PAM's password
+  helper, an unconfined container (kind's pods) then refuses every password.
+  Those images' `start-clouve-ops-sshd.sh` makes the file 0400 at every start:
+  only root reads it, as before. `tests/db-image-ssh-sign-in.test.sh` checks
+  that clouve-ops signs in to every database image and that nobody else does.
+  Add a new database image to its lists.
 
 ---
 
@@ -643,6 +651,7 @@ environment:
 | `{user.firstName}` | User's first name |
 | `{user.lastName}` | User's last name |
 | `{org.name}` | Organization name |
+| `{browser.timeZone}` | The time zone of the browser that opens the launch form, such as `Europe/London`. Only for a `userConfigurable` variable. The app must accept old names and anything a person types |
 
 ### Database password rotation (`x-clouve-database-password`)
 

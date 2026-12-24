@@ -26,6 +26,11 @@ use Gibbon\Install\Http\InstallController;
 use Gibbon\Install\Installer;
 use Gibbon\Http\Url;
 
+// The database's password and the admin's come on stdin, one line each (install.sh writes them), before any of the
+// site's code loads: no process holds them in its environment (release 5.0.3, D503-134, the design's section 1).
+$clouveDatabasePassword = rtrim((string) fgets(STDIN), "\n");
+$clouveAdminPassword = rtrim((string) fgets(STDIN), "\n");
+
 include '../version.php';
 
 // For offline installer
@@ -56,7 +61,7 @@ $session->set('stringReplacement', []); // Deal with non-existent stringReplacem
 $data['databaseServer'] = getenv('DB_HOST');
 $data['databaseName'] = getenv('DB_NAME');
 $data['databaseUsername'] = getenv('DB_USER');
-$data['databasePassword'] = getenv('DB_PASSWORD');
+$data['databasePassword'] = $clouveDatabasePassword;
 $data['demoData'] = getenv('DEMO_DATA') ?: "N";
 
 //admin user
@@ -65,8 +70,8 @@ $user_data['firstName'] = getenv('GIBBON_FIRSTNAME') ?: "ADMIN";
 $user_data['surname'] = getenv('GIBBON_LASTNAME') ?: "ADMIN";
 $user_data['email'] = getenv('GIBBON_EMAIL');
 $user_data['username'] = getenv('GIBBON_USERNAME');
-$user_data['passwordNew'] = getenv('GIBBON_PASSWORD');
-$user_data['passwordConfirm'] = getenv('GIBBON_PASSWORD');
+$user_data['passwordNew'] = $clouveAdminPassword;
+$user_data['passwordConfirm'] = $clouveAdminPassword;
 $user_data['absoluteURL'] = getenv('GIBBON_URL');
 $user_data['systemName'] = getenv('GIBBON_SYSTEM_NAME') ?: "Gibbon";
 $user_data['organisationName'] = getenv('GIBBON_ORGANISATION_NAME') ?: "Gibbon";
@@ -177,8 +182,11 @@ foreach ($settings as $scope => $scopeSettings) {
     }
 }
 
+// A setting that wasn't written ends the install here, before the record, so the next start installs again
+// (D503-938): a site recorded without its settings keeps Gibbon's, since nothing writes them later.
 if ($settingsFail) {
-    echo "Installer: settings failed. Will trigger RecoverableException.\n";
+    echo "Installer: settings failed, so the install ends here. The next start installs again.\n";
+    exit(1);
 } else {
     echo "Installer Finished!!!\n";
 }

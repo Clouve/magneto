@@ -51,9 +51,10 @@ services:
     healthcheck:
       test:
         - CMD
-        - wget
-        - '--spider'
-        - '-q'
+        - curl
+        - '-fsS'
+        - '-o'
+        - /dev/null
         - http://localhost:8069/web/health
       interval: 30s
       timeout: 15s

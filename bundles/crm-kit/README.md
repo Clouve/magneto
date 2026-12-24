@@ -27,7 +27,9 @@ LimeSurvey is the kit's default app, so it answers on the deployment's own addre
 
 1. With `ENABLE_SUITECRM_INTEGRATION=true`, LimeSurvey's first start registers the plugin `SuiteCRMIntegration` and
    switches it on. Every start writes the plugin's connection settings again from the environment: SuiteCRM's address,
-   the admin's name and password, and SuiteCRM's database settings. Both passwords are stored encrypted.
+   and the link's OAuth2 client, its fixed id and its secret, which is stored encrypted and never shown. From 5.0.3
+   LimeSurvey holds no SuiteCRM admin name or password and none of SuiteCRM's database settings, and a start removes
+   the ones an earlier image stored.
 2. The link is switched on for each survey on its own, on the plugin's tab of the survey's settings. The demo
    survey has it on.
 3. Each question says which CRM fields it fills, such as `Leads: first_name` or `Cases: description`. The mapping is
@@ -35,12 +37,20 @@ LimeSurvey is the kit's default app, so it answers on the deployment's own addre
    "SuiteCRM Integration" section. LimeSurvey 7 opens its new editor by default, which doesn't show that section. The
    plugin's settings page says how to switch editors. The AI Assistant can set a mapping too. A sync reads the
    mapping on the question. The plugin's table `lime_survey_crm_mappings`, which its `actionGetMappings`
-   address reads, is a copy: a new kit's demo import fills it with the demo survey's mappings, and the AI
-   Assistant's `crm-link.sh map` writes it. A mapping changed in LimeSurvey's editor doesn't update the copy.
+   address reads, is a copy: a new kit's demo import fills it with the demo survey's mappings, the AI
+   Assistant's `crm-link.sh map` writes it, and the plugin updates it when a question is saved in the question
+   editor, once LimeSurvey has stored the save. When another request keeps the table busy for 10 seconds, the
+   save is still stored, the copy isn't updated, and the plugin's log says so. The next question save, or Check
+   Status, then rebuilds the whole table from the questions.
 4. When someone completes an active survey, the plugin builds one record for each CRM module that has an answered,
-   mapped question. It signs in to SuiteCRM's API as the SuiteCRM admin and creates the record.
-5. The plugin signs in through an OAuth2 client named "LimeSurvey Integration". It makes that client itself, in
-   SuiteCRM's database, the first time it needs it. So LimeSurvey starts whether or not SuiteCRM is up.
+   mapped question. It signs in to SuiteCRM's API with the link's client, creates the record, and signs out when the
+   request ends, so SuiteCRM keeps no token of it.
+5. SuiteCRM's start sets up its side of the link, at every start: the user "LimeSurvey link" (`limesurvey-link`), its
+   role, the OAuth2 client "LimeSurvey Integration (Clouve)" with the same secret, and the logic hooks that hold the
+   link to its creates (`apps/suitecrm/README.md`, "The Customer Kit's link"). The link may create leads and cases and
+   nothing else: it can't read, change or delete any record, the ones it made included. A record it makes shows
+   "Created by: LimeSurvey link". A lead has no assignee, and a case goes where AOP's case distribution sends it.
+   LimeSurvey starts whether or not SuiteCRM is up.
 6. Every attempt goes into the plugin's log table, `lime_survey_crm_sync_log`, as sent or failed. A failed attempt
    is not sent again later. The response itself stays in LimeSurvey either way.
 
@@ -58,41 +68,40 @@ LimeSurvey's side:
 | The survey's link is on, and the survey is active | The admin, or the AI Assistant after a yes |
 | The survey's questions are mapped to CRM fields | The admin in the classic question editor, or the AI Assistant |
 | A lead has a last name, and a case has a subject | The survey's questions |
-| SuiteCRM's address, admin name and password, and database settings | The manifest: `SUITECRM_URL`, `SUITECRM_ADMIN_USER`, `SUITECRM_ADMIN_PASSWORD` and `SUITECRM_DB_*` on the `limesurvey` container |
+| SuiteCRM's address and the link's secret | The manifest: `SUITECRM_URL` and `SUITECRM_LINK_CLIENT_SECRET` on the `limesurvey` container. The secret is the platform's `crm-link-client-secret` |
 
 SuiteCRM's side:
 
 | What | Where it comes from |
 | --- | --- |
 | SuiteCRM answers `/Api/access_token` and `/Api/V8/` inside the deployment, at `http://suitecrm` | The `suitecrm` container, once it has installed or upgraded |
-| The main admin account is active, is an admin, and has the login and password the deployment set | The install. The manifest gives both apps the same `applicationPassword` |
-| The OAuth2 client "LimeSurvey Integration" with the password grant | The plugin, at its first sign-in |
+| The link's user, role, OAuth2 client and hooks, and the user turned on | SuiteCRM's start, at every start, from `CLV_CRM_LINK_SECRET` on the `suitecrm` container (the same `crm-link-client-secret`). The start logs `[suitecrm] the Customer Kit's link is set up` |
 | SuiteCRM's key pair for API tokens, `public/legacy/Api/V8/OAuth2/private.key` and `public.key` | The install. An upgrade keeps it |
-| SuiteCRM's database user may write to the table `oauth2clients` from the LimeSurvey container | The manifest gives LimeSurvey the same database secret as SuiteCRM |
 
 ## What breaks it
 
 | What happened | What you see | The way back |
 | --- | --- | --- |
-| Someone changed the main admin's password in SuiteCRM, renamed the account, deactivated it or took away its admin rights | New responses are logged as failed. After a changed password, a renamed account or a deactivated one, "Check Status" on the plugin's settings page says that the sign-in failed | Put the account back as the deployment set it. The `suitecrm` skill has `restore-admin-password.sh` for the password |
-| The OAuth2 client "LimeSurvey Integration" was deleted in SuiteCRM | New responses are logged as failed, and "Check Status" on the plugin's settings page says that SuiteCRM no longer has the client | "Initialize OAuth2" on the plugin's settings page makes a new client |
-| The client was changed in SuiteCRM and is still there | New responses are logged as failed, and "Check Status" says that the sign-in failed | "Initialize OAuth2" changes nothing while SuiteCRM still has the client. Delete the client in SuiteCRM, then click "Initialize OAuth2" |
-| SuiteCRM's key pair for API tokens is missing, or its two files no longer match | New responses are logged as failed | Put both files back from a backup of the deployment. "Initialize OAuth2" only makes a client, so it doesn't repair this |
-| A SuiteCRM restore brought back a database from before the plugin made its client | The same | The same |
+| SuiteCRM's start couldn't set the link up. It logs `[suitecrm] WARNING: the Customer Kit's link was not set up: <why>`, turns the link's user off and ends its tokens | New responses are logged as failed, and "Check Status" on the plugin's settings page says that the link's user is off | Put right what the WARNING line names, then restart SuiteCRM. The next start sets the link up and turns the user on |
+| Someone turned the user "LimeSurvey link" off in SuiteCRM, or changed or deleted it, its role, the client "LimeSurvey Integration (Clouve)" or the link's hooks, or changed the client ID or secret on the plugin's settings page | New responses are logged as failed. "Check Status" says that the link's user is off (HTTP 500), that SuiteCRM doesn't have the link's client (HTTP 500), or that it refused the link's client ID or secret (HTTP 401) | Restart SuiteCRM, then LimeSurvey. Their starts put all of them back |
+| A SuiteCRM restore brought back a database from before 5.0.3 | The same, until SuiteCRM's next start | Restart SuiteCRM |
+| SuiteCRM's key pair for API tokens is missing, or its two files no longer match | New responses are logged as failed | Put both files back from a backup of the deployment. A restart doesn't repair this |
+| Someone changed the main admin's password in SuiteCRM, or deactivated the account | Nothing for the link: it doesn't use the main admin's account (from 5.0.3) | |
 | The plugin, its "Enable SuiteCRM Integration" setting or the survey's link was switched off, or the survey isn't active | Nothing is sent, and nothing is logged | Switch it on again |
 | SuiteCRM is down, or is still installing or upgrading | The response is saved in LimeSurvey and logged as failed. It is not sent again | Wait for SuiteCRM. While it installs or upgrades, a stand-in answers its health check and answers every API call with 503, so the plugin never takes that for a lead |
 | A mapped question was deleted | The record no longer has that field | Map another question to the field |
-| One of the two database passwords changed on the platform | Nothing, after the next start of both apps: each start writes the passwords from the environment into both apps' settings | Restart the deployment |
+| One of the two database passwords changed on the platform | Nothing, after the next start of the app that uses it: its start writes the password from the environment into its settings | Restart that app |
 
-"Check Status" on the plugin's settings page runs five checks: SuiteCRM's address answers, its database answers, the
-table `oauth2clients` is there, SuiteCRM still has the client LimeSurvey holds, and the sign-in. The sign-in asks
-SuiteCRM for a token the way a sync does, and waits at most 10 seconds. It runs only when the four checks before it
-passed. When it fails, the row names SuiteCRM's HTTP code and says what to do. SuiteCRM 8.10 answers a wrong admin
-name or password, or an admin account that is not active, with 500, and a client secret it doesn't take with 401. The
-status shows no password, no client secret and no token. Each "Check Status" asks SuiteCRM for a sign-in token, as a
-sync does, and SuiteCRM keeps that token's row. The check sends no survey data and makes no lead or case, so a fault
-that only an API call meets still shows only in the sync log. A response that becomes a lead is still the test of the
-whole link.
+"Check Status" on the plugin's settings page runs these checks, each only when the ones before it passed: the plugin
+is on, SuiteCRM's address answers, the link's client signs in, SuiteCRM gives the field lists of Leads and Cases, and
+no mapped question is encrypted (an encrypted question's answers can't be sent, so it can't be mapped). The sign-in
+asks SuiteCRM for a token the way a sync does and waits at most 10 seconds. When it fails, the row names SuiteCRM's
+HTTP code: 401 when SuiteCRM doesn't take the link's client id or secret, and 500 with "Not Authorized" when the
+link's user is off. The status shows no secret and no token. Like a sync, a field list and `crm-link.sh map`, the
+check signs out of SuiteCRM when its request ends, so SuiteCRM keeps no token row of it; SuiteCRM's start removes a
+link token that never signed out. The check sends no survey data and makes no lead or case, so a fault that only a
+real record meets still shows only in the sync log. A response that becomes a lead is still the test of the whole
+link.
 
 ## The AI Assistant
 
@@ -102,8 +111,9 @@ signs in to all four containers over the `clouve-ops` SSH channel, and each app'
 
 - The `limesurvey` skill has the survey side of the link: `crm-link.sh` shows the plugin's state, switches the link
   on or off for a survey, and maps questions to CRM fields.
-- The `suitecrm` skill has SuiteCRM's side: the admin account, the OAuth2 client, the key pair and the leads once
-  they are in. It never changes the main admin's password to anything but the deployment's.
+- The `suitecrm` skill has SuiteCRM's side: it reads the link's user, role, client and hooks and never changes them
+  (a restart of SuiteCRM puts them right), and it has the key pair and the leads and cases once they are in. It never
+  changes the main admin's password to anything but the deployment's.
 
 A deployment made without the AI Assistant has no `CLOUVE_OPS_PASSWORD`, and then no container starts an sshd.
 
@@ -163,9 +173,12 @@ For the link, the upgrade does this:
 
 - The plugin is switched on again when it was on. LimeSurvey's own update switches every added plugin off, and any
   other plugin an admin added stays off and is named in the log and in the backup folder.
-- The plugin's settings, its OAuth2 client and the earlier leads, responses and sync log stay as they were, with
-  two changes that happen once: the two passwords, which the earlier image stored in clear text, are stored
-  encrypted from then on, and the plugin's debug mode is switched off.
+- The earlier leads, responses and sync log stay as they were. The plugin's settings stay too, but for its link to
+  SuiteCRM: the first start stores the link's client and removes SuiteCRM's admin name and password and database
+  settings, which the earlier image stored. The plugin's debug mode is switched off once. SuiteCRM's start sets up
+  the link's user, role, client and hooks. The earlier plugin's client "LimeSurvey Integration" stays in SuiteCRM,
+  unused. On the way back, 5.0.2's images sign in with it again, as the admin, with the settings their manifest
+  gives.
 - The plugin's table of mappings gets its current shape. The earlier image made it without the column and the key
   that let one question fill several fields, so saving a mapping failed.
 - A plugin that LimeSurvey had marked as faulty is loaded again. The earlier image could leave that mark at its
@@ -189,7 +202,8 @@ Two things stay as the earlier kit had them, because they are the customer's dat
 ```bash
 # The bundle's files, then a new kit on new disks: the four probes, the plugin, the demo survey and its mappings in
 # the plugin's table, a response that becomes a lead, a support request that becomes a case, the plugin's endpoints,
-# the status check's sign-in, and the clouve-ops channel
+# the status check's rows with the link working and with its user off or its client changed, no token row left by a
+# status check, a sync, a field list or a map, and the clouve-ops channel
 bash tests/crm-kit.test.sh
 
 # An old kit first (LimeSurvey 6.16.1 and SuiteCRM 8.9.1 on MariaDB 11.8 and 12.1, with a lead made through the

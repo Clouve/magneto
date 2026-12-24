@@ -41,7 +41,7 @@ services:
     container_name: limesurvey_app
     restart: unless-stopped
     ports:
-      - "${TEST_PORT:-8080}:8080"
+      - "127.0.0.1:${TEST_PORT:-8080}:8080"
     environment:
       # Database Configuration
       DB_TYPE: mysql
@@ -80,7 +80,7 @@ services:
     container_name: limesurvey_magneto_agent
     restart: unless-stopped
     ports:
-      - "${MAGNETO_AGENT_PORT:-8081}:80"
+      - "127.0.0.1:${MAGNETO_AGENT_PORT:-8081}:80"
     environment:
       MAGNETO_AGENT_USERNAME: admin
       MAGNETO_AGENT_PASSWORD: Admin@123

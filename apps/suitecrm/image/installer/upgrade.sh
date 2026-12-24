@@ -134,7 +134,7 @@ to_state() { sc_in_state held_mv "$(parent_of "$1")" "${1##*/}" "/proc/self/fd/8
 
 up_log() { local IFS=' '; printf '[clouve-upgrade] %s\n' "$*"; }
 up_phase() { up_log "$app $from -> $to: phase $1${2:+ ($2)}"; }
-up_failed() { local IFS=' '; last_failed=$*; printf '[clouve-upgrade] FAILED %s %s -> %s: %s\n' "$app" "$from" "$to" "$*" >&2; }
+up_failed() { local IFS=' '; last_failed=$*; signal_line "[clouve-upgrade] FAILED $app $from -> $to: $*"; }
 # needs_staff: SuiteCRM must not start, and a person has to repair the site. The entrypoint then keeps the
 # container up (status 3). The note for the AI Assistant, which can't read the container's log, gets the words
 # of the FAILED line that was just printed (lib.sh, sc_attention_write).
@@ -859,17 +859,16 @@ up_restore() {
     done
     sc_as_www rm -rf "$SC_ROOT/tmp/package"
     # The compiled cache is the newer version's. The old version compiles its own at its first use. It is emptied
-    # the way the code is (sc_clear), and the folder is www-data's afterwards.
+    # the way the code is (sc_clear), which also gives the folder to www-data, in the same visit as its check.
     if [ -L cache ] || { [ -e cache ] && [ ! -d cache ]; }; then sc_clear '' -name cache; fi
     [ -d cache ] || sc_as_www mkdir cache
     if ! sc_clear cache; then
         reason=$(state_or "SuiteCRM's compiled cache could not be removed, so the old code would run on the new version's cache")
         return 1
     fi
-    [ "$(stat -c %U -- cache)" = www-data ] || sc_in_dir cache chown -h www-data:www-data .
     # The archive has the database settings of the day the backup was made. The environment may have others by
     # now (a password that was rotated in between), and the next try's commands read them from the files.
-    sc_as_www php "$SC_INSTALLER/settings.php" database "$SC_ROOT" > /dev/null ||
+    sc_db_password | sc_as_www php "$SC_INSTALLER/settings.php" database "$SC_ROOT" > /dev/null ||
         up_log "$app $from -> $to: the database settings in the restored files could not be brought in step with the environment"
 
     # The check: the version on the volume and in the database read as they did when the backup was made.

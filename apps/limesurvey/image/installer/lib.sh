@@ -26,7 +26,15 @@ export LS_ROOT
 # entrypoint.sh makes this file when the container is asked to stop, before it passes the request on.
 LS_STOP_FLAG=/run/clouve-limesurvey-stop
 
-# ls_www CMD...: CMD as www-data, started in the web root. Called by www-data itself, it just runs CMD.
+# ls_www CMD...: CMD as www-data, started in the web root. Called by www-data itself, it just runs CMD. A subshell takes
+# every exported variable but PATH, LANG, TZ and LS_WWW_NAMES out of CMD's environment, so no password reaches a
+# www-data step through its environment, whoever runs the script, and no value goes on a command line, which every
+# process can read (release 5.0.3, the design's section 1). A step that needs a password reads it on its stdin.
+# MYSQL_PWD and MYSQL_TCP_PORT pass only when the caller sets them for the one call (ls_load_dump).
+LS_WWW_NAMES=(LS_ROOT DB_TYPE DB_HOST DB_PORT DB_NAME DB_USERNAME DB_TABLE_PREFIX DB_MYSQL_ENGINE DB_CHARSET DB_SOCK
+    BASE_URL PUBLIC_URL HOST_INFO URL_FORMAT SHOW_SCRIPT_NAME TABLE_SESSION DEBUG DEBUG_SQL ENCRYPT_KEYPAIR
+    ENCRYPT_SECRET_BOX_KEY ADMIN_USER ADMIN_NAME ADMIN_EMAIL DEMO_DATA_SOURCE DEMO_DATA_LANG
+    ENABLE_SUITECRM_INTEGRATION SUITECRM_URL CLV_LS_TEST_PAUSE MYSQL_PWD MYSQL_TCP_PORT)
 ls_www() {
     if [ "$(id -u)" != 0 ]; then
         "$@"
@@ -34,9 +42,22 @@ ls_www() {
     fi
     (
         cd "$LS_ROOT" 2>/dev/null || cd / || exit 1
-        exec env HOME=/var/www USER=www-data LOGNAME=www-data \
-            setpriv --reuid=www-data --regid=www-data --init-groups -- "$@"
+        _ls_keep=" PATH LANG TZ ${LS_WWW_NAMES[*]} "
+        while IFS= read -r _ls_name; do
+            case "$_ls_keep" in *" $_ls_name "*) ;; *) unset "$_ls_name" 2> /dev/null ;; esac
+        done < <(compgen -e)
+        export HOME=/var/www USER=www-data LOGNAME=www-data
+        exec setpriv --reuid=www-data --regid=www-data --init-groups -- "$@"
     )
+}
+
+# ls_read_db_password: when DB_PASSWORD isn't in this script's environment (a step the start ran: from release 5.0.3
+# only tini holds it) and stdin is not a terminal, reads the database password from stdin's first line into LS_DB_PW,
+# a shell variable that is never exported. A run by hand with docker exec has DB_PASSWORD and reads nothing.
+ls_read_db_password() {
+    if [ -z "${DB_PASSWORD+set}" ] && [ ! -t 0 ]; then
+        IFS= read -r LS_DB_PW || :
+    fi
 }
 
 # ls_www_fn FUNCTION ARGS...: a function of this file, as www-data.
@@ -91,7 +112,16 @@ ls_trusted() {
     [ -n "$cur" ]
 }
 
-# ls_log MSG...: "[limesurvey] MSG" on stdout.
+# signal_line and signal_start come from installer/clouve-signal.sh, next to this file (D503-570). The entrypoint sources
+# it first and starts the writer; a script that sources only this file gets signal_line here.
+# shellcheck source=clouve-signal.sh
+declare -F signal_line > /dev/null || . "${BASH_SOURCE[0]%/*}/clouve-signal.sh"
+# The install gate (release 5.0.3), the file the other images share, byte for byte. "the install gate" below fits it to
+# this image's state folder.
+# shellcheck source=install-gate.sh
+. "${BASH_SOURCE[0]%/*}/install-gate.sh"
+
+# ls_log MSG...: "[limesurvey] MSG" on this shell's stdout, which is the container's stderr once signal_start has run.
 ls_log() {
     local IFS=' '
     printf '[limesurvey] %s\n' "$*"
@@ -109,23 +139,37 @@ ls_error() {
     printf '[limesurvey] ERROR: %s\n' "$*" >&2
 }
 
-# ls_up_log MSG...: one line of the upgrade's own log, "[clouve-upgrade] MSG", for staff and for alerts.
+# ls_signal MSG...: "[limesurvey] MSG" as a signal line, on the container's stdout (signal_line): the wait line that
+# Clouve's site-stopped alert counts.
+ls_signal() {
+    local IFS=' '
+    signal_line "[limesurvey] $*"
+}
+
+# ls_up_log MSG...: one line of the upgrade's own log, "[clouve-upgrade] MSG", for staff and for alerts: a signal line,
+# on the container's stdout (signal_line).
 ls_up_log() {
     local IFS=' '
-    printf '[clouve-upgrade] %s\n' "$*"
+    signal_line "[clouve-upgrade] $*"
 }
 
 # ls_test_pause STEP [shielded]: for the tests only. When CLV_LS_TEST_PAUSE is "<STEP>:<seconds>", it says so and
 # sleeps that long, so a test can kill the container at a known step or make an upgrade outlast the health check's
 # patience. With "shielded" the sleep is out of reach of a stop request, like the step it stands in for. Nothing
-# sets the variable in a deployment, and without it this does nothing.
+# sets the variable in a deployment, and without it this does nothing. Its line is a signal line when root writes it;
+# a step that runs as www-data (import-demo-data.sh) can't write one (signal_line: it would be LOST on stderr), so
+# there the line goes to stderr as a plain line, which the tests read from the log and no alert counts.
 ls_test_pause() {
     local want="${CLV_LS_TEST_PAUSE:-}"
     [ -n "$want" ] && [ "${want%%:*}" = "$1" ] || return 0
     case "${want#*:}" in
         '' | *[!0-9]*) return 0 ;;
     esac
-    ls_up_log "test pause at $1 for ${want#*:} s"
+    if [ "$EUID" -eq 0 ]; then
+        ls_up_log "test pause at $1 for ${want#*:} s"
+    else
+        printf '[clouve-upgrade] test pause at %s for %s s\n' "$1" "${want#*:}" >&2
+    fi
     if [ "${2:-}" = shielded ]; then
         setsid -w sleep "${want#*:}"
     else
@@ -137,7 +181,7 @@ ls_test_pause() {
 # MYSQL_TCP_PORT: given a --port option, this client stops checking the server's certificate and says so on every
 # call.
 ls_mysql() {
-    MYSQL_PWD="${DB_PASSWORD:-}" MYSQL_TCP_PORT="${DB_PORT:-3306}" mariadb -h "${DB_HOST:-}" -u "${DB_USERNAME:-}" "$@"
+    MYSQL_PWD="${LS_DB_PW-${DB_PASSWORD:-}}" MYSQL_TCP_PORT="${DB_PORT:-3306}" mariadb -h "${DB_HOST:-}" -u "${DB_USERNAME:-}" "$@"
 }
 
 # ls_sql QUERY: rows of a query on the site's database, tab-separated, no header.
@@ -202,7 +246,7 @@ ls_dump_whole() {
 # before. Status 1 when gzip or the client fails.
 ls_load_dump() {
     local rc
-    gzip -dc -- "$1" | MYSQL_PWD="${DB_PASSWORD:-}" MYSQL_TCP_PORT="${DB_PORT:-3306}" \
+    gzip -dc -- "$1" | MYSQL_PWD="${LS_DB_PW-${DB_PASSWORD:-}}" MYSQL_TCP_PORT="${DB_PORT:-3306}" \
         ls_www mariadb --sandbox -h "${DB_HOST:-}" -u "${DB_USERNAME:-}" "${DB_NAME:-}"
     rc=("${PIPESTATUS[@]}")
     [ "${rc[0]}" -eq 0 ] && [ "${rc[1]}" -eq 0 ]
@@ -303,18 +347,20 @@ ls_write_file() {
 
 # ls_attention_note KIND FROM TO REASON...: the note clouve/needs-attention, which says why the container waits and
 # starts no LimeSurvey, for the AI Assistant, which can't read the container's log. Root's, mode 600, with one
-# key=value per line. The SuiteCRM image writes the same five keys to its tmp/clouve-backup/needs-attention:
+# key=value per line. The SuiteCRM image writes the same six keys to its tmp/clouve-backup/needs-attention:
 #   reason  what was found, in the words of the [clouve-upgrade] FAILED line (kind repair) or of the log line about
 #           the restore (kind restore). It never holds a password.
 #   since   when the wait began, in UTC
 #   from    the version on the volume, as the FAILED line names it
 #   to      the package's version
-#   kind    repair: a person has to repair the site. restore: the AI Assistant's restore is under way.
+#   kind    repair: a person has to repair the site. restore: the AI Assistant's restore is under way. password: the
+#           deployment's settings have no owner's password (the install gate's note, which has the same keys).
+#   last_good  the last start that found the site installed, in UTC, or nothing
 # Call it from inside the state folder. Status 1 when the note could not be written, as on a full volume.
 ls_attention_note() {
     local kind="$1" from="$2" to="$3" IFS=' '
     shift 3
-    printf 'reason=%s\nsince=%s\nfrom=%s\nto=%s\nkind=%s\n' "$*" "$(ls_now)" "$from" "$to" "$kind" |
+    printf 'reason=%s\nsince=%s\nfrom=%s\nto=%s\nkind=%s\nlast_good=%s\n' "$*" "$(ls_now)" "$from" "$to" "$kind" "$(gate_time last-good)" |
         ls_write_file needs-attention 2>/dev/null
 }
 
@@ -339,6 +385,159 @@ ls_attention() {
         "LimeSurvey is not started, and the container stays up so that the site can be repaired: see \"When a start" \
         "waits for repair\" in apps/limesurvey/README.md.$note"
     ls_attention_note repair "$from" "$to" "$@" || :
+}
+
+# --- the install gate --------------------------------------------------------------------------------------------
+
+# Whether a start may install, from what only root can write (design-kit 14.2). www-data owns everything this image used
+# to decide from: the code, the database's tables (its login is in config.php) and the web root's top folder. So it could
+# take a site's facts away, leave a config.php that LimeSurvey's installer loads, and have the next start run it with the
+# owner's password. The record is in the state folder, under the names it has had since before 5.0.3:
+#   version              an install or an upgrade finished here, or a start found the site installed. Never installed
+#                        again: when the code or the tables are gone, the start stops
+#   install-in-progress  a first install was cut off: done again from the start
+#   neither              installs only on new volumes (gate_volumes_new) with an empty database; else stops
+#   last-good            the last start that found the site installed (the UTC time)
+# A stop logs one line, "[clouve-start] STOPPED limesurvey: <why>", on the container's stdout, leaves the note, and the
+# start waits with the stand-in and the sshd up. install-gate.sh has the shared parts: that line and note, and the
+# set-up's time limit. What differs here: the state folder and its two names are this image's own, and site.sh, a job of
+# the entrypoint's, runs under the limit and ends with status LS_STOPPED, so the entrypoint, its stand-in and the sshd
+# stay as they are.
+# shellcheck disable=SC2034  # install-gate.sh reads them
+{
+    GATE_APP=limesurvey
+    GATE_TITLE=LimeSurvey
+    GATE_TOP=$LS_ROOT
+    GATE_STATE_NAME=${LS_CLOUVE##*/}
+    GATE_VOLUMES=("$LS_ROOT" "$LS_ROOT/upload")
+    GATE_REPAIR=no
+}
+# The exit status of site.sh when the install gate stopped the start. The line and the note are written by then.
+LS_STOPPED=21
+
+# gate_has and gate_time with this image's names for installed and installing, whose files hold more than a time.
+gate_has() {
+    local name=$1
+    case $name in installed) name=version ;; installing) name=install-in-progress ;; esac
+    _gate_in "$LS_CLOUVE" _gate_file_here "$name" 2> /dev/null
+}
+gate_time() {
+    local t
+    case $1 in
+        installed) t=$(_gate_in "$LS_CLOUVE" _ls_gate_read version 2> /dev/null | sed -n '1s/.* //p') ;;
+        installing) t=$(_gate_in "$LS_CLOUVE" _ls_gate_read install-in-progress 2> /dev/null | sed -n 's/^started=//p' | head -n 1) ;;
+        *) t=$(_gate_in "$LS_CLOUVE" _ls_gate_read "$1" 2> /dev/null) ;;
+    esac
+    ! _gate_is_time "$t" || printf '%s\n' "$t"
+}
+_ls_gate_read() { _gate_file_here "$1" && dd if="$1" iflag=nofollow,nonblock bs=4096 count=1 status=none; }
+
+# LS_STOP_SINCE is when the stop that an earlier start began was first seen: the entrypoint reads it (ls_stop_since)
+# before it clears that note, and hands it to site.sh. A restore's wait isn't a stop.
+_gate_stop_since() {
+    if _gate_is_time "${LS_STOP_SINCE:-}"; then printf '%s\n' "$LS_STOP_SINCE"; else _gate_now; fi
+}
+ls_stop_since() {
+    local note
+    note=$(_gate_in "$LS_CLOUVE" _ls_gate_read needs-attention 2> /dev/null) || return 0
+    ! grep -qx 'kind=restore' <<< "$note" || return 0
+    sed -n 's/^since=//p' <<< "$note" | head -n 1
+}
+
+# _gate_limit_over: the set-up ran past its limit (install-gate.sh's watchdog, in site.sh). Ends what site.sh started,
+# logs the stop, leaves the note, and ends site.sh. The record keeps install-in-progress.
+_gate_limit_over() {
+    local pid
+    trap '' USR1
+    _gate_limit_unwatch "${GATE_LIMIT_PID:-}"
+    for pid in $(_gate_below "$$"); do kill -KILL "$pid" 2> /dev/null; done
+    printf '\n'
+    _gate_limit_stop "${GATE_LIMIT:-0}"
+    rm -f -- "$GATE_LIMIT_DIR/limit" "$GATE_LIMIT_MARK"
+    trap - USR1 EXIT
+    exit "$LS_STOPPED"
+}
+
+# gate_volumes_new: status 0 when both volumes are as a cluster's new disks, or as an earlier stop left them: nothing but
+# a lost+found of root's, the upload volume's mount point in the web root, and a state folder that holds the note alone.
+gate_volumes_new() {
+    local dir out
+    out=$(_gate_in "$LS_ROOT" find . -mindepth 1 -maxdepth 1 ! \( -name lost+found -type d -user root \) ! -name upload \
+        ! -name "$GATE_STATE_NAME" -print -quit 2> /dev/null) && [ -z "$out" ] || return 1
+    if [ -e "$LS_ROOT/upload" ] || [ -L "$LS_ROOT/upload" ]; then
+        out=$(_gate_in "$LS_ROOT/upload" find . -mindepth 1 -maxdepth 1 ! \( -name lost+found -type d -user root \) \
+            -print -quit 2> /dev/null) && [ -z "$out" ] || return 1
+    fi
+    dir=$LS_CLOUVE
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then return 0; fi
+    out=$(_gate_in "$dir" find . -mindepth 1 -maxdepth 1 ! -name 'needs-attention*' -print -quit 2> /dev/null) && [ -z "$out" ]
+}
+
+# ls_record_installed VERSION: this start found the site installed: the version file, when it is missing, and last-good. A
+# site from before that file gets its record here. Without a record the site is still never installed again, because its
+# volume isn't new, so a record that can't be written (a full disk) is a warning and the site starts.
+ls_record_installed() {
+    local name
+    if ! gate_has installed; then
+        printf '%s recorded %s\n' "$1" "$(ls_now)" | ls_write_file version || return 1
+        ls_gate_log "Recorded that LimeSurvey is installed on this volume ($LS_CLOUVE/version)"
+        while IFS= read -r -d '' name; do
+            name=$(printf '%q' "$name")
+            ls_gate_log "$LS_ROOT/$name looks like LimeSurvey's state folder under another name. It isn't read; a new one was made at $LS_CLOUVE. Support can remove the old one."
+        done < <(_gate_in "$GATE_TOP" _gate_renamed_here 2> /dev/null)
+    fi
+    gate_set last-good
+}
+ls_gate_log() { printf '[clouve-start] %s\n' "$*"; }
+
+# ls_claim_volumes: /var/www/html and /var/www/html/upload become www-data's when they are folders of root's. On a new
+# cluster disk the top folder is root's, mode 755, with lost+found in it, and www-data could make nothing there. Only the
+# folder itself changes, never anything in it. It is a mount point, which nobody can swap for a link, and a link, a
+# folder of anyone else's and anything that isn't a folder are left alone.
+ls_claim_volumes() {
+    local dir
+    for dir in "$LS_ROOT" "$LS_ROOT/upload"; do
+        if [ -L "$dir" ] || [ ! -d "$dir" ] || [ "$(stat -c %u -- "$dir" 2> /dev/null)" != 0 ]; then continue; fi
+        if chown -h www-data:www-data -- "$dir"; then
+            ls_log "$dir was root's, as on a new disk, so it is now www-data's"
+        else
+            ls_warn "could not give $dir to www-data"
+        fi
+    done
+}
+
+# ls_memory_limit_mb: the container's memory limit in MB, or nothing when it has none. cgroup v2 keeps it in
+# memory.max ("max" means none), cgroup v1 in memory/memory.limit_in_bytes (2^60 or more means none).
+# LS_CGROUP_ROOT is for tests. The same as the SuiteCRM image's sc_memory_limit_mb.
+ls_memory_limit_mb() {
+    local root=${LS_CGROUP_ROOT:-/sys/fs/cgroup} file value unlimited=1152921504606846976
+    if [ -r "$root/memory.max" ]; then
+        file=$root/memory.max
+    elif [ -r "$root/memory/memory.limit_in_bytes" ]; then
+        file=$root/memory/memory.limit_in_bytes
+    else
+        return 0
+    fi
+    value=$(cat "$file" 2>/dev/null) || return 0
+    case $value in '' | *[!0-9]*) return 0 ;; esac
+    if ! [ "$value" -lt "$unlimited" ] 2>/dev/null; then return 0; fi
+    printf '%s\n' "$((10#$value / 1048576))"
+}
+
+# ls_apache_workers MEM_MB: Apache's MaxRequestWorkers for the memory limit. A worker's own memory, what it doesn't
+# share with Apache's parent, was at most 10 MB after the admin's pages, a survey's response table and 50 submits
+# (tests/limesurvey-workers.test.sh, measure), so 20 MB each leaves room for heavier pages; 200 MB stay for Apache's
+# parent, sshd and an AI Assistant session that runs LimeSurvey's console (PHP's 128 MB limit). So it is
+# (limit - 200) / 20, at least 4 and at most 150: 41 at the Customer Kit's 1 GB, 92 at 2 GB. No limit gives Apache's
+# own default of 150.
+ls_apache_workers() {
+    local mem=${1-} workers
+    case $mem in '' | *[!0-9]*) echo 150; return 0 ;; esac
+    [ "${#mem}" -le 9 ] || { echo 150; return 0; }
+    workers=$(((10#$mem - 200) / 20))
+    if [ "$workers" -lt 4 ]; then workers=4; fi
+    if [ "$workers" -gt 150 ]; then workers=150; fi
+    echo "$workers"
 }
 
 # ls_now: the time in UTC, as 2026-11-12T20:41:07Z.

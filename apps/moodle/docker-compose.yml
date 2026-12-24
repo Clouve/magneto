@@ -93,6 +93,7 @@ services:
       MOODLE_SITE_NAME: My Moodle Site
       MOODLE_EMAIL: admin@example.com
       MOODLE_USERNAME: admin
+      MOODLE_TIMEZONE: UTC
       MOODLE_PASSWORD: Admin@123
       MOODLE_FULLNAME: Administrator
       MOODLE_SHORTNAME: Admin
