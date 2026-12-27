@@ -454,12 +454,12 @@ The Gibbon image supports integration with Moodle through multi-part environment
 
 1. **Multi-Part SQL Collection**: The entrypoint script automatically detects and concatenates all `GIBBON_INTEGRATION_SQL_*` environment variables in sequential order (1, 2, 3, ...).
 
-2. **Idempotency**: Integration setup runs at every start until it succeeds, as Moodle's half does, so a site recorded without the views gets them and SQL that fails is tried again at the next start (D503-921). Once it succeeds, a marker file at `$INSTALLED_VERSIONS_PATH/.moodle-integration-setup` keeps later starts from running it again.
+2. **Idempotency**: Integration setup runs at every start until it succeeds, as Moodle's half does, so a site recorded without the views gets them and SQL that fails is tried again at the next start (D503-921). Once it succeeds, a marker file at `$INSTALLED_VERSIONS_PATH/.moodle-integration-setup` keeps later starts from running it again. A site that has the marker needs new SQL run by hand: `bundles/education-kit/README.md`, "Change the views on a kit that already runs".
 
 3. **Database Views Created**:
-   - `moodleUser` - Exposes Gibbon users (students and staff) for Moodle SSO authentication
-   - `moodleCourse` - Exposes Gibbon courses for the current school year
-   - `moodleEnrolment` - Exposes course enrollments (students and teachers)
+   - `moodleUser` - Exposes Gibbon users (students and staff) for Moodle SSO authentication, with the username in lower case (Moodle takes no other)
+   - `moodleCourse` - Exposes Gibbon courses for the current school year, with the year in the short name that Moodle gets (`moodleShortName`)
+   - `moodleEnrolment` - Exposes course enrollments (students and teachers), with the course number as text, so it keeps the leading zeros it has in `moodleCourse`
 
 4. **Verification**: After creating views, the script verifies each view is accessible and logs the results.
 
@@ -474,7 +474,7 @@ environment:
   GIBBON_INTEGRATION_SQL_1: |
     CREATE OR REPLACE VIEW moodleUser AS
       SELECT
-        username,
+        LOWER(username) AS username,
         preferredName,
         surname,
         email,
@@ -487,20 +487,20 @@ environment:
   # Part 2: Create moodleCourse view for course synchronization
   GIBBON_INTEGRATION_SQL_2: |
     CREATE OR REPLACE VIEW moodleCourse AS
-      SELECT *
+      -- With the school year in the short name: Moodle makes no second course with the same one
+      SELECT
+        gibbonCourse.*,
+        CONCAT(gibbonCourse.nameShort, ' ', gibbonSchoolYear.name) AS moodleShortName
       FROM gibbonCourse
-      WHERE gibbonSchoolYearID = (
-        SELECT gibbonSchoolYearID
-        FROM gibbonSchoolYear
-        WHERE status = 'Current'
-      );
+      JOIN gibbonSchoolYear ON (gibbonSchoolYear.gibbonSchoolYearID = gibbonCourse.gibbonSchoolYearID)
+      WHERE gibbonSchoolYear.status = 'Current';
 
   # Part 3: Create moodleEnrolment view for enrollment synchronization
   GIBBON_INTEGRATION_SQL_3: |
     CREATE OR REPLACE VIEW moodleEnrolment AS
       SELECT
-        gibbonCourseClass.gibbonCourseID,
-        gibbonPerson.username,
+        CAST(gibbonCourseClass.gibbonCourseID AS CHAR) AS gibbonCourseID,
+        LOWER(gibbonPerson.username) AS username,
         'student' AS role
       FROM gibbonCourseClassPerson
       JOIN gibbonPerson ON (gibbonCourseClassPerson.gibbonPersonID = gibbonPerson.gibbonPersonID)
@@ -509,8 +509,8 @@ environment:
         AND gibbonPerson.status = 'Full'
       UNION
       SELECT
-        gibbonCourseClass.gibbonCourseID,
-        gibbonPerson.username,
+        CAST(gibbonCourseClass.gibbonCourseID AS CHAR) AS gibbonCourseID,
+        LOWER(gibbonPerson.username) AS username,
         'editingteacher' AS role
       FROM gibbonCourseClassPerson
       JOIN gibbonPerson ON (gibbonCourseClassPerson.gibbonPersonID = gibbonPerson.gibbonPersonID)

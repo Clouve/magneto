@@ -27,7 +27,7 @@ services:
       GIBBON_INTEGRATION_SQL_1: |
         CREATE OR REPLACE VIEW moodleUser AS
           SELECT
-            username,
+            LOWER(username) AS username,
             preferredName,
             surname,
             email,
@@ -38,19 +38,19 @@ services:
             AND status = 'Full';
       GIBBON_INTEGRATION_SQL_2: |
         CREATE OR REPLACE VIEW moodleCourse AS
-          SELECT *
+          -- With the school year in the short name: Moodle makes no second course with the same one
+          SELECT
+            gibbonCourse.*,
+            CONCAT(gibbonCourse.nameShort, ' ', gibbonSchoolYear.name) AS moodleShortName
           FROM gibbonCourse
-          WHERE gibbonSchoolYearID = (
-            SELECT gibbonSchoolYearID
-            FROM gibbonSchoolYear
-            WHERE status = 'Current'
-          );
+          JOIN gibbonSchoolYear ON (gibbonSchoolYear.gibbonSchoolYearID = gibbonCourse.gibbonSchoolYearID)
+          WHERE gibbonSchoolYear.status = 'Current';
       GIBBON_INTEGRATION_SQL_3: |
         CREATE OR REPLACE VIEW moodleEnrolment AS
           -- Student enrollments
           SELECT
-            gibbonCourseClass.gibbonCourseID,
-            gibbonPerson.username,
+            CAST(gibbonCourseClass.gibbonCourseID AS CHAR) AS gibbonCourseID,
+            LOWER(gibbonPerson.username) AS username,
             'student' AS role
           FROM gibbonCourseClassPerson
           JOIN gibbonPerson ON (gibbonCourseClassPerson.gibbonPersonID = gibbonPerson.gibbonPersonID)
@@ -60,8 +60,8 @@ services:
           UNION
           -- Teacher enrollments
           SELECT
-            gibbonCourseClass.gibbonCourseID,
-            gibbonPerson.username,
+            CAST(gibbonCourseClass.gibbonCourseID AS CHAR) AS gibbonCourseID,
+            LOWER(gibbonPerson.username) AS username,
             'editingteacher' AS role
           FROM gibbonCourseClassPerson
           JOIN gibbonPerson ON (gibbonCourseClassPerson.gibbonPersonID = gibbonPerson.gibbonPersonID)
@@ -250,11 +250,15 @@ services:
         INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'remoteuserfield', 'username') ON DUPLICATE KEY UPDATE value = 'username';
         INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'remoterolefield', 'role') ON DUPLICATE KEY UPDATE value = 'role';
         INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'defaultrole', '5') ON DUPLICATE KEY UPDATE value = '5';
+        -- Someone who leaves a class in Gibbon is switched off in the course and keeps their grades (0 would delete them)
+        INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'unenrolaction', '3') ON DUPLICATE KEY UPDATE value = '3';
         -- Remote course table settings (Gibbon side)
         INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'newcoursetable', 'moodleCourse') ON DUPLICATE KEY UPDATE value = 'moodleCourse';
         INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'newcoursefullname', 'name') ON DUPLICATE KEY UPDATE value = 'name';
-        INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'newcourseshortname', 'nameShort') ON DUPLICATE KEY UPDATE value = 'nameShort';
+        INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'newcourseshortname', 'moodleShortName') ON DUPLICATE KEY UPDATE value = 'moodleShortName';
         INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'newcourseidnumber', 'gibbonCourseID') ON DUPLICATE KEY UPDATE value = 'gibbonCourseID';
+        -- Both syncs with Gibbon, which Moodle installs switched off: each runs once a day, at a time that Moodle picks
+        UPDATE mdl_task_scheduled SET disabled = 0, customised = 1 WHERE component IN ('auth_db', 'enrol_database');
     x-clouve-environment-types:
       MOODLE_HOST: containerReference
       DB_HOST: containerReference
