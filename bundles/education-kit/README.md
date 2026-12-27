@@ -143,6 +143,8 @@ When you start the bundle, integration happens automatically:
    - Gibbon: `$INSTALLED_VERSIONS_PATH/.moodle-integration-setup`
    - Moodle: `$INSTALLED_VERSIONS_PATH/.gibbon-integration-setup`
 
+   So a kit that already runs keeps the views it was made with, also after an Upgrade. [Change the views on a kit that already runs](#change-the-views-on-a-kit-that-already-runs) has the command.
+
 3. **Dependency Management**: Moodle waits for:
    - Gibbon database to be ready (up to 60 attempts, 2 seconds each)
    - Gibbon integration views to be created (up to 30 attempts, 2 seconds each)
@@ -151,20 +153,24 @@ When you start the bundle, integration happens automatically:
 
 #### Database Views Created (Gibbon)
 
-- **moodleUser**: Exposes Gibbon users (students and staff) for Moodle SSO authentication
-- **moodleCourse**: Exposes Gibbon courses for the current school year
-- **moodleEnrolment**: Maps Gibbon course enrollments to Moodle (students and teachers)
+- **moodleUser**: Exposes Gibbon users (students and staff) for Moodle SSO authentication. It gives the username in lower case, because Moodle makes no account for a name with a capital letter and its sync doesn't say so. Moodle's sign-in page takes either spelling
+- **moodleCourse**: Exposes Gibbon courses for the current school year. `moodleShortName` is the course's short name with the school year behind it, like `MA 2026-2027`. Gibbon gives next year's course the same short name, and Moodle makes no second course with a name it already has
+- **moodleEnrolment**: Maps Gibbon course enrollments to Moodle (students and teachers). The username is in lower case here too. The course number is text (`CAST(... AS CHAR)`): in a `UNION` a number loses the leading zeros it has in `moodleCourse`, and Moodle then finds no course to enroll anyone in
 
 #### Moodle Plugins Configured
 
 - **External Database Authentication (auth_db)**: Authenticates users against Gibbon's moodleUser view
-- **External Database Enrollment (enrol_database)**: Synchronizes course enrollments from Gibbon's moodleEnrolment view
+- **External Database Enrollment (enrol_database)**: Synchronizes course enrollments from Gibbon's moodleEnrolment view. Someone who leaves a class in Gibbon can't open its Moodle course any more, and their grades are kept (`unenrolaction` is `3`). If they come back to the class, they have the course and their grades again. Moodle's own default, `0`, deletes the grades
+
+Moodle installs both plugins' scheduled tasks switched off. The kit switches them on, so Moodle takes people, courses and classes from Gibbon once a day, at times that Moodle picks. It makes a password for each new account and emails it to the address in Gibbon, if the site can send mail. **Site administration** → **Server** → **Tasks** → **Scheduled tasks** shows them.
+
+To keep somebody out of a course, take them out of the class in Gibbon. What is switched off by hand in Moodle comes back.
 
 #### Data Flow
 
-1. **User Authentication**: User logs into Moodle → Moodle checks Gibbon database → User authenticated
-2. **Course Sync**: Sync task runs → Moodle reads Gibbon courses → Courses created in Moodle
-3. **Enrollment Sync**: Sync task runs → Moodle reads Gibbon enrollments → Users enrolled in courses
+1. **User Authentication**: User logs into Moodle → Moodle looks the username up in Gibbon and checks its own password → User authenticated
+2. **Course Sync**: The daily sync task runs → Moodle reads Gibbon courses → Courses created in Moodle
+3. **Enrollment Sync**: The same task runs → Moodle reads Gibbon enrollments → Users enrolled in courses. A person who signs in gets their courses at once
 
 #### Benefits of Multi-Part Approach
 
@@ -189,7 +195,7 @@ gibbon:
     # Part 1: Create moodleUser view for SSO authentication
     GIBBON_INTEGRATION_SQL_1: |
       CREATE OR REPLACE VIEW moodleUser AS
-        SELECT username, preferredName, surname, email, website
+        SELECT LOWER(username) AS username, preferredName, surname, email, website
         FROM gibbonPerson
         JOIN gibbonRole ON (gibbonRole.gibbonRoleID = gibbonPerson.gibbonRoleIDPrimary)
         WHERE (category = 'Student' OR category = 'Staff') AND status = 'Full';
@@ -197,21 +203,21 @@ gibbon:
     # Part 2: Create moodleCourse view for course synchronization
     GIBBON_INTEGRATION_SQL_2: |
       CREATE OR REPLACE VIEW moodleCourse AS
-        SELECT * FROM gibbonCourse
-        WHERE gibbonSchoolYearID = (
-          SELECT gibbonSchoolYearID FROM gibbonSchoolYear WHERE status = 'Current'
-        );
+        SELECT gibbonCourse.*, CONCAT(gibbonCourse.nameShort, ' ', gibbonSchoolYear.name) AS moodleShortName
+        FROM gibbonCourse
+        JOIN gibbonSchoolYear ON (gibbonSchoolYear.gibbonSchoolYearID = gibbonCourse.gibbonSchoolYearID)
+        WHERE gibbonSchoolYear.status = 'Current';
 
     # Part 3: Create moodleEnrolment view for enrollment synchronization
     GIBBON_INTEGRATION_SQL_3: |
       CREATE OR REPLACE VIEW moodleEnrolment AS
-        SELECT gibbonCourseClass.gibbonCourseID, gibbonPerson.username, 'student' AS role
+        SELECT CAST(gibbonCourseClass.gibbonCourseID AS CHAR) AS gibbonCourseID, LOWER(gibbonPerson.username) AS username, 'student' AS role
         FROM gibbonCourseClassPerson
         JOIN gibbonPerson ON (gibbonCourseClassPerson.gibbonPersonID = gibbonPerson.gibbonPersonID)
         JOIN gibbonCourseClass ON (gibbonCourseClassPerson.gibbonCourseClassID = gibbonCourseClass.gibbonCourseClassID)
         WHERE gibbonCourseClassPerson.role = 'Student' AND gibbonPerson.status = 'Full'
         UNION
-        SELECT gibbonCourseClass.gibbonCourseID, gibbonPerson.username, 'editingteacher' AS role
+        SELECT CAST(gibbonCourseClass.gibbonCourseID AS CHAR) AS gibbonCourseID, LOWER(gibbonPerson.username) AS username, 'editingteacher' AS role
         FROM gibbonCourseClassPerson
         JOIN gibbonPerson ON (gibbonCourseClassPerson.gibbonPersonID = gibbonPerson.gibbonPersonID)
         JOIN gibbonCourseClass ON (gibbonCourseClassPerson.gibbonCourseClassID = gibbonCourseClass.gibbonCourseClassID)
@@ -249,6 +255,7 @@ moodle:
     MOODLE_INTEGRATION_SQL_3: |
       INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'dbhost', 'gibbon-mysql') ON DUPLICATE KEY UPDATE value = 'gibbon-mysql';
       INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'remoteenroltable', 'moodleEnrolment') ON DUPLICATE KEY UPDATE value = 'moodleEnrolment';
+      INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'unenrolaction', '3') ON DUPLICATE KEY UPDATE value = '3';  -- keeps the grades of someone who leaves a class
       -- ... (additional enrol_database configuration)
 ```
 
@@ -559,8 +566,9 @@ docker-compose exec gibbon-mysql mysql -u gibbon -pgibbon_password gibbon \
 ### Step 3: Test SSO Login in Moodle
 
 1. Go to Moodle (http://localhost:8080)
-2. Log in with the Gibbon username and password
-3. User should be authenticated via Gibbon! ✅
+2. As the admin, make the account with the first command of [Step 6](#step-6-sync-course-to-moodle)
+3. Set the person's Moodle password: **Site administration** → **Users** → **Browse list of users** → the person → **Edit profile**. Moodle has its own passwords and doesn't know Gibbon's
+4. Log in with the Gibbon username and that password ✅
 
 **Troubleshooting**: If login fails, check:
 - User exists in Gibbon with status "Full"
@@ -586,10 +594,15 @@ docker-compose exec gibbon-mysql mysql -u gibbon -pgibbon_password gibbon \
 
 ### Step 6: Sync Course to Moodle
 
-1. Log in to Moodle as admin
-2. Go to **Site administration** → **Plugins** → **Enrolments** → **External database**
-3. Click **"Synchronize now"**
-4. Course should appear in Moodle with enrollments! ✅
+Moodle does this by itself once a day. To see it now, run both tasks, the people first:
+
+```bash
+task() { docker-compose exec -T moodle runuser -u www-data -- php /var/www/html/admin/cli/scheduled_task.php "$1"; }
+task --execute='\auth_db\task\sync_users'
+task --execute='\enrol_database\task\sync_enrolments'
+```
+
+The course should appear in Moodle with its enrollments! ✅
 
 ### Step 7: Verify Enrollments
 
@@ -602,6 +615,48 @@ docker-compose exec gibbon-mysql mysql -u gibbon -pgibbon_password gibbon \
 **Expected output**: Students and teachers should appear with their roles.
 
 ## Troubleshooting
+
+### Change the views on a kit that already runs
+
+Look in Moodle's list of users for accounts that were made by hand ("Manual accounts"). Moodle knows people by their username alone, so if two people have the same one, the one in Moodle gets the other's courses. Give that Moodle account another username first.
+
+Then have Moodle keep the grades of people who leave a class. A kit from before release 5.0.5 doesn't have that setting. The second command has to print `3`; if it doesn't, stop here.
+
+```bash
+cfg() { docker-compose exec -T moodle runuser -u www-data -- php /var/www/html/admin/cli/cfg.php --component=enrol_database --name=unenrolaction "$@"; }
+cfg --set=3
+cfg
+```
+
+Next, run the SQL of the new `clv-docker-compose.yml` in the kit's Gibbon database. Nothing restarts, and running it twice does no harm. It works before the kit's Upgrade and after it.
+
+```bash
+python3 -I -c 'import sys, yaml
+env = yaml.safe_load(open(sys.argv[1]))["services"]["gibbon"]["environment"]
+print("\n".join(env[f"GIBBON_INTEGRATION_SQL_{n}"] for n in (1, 2, 3)))' clv-docker-compose.yml > views.sql
+docker-compose exec -T gibbon sh -c 'MYSQL_PWD="$DB_PASSWORD" mysql --skip-ssl -h "$DB_HOST" -u "$DB_USER" "$DB_NAME"' < views.sql
+```
+
+Then give new courses their school year, run each sync once and read what it prints:
+
+```bash
+docker-compose exec -T moodle runuser -u www-data -- php /var/www/html/admin/cli/cfg.php --component=enrol_database --name=newcourseshortname --set=moodleShortName
+```
+
+```bash
+task() { docker-compose exec -T moodle runuser -u www-data -- php /var/www/html/admin/cli/scheduled_task.php "$1"; }
+task --execute='\auth_db\task\sync_users'
+task --execute='\enrol_database\task\sync_enrolments'
+```
+
+If that is right, switch both on, so Moodle runs them once a day:
+
+```bash
+task --enable='\auth_db\task\sync_users'
+task --enable='\enrol_database\task\sync_enrolments'
+```
+
+The courses that are there keep their names, and the sync says `duplicate idnumber` for each of them. After you put back a backup from before this change, do all of it again: the backup has the old views and settings in it.
 
 ### Integration Not Working
 
@@ -687,10 +742,7 @@ docker-compose exec gibbon-mysql mysql -u gibbon -pgibbon_password gibbon \
      -e "SELECT * FROM moodleCourse;"
    ```
 
-4. **Manually trigger Moodle sync:**
-   - Log in to Moodle as admin
-   - Go to **Site administration** → **Plugins** → **Enrolments** → **External database**
-   - Click **"Synchronize now"**
+4. **Run the sync now** with the two commands of [Step 6](#step-6-sync-course-to-moodle), and read what they print. `duplicate idnumber` means that Moodle has the course already.
 
 ### Containers Won't Start
 

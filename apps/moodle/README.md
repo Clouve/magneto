@@ -433,6 +433,7 @@ The Moodle image supports integration with Gibbon through multi-part environment
 4. **Plugins Configured**:
    - **External Database Authentication (auth_db)** - Authenticates users against Gibbon's `moodleUser` view
    - **External Database Enrollment (enrol_database)** - Synchronizes course enrollments from Gibbon's `moodleEnrolment` view
+   - Both plugins' scheduled tasks, which Moodle installs switched off, are switched on: each runs once a day
 
 5. **Verification**: After configuration, the script tests the connection to the Gibbon database and logs the results.
 
@@ -504,11 +505,15 @@ environment:
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'remotecoursefield', 'gibbonCourseID') ON DUPLICATE KEY UPDATE value = 'gibbonCourseID';
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'remoteuserfield', 'username') ON DUPLICATE KEY UPDATE value = 'username';
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'remoterolefield', 'role') ON DUPLICATE KEY UPDATE value = 'role';
+    -- Someone who leaves a class in Gibbon is switched off in the course and keeps their grades (0 would delete them)
+    INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'unenrolaction', '3') ON DUPLICATE KEY UPDATE value = '3';
     -- Remote course table settings (Gibbon side)
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'newcoursetable', 'moodleCourse') ON DUPLICATE KEY UPDATE value = 'moodleCourse';
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'newcoursefullname', 'name') ON DUPLICATE KEY UPDATE value = 'name';
-    INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'newcourseshortname', 'nameShort') ON DUPLICATE KEY UPDATE value = 'nameShort';
+    INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'newcourseshortname', 'moodleShortName') ON DUPLICATE KEY UPDATE value = 'moodleShortName';
     INSERT INTO mdl_config_plugins (plugin, name, value) VALUES ('enrol_database', 'newcourseidnumber', 'gibbonCourseID') ON DUPLICATE KEY UPDATE value = 'gibbonCourseID';
+    -- Both syncs with Gibbon, which Moodle installs switched off: each runs once a day, at a time that Moodle picks
+    UPDATE mdl_task_scheduled SET disabled = 0, customised = 1 WHERE component IN ('auth_db', 'enrol_database');
 ```
 
 ### Benefits of Multi-Part Approach

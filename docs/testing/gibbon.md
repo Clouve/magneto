@@ -10,6 +10,7 @@ bash tests/gibbon-school-year.test.sh     # the Current school year comes from t
 bash tests/gibbon-root-paths.test.sh [--image <name>=<ref>]... [--no-docker]    # the start never follows www-data's links
 bash tests/gibbon-tasks.test.sh [--image gibbon=<ref>] [--image gibbon-mysql=<ref>] [runner|site]...    # the scheduled tasks
 bash tests/gibbon-listing-text.test.sh    # the listing's text (manifests-and-personas.md). No Docker
+bash tests/education-kit-views.test.sh    # what the Education Kit's Moodle reads: usernames, courses, enrolments. PyYAML
 
 # The PHP libraries (vendor/), Gibbon's and Moodle's
 bash tests/vendor-refresh.test.sh         # installer/refresh-vendor.sh, as root in php:8.3-apache with no network
@@ -34,5 +35,9 @@ Shared tests that take `gibbon`: `new-disk-start`, `install-limit`, `standin`, `
   Moodle: `mtdowling/jmespath.php`). `refresh-vendor.sh` puts them on a site that already runs the same app version, before
   Apache starts, only when the site's package list and every package file still match what a Clouve image put there.
 - The Education Kit's SQL goes into a file made by `mktemp`, never a fixed name in `/tmp`.
+- The Education Kit's Moodle views give usernames in lower case and a course's number with its zeros. Without either, Moodle's
+  sync leaves people out and still exits 0. Moodle's `unenrolaction` is 3, so a person who leaves a class keeps their grades.
+  A course's short name has its school year: Moodle makes no second course with a name it has. Both syncs are switched on.
+  A new version of the views or the settings reaches a running kit only by hand (the kit's README).
 - The Education Kit's three Moodle views come from any start while their marker is missing. A first install whose school years
   or settings can't be written ends before the record, and the next start installs again.
