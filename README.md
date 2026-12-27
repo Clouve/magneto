@@ -1,44 +1,23 @@
 # Marketplace Application Packaging Guide
 
-This guide explains how to prepare containerized applications for deployment in a Kubernetes-based marketplace system. Whether you're packaging a single application or a multi-application bundle, this document covers the directory structure, configuration patterns, and best practices you need to follow.
+How to package an application, or a bundle of applications, for Clouve's Kubernetes marketplace: the folder structure, the
+Dockerfiles, the manifest and its rules, and what a container may count on when a cluster starts it.
 
-## Table of Contents
+This is a reference. Read the section you need, not the whole file (`grep -n '^##' README.md` lists them with their lines).
+How to run the scripts is in [DEVELOPER_GUIDE.md](DEVELOPER_GUIDE.md), the push rules are in [CLAUDE.md](CLAUDE.md), and the
+tests are described in `docs/testing/`.
 
-1. [Overview](#overview)
-2. [Directory Structure](#directory-structure)
-3. [Single Applications](#single-applications)
-4. [Application Bundles](#application-bundles)
-5. [Dockerfile Best Practices](#dockerfile-best-practices)
-6. [Docker Compose Configuration](#docker-compose-configuration)
-7. [Marketplace Manifest Configuration](#marketplace-manifest-configuration)
-8. [Environment Variables and Secrets](#environment-variables-and-secrets)
-9. [Health Checks and Readiness](#health-checks-and-readiness)
-10. [Initialization and Entrypoint Scripts](#initialization-and-entrypoint-scripts)
-11. [Volume Management](#volume-management)
-12. [Multi-Container Applications](#multi-container-applications)
-13. [Build Configuration](#build-configuration)
-14. [Testing Your Application](#testing-your-application)
-
----
-
-## Overview
-
-The marketplace packaging system enables you to:
-
-- **Package single applications** with their dependencies (databases, caches, etc.)
-- **Create application bundles** that combine multiple applications with shared integrations
-- **Define deployment configurations** that work across development and production environments
-- **Provide metadata** for marketplace discovery and user configuration
-
-### Key Concepts
-
-| Concept | Description |
-|---------|-------------|
-| **Application** | A single deployable unit (e.g., WordPress, Moodle) with its dependencies |
-| **Bundle** | Multiple applications packaged together with integrations (e.g., Education Kit, Customer Kit) |
-| **Development Compose** | `docker-compose.yml` for local testing and development |
-| **Marketplace Manifest** | `clv-docker-compose.yml` with metadata for marketplace deployment |
-| **Image Directory** | Contains Dockerfiles and build configuration for custom images |
+| Section | What is in it |
+|---|---|
+| [Directory Structure](#directory-structure) | the files of an app and of a bundle, container names |
+| [Dockerfile Best Practices](#dockerfile-best-practices) | base images, [The clouve-ops SSH channel](#the-clouve-ops-ssh-channel) |
+| [Docker Compose Configuration](#docker-compose-configuration) | the local `docker-compose.yml` |
+| [Marketplace Manifest Configuration](#marketplace-manifest-configuration) | every `x-clouve-*` field: [AI Assistant](#ai-assistant-x-clouve-agent), [metadata](#container-metadata-x-clouve-metadata), [Host aliases](#host-aliases-x-clouve-host-aliases), [New versions and running deployments](#new-versions-and-running-deployments), [Values Clouve refuses](#values-clouve-refuses), [Environment Variable Types](#environment-variable-types-x-clouve-environment-types), [Template Variables](#template-variables), [Database password rotation](#database-password-rotation-x-clouve-database-password) |
+| [Health Checks and Readiness](#health-checks-and-readiness) | `x-clouve-healthcheck`, the stand-in |
+| [Initialization and Entrypoint Scripts](#initialization-and-entrypoint-scripts) | what an entrypoint does, in order |
+| [Volume Management](#volume-management) | `x-clouve-volumes`, [Volumes on a cluster](#volumes-on-a-cluster) |
+| [Build Configuration](#build-configuration) | `build.config` |
+| [Testing Your Application](#testing-your-application) | the new-disk test, the checklist |
 
 ---
 
@@ -78,133 +57,30 @@ bundles/
     └── clv-docker-compose.yml       # Marketplace manifest
 ```
 
-> **Note:** Bundles typically reuse existing application images and do not include their own `image/` directory.
-
----
-
-## Single Applications
-
-A single application package includes one primary application container and any required supporting services.
+A bundle runs the images of its apps as they are, so it has no `image/` directory. Its containers share one network, each main
+application has its own port and address, and environment variables of type `containerReference` connect the apps.
 
 ### Container Naming Conventions
 
 - **Main container:** Use the application name (e.g., `wordpress`, `moodle`)
 - **Supporting containers:** Prefix with main app name (e.g., `wordpress-mariadb`, `moodle-mysql`)
-- This convention is critical for service discovery and orchestration
-
----
-
-## Application Bundles
-
-Bundles combine multiple applications that work together with shared integrations.
-
-### Bundle Characteristics
-
-- **Reuse existing images:** Bundles reference pre-built application images
-- **Shared networks:** All containers communicate on a common network
-- **Integration configuration:** Environment variables configure inter-app communication
-- **Multiple public endpoints:** Each main application gets its own port/ingress
+- Containers reach each other by these names, so an app's `DB_HOST` is its database container's name
 
 ---
 
 ## Dockerfile Best Practices
 
-### Extending Official Images
+Take a house image as the example: `apps/wordpress/image/Dockerfile` extends an official image, and
+`apps/moodle/image/Dockerfile` builds an app on `php:8.3-apache`.
 
-When extending official Docker images:
-
-1. **Preserve original entrypoints** - Don't rename or modify them
-2. **Place custom scripts in separate paths** (e.g., `/clouve/app/installer/`)
-3. **Call original entrypoint from your wrapper**
-
-```dockerfile
-# Example: Extending an official image
-FROM wordpress
-
-# Install additional dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
-    default-mysql-client \
-    && rm -rf /var/lib/apt/lists/*
-
-# Create directory for custom scripts
-RUN mkdir -p /clouve/myapp/installer
-
-# Copy custom entrypoint wrapper
-COPY installer/entrypoint.sh /clouve/myapp/installer/entrypoint.sh
-RUN chmod +x /clouve/myapp/installer/entrypoint.sh
-
-# Set custom entrypoint (calls original at /usr/local/bin/docker-entrypoint.sh)
-ENTRYPOINT ["/clouve/myapp/installer/entrypoint.sh"]
-CMD []
-```
-
-### Building from Scratch
-
-For applications built from base images (e.g., `php:8.3-apache`):
-
-```dockerfile
-FROM php:8.3-apache
-
-# Version configuration
-ENV APP_VERSION=1.0.0
-ENV APP_PATH=myapp/myapp-${APP_VERSION}
-
-# Install system dependencies
-RUN apt-get update && apt-get -y upgrade && \
-    apt-get install -y \
-    gettext-base locales git default-mysql-client \
-    && echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen && locale-gen
-
-# Install PHP extensions
-ADD https://github.com/mlocati/docker-php-extension-installer/releases/latest/download/install-php-extensions /usr/local/bin/
-RUN chmod +x /usr/local/bin/install-php-extensions && \
-    install-php-extensions pdo_mysql gd opcache zip intl
-
-# Clean up
-RUN apt-get clean autoclean && apt-get autoremove -y && \
-    rm -rfv /var/lib/{apt,dpkg,cache,log}/
-
-# Apache configuration
-RUN a2enmod rewrite headers
-
-# Security hardening
-RUN sed -i "s/Options Indexes FollowSymLinks/Options FollowSymLinks/g" /etc/apache2/apache2.conf
-RUN echo "ServerTokens Prod\nServerSignature Off" >> /etc/apache2/apache2.conf
-
-# PHP configuration
-RUN mv "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
-RUN printf "upload_max_filesize=100M\npost_max_size=100M\nmemory_limit=512M" >> "$PHP_INI_DIR/php.ini"
-
-# Working directory for custom scripts
-WORKDIR /clouve
-COPY installer ./myapp/installer
-RUN chmod +x ./myapp/installer/*.sh
-
-# Download and extract application
-ADD https://example.com/myapp-${APP_VERSION}.tar.gz ./myapp/installer/
-RUN tar -xzf ./myapp/installer/myapp-${APP_VERSION}.tar.gz -C ./myapp/
-
-ENTRYPOINT ["/clouve/myapp/installer/entrypoint.sh"]
-CMD ["apache2-foreground"]
-```
-
-### Database Images
-
-For database containers, you can often use a simple re-packaging Dockerfile:
-
-```dockerfile
-# mariadb/Dockerfile
-FROM mariadb
-
-LABEL maintainer="Your Team"
-LABEL description="MariaDB database for MyApp"
-```
-
-This approach is useful when you want to:
-- Avoid Docker Hub rate limits in production
-- Push to your own private registry
-- Maintain consistent image sources
+- Name every base with a tag other than `:latest`, in each `FROM` and `COPY --from`. Builds pull the base, so an untagged one
+  would move to a new major version by itself, and `build.sh` refuses to push it.
+- When you extend an official image, leave its entrypoint as it is, put your scripts at a path of their own (such as
+  `/clouve/<app>/installer/`), and call the original entrypoint from your wrapper.
+- `COPY` keeps the build folder's file modes. `build.sh` refuses an `image/` folder with a file or folder others can't read.
+- A `RUN` line never pipes into a grep that stops early (`docs/testing/writing-tests.md` says why).
+- Repackage a database image too, even with nothing to add: it avoids Docker Hub's rate limits and keeps one source for
+  every image. An app with an AI Assistant needs its own, with the sshd below.
 
 ### The clouve-ops SSH channel
 
@@ -245,17 +121,13 @@ Five rules come with it:
   Linux, the MySQL images' base, has no tini package, so they copy Debian's
   static build from a build stage. Add a new database image to
   `tests/db-image-zombies.test.sh`'s lists.
-- **The password stays with sshd.** The entrypoint unsets `CLOUVE_OPS_PASSWORD`
-  after it starts sshd and before it execs its server, in every image whose
-  server runs code a tenant controls or reaches: the database images before
-  the database server (anything that runs as the database's user can read the
-  server's environment), and the app images before Apache or the app (PHP's
-  getenv() reads Apache's environment). The password signs in as clouve-ops,
-  who has sudo. The WordPress, Gibbon, Moodle, Odoo, Nextcloud, LimeSurvey and
-  SuiteCRM images do this (`tests/app-ops-password.test.sh` for WordPress,
-  Gibbon, Moodle, LimeSurvey and SuiteCRM, `tests/db-image-zombies.test.sh` for
-  the database images); a new image does it too. Where tini is PID 1 it keeps the password, in an environment only
-  root can read, and the AI Assistant never copies it.
+- **The password stays with sshd.** `CLOUVE_OPS_PASSWORD` signs in as clouve-ops, who has sudo, so nothing that a tenant's
+  code can read may hold it. An app image copies it and its other secrets into shell variables that it never exports,
+  unsets them before its first step, and gives sshd the password on its stdin (PHP's getenv() reads Apache's
+  environment). Odoo's takes every secret out of the environment right before it starts Odoo. A database image unsets it
+  after it starts sshd and before it execs the database server, whose environment anything that runs as the database's
+  user can read. tini, PID 1, keeps the password in an environment only root can read, and the AI Assistant never copies
+  it. `tests/admin-password.test.sh`, `tests/app-ops-password.test.sh` and `tests/db-image-zombies.test.sh` check it.
 - **Root reads `/etc/shadow` by its mode.** Oracle Linux, the MySQL images'
   base, ships that file with mode 000, which root reads only with a capability.
   On a host with Ubuntu's AppArmor profile for `unix_chkpwd`, PAM's password
@@ -269,80 +141,20 @@ Five rules come with it:
 
 ## Docker Compose Configuration
 
-### Development Configuration (`docker-compose.yml`)
-
-The development compose file is used for local testing. Key features:
-
-```yaml
-services:
-  myapp:
-    image: registry.example.com/myapp
-    container_name: myapp
-    restart: unless-stopped
-    ports:
-      # Support environment variable substitution for flexible testing
-      - "${TEST_PORT:-8080}:80"
-    environment:
-      DB_HOST: myapp-mysql
-      DB_NAME: myapp
-      DB_USER: myapp
-      DB_PASSWORD: myapp_password
-      # URL with environment variable substitution
-      APP_URL: http://${TEST_DOMAIN:-localhost}:${TEST_PORT:-8080}
-    volumes:
-      - app_data:/var/www/html
-    networks:
-      - app_network
-    # Dependencies with health check conditions
-    depends_on:
-      myapp-mysql:
-        condition: service_healthy
-
-  myapp-mysql:
-    image: registry.example.com/myapp-mysql
-    container_name: myapp_db
-    restart: unless-stopped
-    environment:
-      MYSQL_DATABASE: myapp
-      MYSQL_USER: myapp
-      MYSQL_PASSWORD: myapp_password
-      MYSQL_ROOT_PASSWORD: root_password
-    volumes:
-      - db_data:/var/lib/mysql
-    networks:
-      - app_network
-    healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-volumes:
-  app_data:
-    driver: local
-  db_data:
-    driver: local
-
-networks:
-  app_network:
-    driver: bridge
-```
+`docker-compose.yml` is the local version of the app: the same containers with test values, named volumes, a shared network, a
+`healthcheck`, and `depends_on` with `condition: service_healthy` for the database. `apps/wordpress/docker-compose.yml` is an
+example. Containers reach each other by service name, not by `container_name`.
 
 ### Environment Variable Substitution
 
-Use environment variable substitution for testing flexibility:
+The address and the port come from the environment, so that `./test.sh` can change them without editing a file:
 
 ```yaml
-environment:
-  # Default: http://localhost:8080
-  # Override with: TEST_DOMAIN and TEST_PORT environment variables
-  APP_URL: http://${TEST_DOMAIN:-localhost}:${TEST_PORT:-8080}
-```
-
-This allows testing URL change detection without modifying files:
-
-```bash
-TEST_DOMAIN=newdomain.test TEST_PORT=9090 docker-compose up -d
+    ports:
+      - "${TEST_PORT:-8080}:80"
+    environment:
+      # Default: http://t1.test.clv:8080. Override with TEST_DOMAIN and TEST_PORT
+      APP_URL: http://${TEST_DOMAIN:-t1.test.clv}:${TEST_PORT:-8080}
 ```
 
 ---
@@ -350,6 +162,8 @@ TEST_DOMAIN=newdomain.test TEST_PORT=9090 docker-compose up -d
 ## Marketplace Manifest Configuration
 
 The marketplace manifest (`clv-docker-compose.yml`) extends standard Docker Compose with metadata extensions.
+`apps/wordpress/clv-docker-compose.yml` is a complete example with an app, a database and the AI Assistant.
+`./check-manifests.sh` checks every manifest here against the rules a file can show.
 
 ### One manifest per app
 
@@ -392,7 +206,7 @@ x-clouve-agent:
 | `skills.url` | Optional. The skills marketplace repo, with a non-empty `?plugins=` filter and an optional `#branch`. Left out, the agent starts with its base context and no skills plugins. |
 | `skills.git.token` / `skills.git.username` | Optional credentials for a private skills repo. |
 | `advanced.sidecarPullTimeout` | Optional, in seconds (at most 1800). How long the agent waits at init to pull each sibling's persona and env over `clouve-ops` SSH. Raise it for siblings with a slow first install, as Moodle, Gibbon, Odoo, Nextcloud, LimeSurvey and SuiteCRM do here. |
-| `advanced.passthroughEnv` | Optional map of extra env vars for the agent container. It is an escape hatch; `apps/ai-studio` uses it. |
+| `advanced.passthroughEnv` | Optional map of extra env vars. thermo keeps it with the listing but doesn't pass it to the agent's container (nothing in `thermo/src/utils/manifests` reads it). `apps/ai-studio` sets `CLV_SIDECAR_NAMESPACES` here, and thermo gives the agent that value anyway. |
 
 On a paid plan, the AI Assistant's monthly price is Clouve's platform fee for
 the tier plus the publisher's own AI Assistant fee ($0 to $500 a month), which
@@ -723,23 +537,8 @@ for it.
 
 ## Health Checks and Readiness
 
-Health checks ensure containers are ready to receive traffic before being added to load balancers.
-
-### Docker Compose Health Checks
-
-```yaml
-healthcheck:
-  test:
-    - CMD
-    - wget
-    - '--spider'
-    - '-q'
-    - http://localhost:80/
-  interval: 15s        # Time between checks
-  timeout: 10s         # Maximum time for check to complete
-  retries: 5           # Number of retries before marking unhealthy
-  start_period: 30s    # Grace period for container startup
-```
+`healthcheck` is Docker Compose's own check, for local runs. The platform reads `x-clouve-healthcheck` and makes a liveness probe
+and a readiness probe from it.
 
 ### Marketplace Health Check Extension (`x-clouve-healthcheck`)
 
@@ -758,157 +557,58 @@ x-clouve-healthcheck:
 
 ### Health Check Types
 
-**HTTP Health Check:**
-```yaml
-x-clouve-healthcheck:
-  enabled: true
-  type: HTTP
-  path: /health
-  port: 8080
-```
+- `HTTP`: `path` and `port`.
+- `TCP`: `port` alone.
+- `Command`: `path` holds the command, such as `mysqladmin ping -h localhost`.
 
-**TCP Health Check (for databases):**
-```yaml
-x-clouve-healthcheck:
-  enabled: true
-  type: TCP
-  port: 3306
-```
-
-**Command Health Check:**
-```yaml
-x-clouve-healthcheck:
-  enabled: true
-  type: Command
-  path: mysqladmin ping -h localhost
-  port: 3306
-```
-
-> **Note:** Set `enabled: false` for supporting containers (databases) that don't need external health checking.
+Set `enabled: false` for a supporting container, such as a database, that needs no check from outside.
 
 ### A stand-in for a long install or upgrade
 
-The platform makes a liveness probe and a readiness probe from `x-clouve-healthcheck`, and restarts a container that
-fails the probe for long enough: about 105 seconds for LimeSurvey and SuiteCRM. A first install on a network disk,
-or an upgrade of an existing site, can take longer. So these two images answer the probe through a stand-in until
-the app is ready:
+The platform restarts a container that fails its probe for long enough: about 105 seconds for LimeSurvey and SuiteCRM. A
+first install on a network disk, or an upgrade of an existing site, can take longer. So all the app images but AI Studio's
+answer the probe through a stand-in until the app is ready:
 
-- The stand-in is PHP's built-in server on the app's port, with one router file from the image
-  (`image/installer/standin-router.php`). It serves no code of the app. It is not a second Apache: stopping one
-  signals every process in the container, the sshd included.
-- `GET /` and `HEAD /` get 200 and a short page. Everything else gets 503 with `Retry-After`, so a program that
-  calls the app, such as an API client, never takes the page for the app's answer.
-- Every answer has the header `X-Clouve-Standin` with the app's name. A tool that waits for the app itself looks
-  for it, as `./test.sh` and `tests/new-disk-start.test.sh` do.
-- Right before Apache starts, the entrypoint stops the stand-in by its PID and waits until the port is free.
+- WordPress, Nextcloud, Moodle, Gibbon, ownCloud and Odoo have `image/standin/` (a static busybox that serves one page).
+  LimeSurvey and SuiteCRM have PHP's built-in server with one router file (`image/installer/standin-router.php`). Neither
+  serves any code of the app. It is not a second Apache: stopping one signals every process in the container, the sshd
+  included.
+- `GET /` and `HEAD /` get 200 and a short page. Everything else gets 503 with `Retry-After`, so a program that calls the app,
+  such as an API client, never takes the page for the app's answer. (The probe's own path gets 200 too.)
+- Every answer has the header `X-Clouve-Standin` with the app's name. A tool that waits for the app itself looks for it, as
+  `./test.sh` and `tests/new-disk-start.test.sh` do.
+- Right before the app's server starts, the entrypoint stops the stand-in and waits until the port is free.
 
-A stand-in keeps the probe passing whatever happens behind it. So an image that has one says in its log when a
-start can't finish: both images log one line that starts with `[clouve-upgrade] FAILED`, and that line is what an
-alert looks for. `apps/limesurvey/README.md` and `apps/suitecrm/README.md` say when each image waits and when it
-ends the container.
+A stand-in keeps the probe passing whatever happens behind it. So an image that has one says in its log when a start can't
+finish: one line that starts with `[clouve-upgrade] FAILED`, or with `[clouve-start] STOPPED` when the install gate stops the
+start. Those lines are what an alert looks for. Each app's README says when its image waits and when it ends the container,
+and `docs/testing/install-gate.md` has the rules the images share.
 
 ---
 
 ## Initialization and Entrypoint Scripts
 
-Custom entrypoint scripts handle initialization, configuration, and startup.
+What a house entrypoint does, in order. `apps/wordpress/image/installer/entrypoint.sh` is a short example.
 
-### Entrypoint Script Pattern
-
-```bash
-#!/bin/bash
-
-# Color codes for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
-
-# Path to the original entrypoint (from base image)
-ORIGINAL_ENTRYPOINT="/usr/local/bin/docker-entrypoint.sh"
-
-# Application paths
-APP_DIR="/var/www/html"
-INSTALLED_MARKER="/var/www/html/.app_initialized"
-
-# ============================================================================
-# STEP 1: Wait for database to be ready
-# ============================================================================
-
-echo -e "${YELLOW}[INFO]${NC} Waiting for database to be ready..."
-max_attempts=60
-attempt=0
-
-while [ $attempt -lt $max_attempts ]; do
-    if mysqladmin ping -h"$DB_HOST" --silent 2>/dev/null; then
-        echo -e "${GREEN}[SUCCESS]${NC} Database is ready!"
-        break
-    fi
-    attempt=$((attempt + 1))
-    echo -e "${YELLOW}[WAIT]${NC} Database not ready... (attempt $attempt/$max_attempts)"
-    sleep 2
-done
-
-if [ $attempt -eq $max_attempts ]; then
-    echo -e "${RED}[ERROR]${NC} Database failed to become ready"
-    exit 1
-fi
-
-# Wait for database to stabilize
-sleep 3
-
-# ============================================================================
-# STEP 2: Check if application is already installed
-# ============================================================================
-
-if [ -f "$INSTALLED_MARKER" ]; then
-    echo -e "${GREEN}[INFO]${NC} Application already initialized"
-
-    # Check if URL has changed and update if needed
-    # (Application-specific URL update logic here)
-else
-    echo -e "${YELLOW}[INFO]${NC} First-time initialization..."
-
-    # Run installation logic
-    # ...
-
-    # Create marker file
-    echo "$(date)" > "$INSTALLED_MARKER"
-fi
-
-# ============================================================================
-# STEP 3: Execute original entrypoint or start service
-# ============================================================================
-
-if [ -f "$ORIGINAL_ENTRYPOINT" ]; then
-    exec "$ORIGINAL_ENTRYPOINT" "$@"
-else
-    exec "$@"
-fi
-```
-
-### Key Initialization Patterns
-
-1. **Database readiness polling:** Use `mysqladmin ping` or similar with timeout
-2. **Initialization markers:** Track state with marker files in persistent volumes
-3. **URL change detection:** Check and update application URLs on restart
-4. **File bundling:** Copy application files from bundled location to volume mount
-5. **Original entrypoint preservation:** Always call original entrypoint if it exists
+1. Runs under tini, and calls `signal_start` before anything that can fork, so that only Clouve's own lines reach stdout
+   (`docs/testing/signal-writer.md`).
+2. Copies the container's passwords into shell variables it doesn't export, and unsets them. The clouve-ops sshd gets its
+   password on stdin, here or right before the server starts.
+3. Makes each volume's top folder usable for the app's user, as root ([Volumes on a cluster](#volumes-on-a-cluster)).
+4. Waits for the database with a limit on each try and on the whole wait, so a start never hangs on a database that takes
+   the connection and says nothing.
+5. Decides whether to install, from a record only root can write (`installer/install-gate.sh`), never from a marker file the
+   site's code could make or remove (`docs/testing/install-gate.md`).
+6. On an installed site, brings the settings in step with the environment at every start: the address, the database host and
+   the database password. It logs its own line when the address has changed.
+7. Runs the site's own code only as the app's user, and touches files on the volume as root only from inside a checked
+   folder, never through a link.
+8. Execs the original entrypoint or the server.
 
 ### File Bundling for Kubernetes Volumes
 
-When Kubernetes mounts an empty PVC, it overwrites container files. Bundle files during build:
-
-```dockerfile
-# Bundle application files during build
-RUN cp -a /var/www/html/. /clouve/myapp/package/
-
-# In entrypoint.sh, copy files if missing
-if [ ! -f "/var/www/html/index.php" ]; then
-    cp -prf /clouve/myapp/package/* /var/www/html/
-    chown -R www-data:www-data /var/www/html/
-fi
-```
+A new disk mounted over a path hides what the image keeps there. So the image keeps the app's files somewhere else, such as
+`/usr/src/<app>` or `/clouve/<app>/package`, and the entrypoint copies them in when they're missing (rule 2 below).
 
 ---
 
@@ -934,12 +634,7 @@ x-clouve-volumes:
     description: "Volume for database files"
 ```
 
-### Volume Best Practices
-
-1. **Separate volumes by purpose:** Application files, uploads, database data
-2. **Size appropriately:** Consider growth patterns
-3. **Use descriptive names:** Helps with management and debugging
-4. **Handle empty volume mounts:** On a cluster a new volume starts empty and owned by root (see the next section)
+One volume per purpose (application files, uploads, database), each with a name and a description that say what it holds.
 
 ### Volumes on a cluster
 
@@ -981,120 +676,25 @@ An image follows these rules:
    `tests/new-disk-start.test.sh <app> --upgrade-from <previous build>` (see "Testing on new cluster disks").
 7. `tests/new-disk-start.test.sh <app>` passes before every push to UAT or prod. `build-uat.sh` and `build-prod.sh`
    check for that pass and refuse to push an app whose current source doesn't have one.
-8. A push to dev, UAT or prod names a new dated tag: `build.sh` refuses `--push` to dev's, UAT's or prod's registry
-   (any project on the hosts their Harbors answer on: `dev.cr0.io` and `dev.reg.clouve.com`, `demo.cr0.io` and
-   `demo.reg.clouve.com`, `cr0.io` and `registry.clouve.com`; through `build-dev.sh`, `build-uat.sh`,
-   `build-prod.sh` or `REGISTRY` set by hand) without `--tag <YYYY.MM.DD>`, a real date from 2000 to 2099 (a hyphen
-   suffix such as `2026.11.11-2` is allowed), before anything is built. Without `--tag`, a push also moves `:latest`,
-   which every deployment that pins it pulls at its next restart. It also refuses a tag that one of the app's images
-   already has in that registry: it looks each one up first, and a lookup that fails for any reason other than "not
-   found" refuses too. A dated tag is never pushed over, because every running deployment on it would pull the new
-   image at its next restart. A rebuilt image reaches tenants only through a listing's new version. Every other
-   registry follows both rules too, a new environment's Harbor included; only the Harbor of the machine's own local
-   rig needs neither: its `RIG_REGISTRY_HOST` from devenv's `devenv/rig --env` (`r0.clv.zone` on rig 0,
-   `r1.clv.zone` on rig 1). The other rig's Harbor follows both rules, and so does a registry under
-   `clouve.com` or `cr0.io` that a rig definition names. With no `REGISTRY`, `build.sh --push` pushes to the machine's
-   own rig, and pushes nothing on a machine that isn't a rig.
-
----
-
-## Multi-Container Applications
-
-### Service Dependencies
-
-Use `depends_on` with health check conditions:
-
-```yaml
-services:
-  myapp:
-    depends_on:
-      myapp-mysql:
-        condition: service_healthy
-      myapp-redis:
-        condition: service_started
-```
-
-### Shared Networks
-
-All containers in an application should share a network:
-
-```yaml
-networks:
-  app_network:
-    driver: bridge
-
-services:
-  myapp:
-    networks:
-      - app_network
-  myapp-mysql:
-    networks:
-      - app_network
-```
-
-### Inter-Container Communication
-
-Use container service names for internal communication:
-
-```yaml
-environment:
-  DB_HOST: myapp-mysql        # Service name, not container_name
-  REDIS_HOST: myapp-redis
-  CACHE_URL: redis://myapp-redis:6379
-```
+8. A push to dev, UAT or prod names a new dated tag, `--tag <YYYY.MM.DD>`, and never one that is there already: every running
+   deployment on that tag would pull the new image at its next restart. A rebuilt image reaches tenants only through a
+   listing's new version. `build.sh` enforces both rules; its header and CLAUDE.md, "Pushing images", have the details.
 
 ---
 
 ## Build Configuration
 
-### Build Configuration File (`build.config`)
+`build.sh` reads the image names from `image/build.config`: `APP_IMAGE` for `image/Dockerfile`, and for each subfolder of `image/`
+with a Dockerfile of its own a pair named after the folder.
 
 ```bash
-# build.config
 APP_IMAGE="myapp"
-MARIADB_IMAGE="myapp-mariadb"
+MARIADB_IMAGE="myapp-mariadb"     # image/mariadb/Dockerfile. Both or neither: a folder with neither is skipped, with a warning
 MARIADB_NAME="MariaDB"
+# MARIADB_CONTEXT="image"         # optional: another build context, relative to the app's folder
 ```
 
-### Multi-Platform Builds
-
-Build for multiple architectures using Docker Buildx:
-
-```bash
-# Build for local architecture only
-docker buildx build --platform linux/amd64 -t myapp .
-
-# Build for multiple architectures and push
-docker buildx build \
-  --platform linux/amd64,linux/arm64 \
-  -t registry.example.com/myapp \
-  --push .
-```
-
-### Build Script Pattern
-
-```bash
-#!/bin/bash
-
-# Load configuration
-source ./image/build.config
-
-# Build main application image
-docker buildx build \
-  --platform linux/amd64,linux/arm64 \
-  -t "${REGISTRY}/${APP_IMAGE}" \
-  --push \
-  ./image
-
-# Build database image (if custom)
-if [ -d "./image/mariadb" ]; then
-  docker buildx build \
-    --platform linux/amd64,linux/arm64 \
-    -t "${REGISTRY}/${MARIADB_IMAGE}" \
-    --push \
-    ./image/mariadb
-fi
-```
+Every build is for `linux/amd64` and `linux/arm64`, with Docker Buildx.
 
 ---
 
@@ -1102,257 +702,26 @@ fi
 
 ### Testing on new cluster disks
 
-Every app and bundle has to start the way a cluster starts a new install. The new-disk test does that locally:
+Every app and bundle has to start the way a cluster starts a new install. The new-disk test does that locally, and
+`build-uat.sh` and `build-prod.sh` push an app only when it passed on its current source, on the machine that pushes:
 
 ```bash
-# Builds the app (host platform), starts it with every volume as a new disk, and judges each container
-# by its own probe from clv-docker-compose.yml. A pass is recorded for this exact source.
 bash tests/new-disk-start.test.sh wordpress
 bash tests/new-disk-start.test.sh education-kit      # a bundle runs the images of its apps as they are
-bash tests/new-disk-start.test.sh --all
-
-# After a fix to an app that already has installs: the previous build installs first, then the fix
-# starts on the same volumes, and each volume's top folder must keep its owner and mode.
-bash tests/new-disk-start.test.sh wordpress --upgrade-from 2026.10.22
-
-# The test's own checks: the volume helper, start.sh, the runner and the push gate, on fake apps
-bash tests/new-disk-volumes.test.sh
+bash tests/new-disk-start.test.sh wordpress --upgrade-from 2026.10.22    # after a fix to an app that already has installs
 ```
 
-Each run uses its own Compose project with no published ports and no fixed container names, so it never collides
-with a local stack, and it gives each container the CPU and memory of the smallest plan (`cpuBase`, `memoryBase`), with
-no swap beyond that. A container passes when its `x-clouve-healthcheck` probe passes, run as Kubernetes runs it, within
-`initialDelay + failureThreshold × interval` seconds (at most 600, the time the platform's launch job waits). An HTTP
-probe asks the container's IP, follows redirects to the same host and judges the last answer, as the kubelet does.
-Then, for a 90-second settle period, nothing may exit or restart, and no probe may fail for longer than the platform
-allows. The Magneto Agent's service is left out unless `--with-agent` is given.
-
-LimeSurvey and SuiteCRM answer their probe through a stand-in while they install or upgrade (`GET /` gets 200 and the
-header `X-Clouve-Standin`). The runner doesn't take that for the app: such a container passes when the app itself
-answers, and it has the 600 seconds for that, because the stand-in keeps the probe passing in the meantime
-(`tests/new-disk-standin.test.sh` checks this part of the runner with made-up answers).
-
-`build-uat.sh` and `build-prod.sh` push an app only when this test passed on its current source, on the machine that
-pushes: a record of each pass is kept there, in `magneto/new-disk-passes/` under the test cache folder (`devenv/.local/cache/` on Clouve's machine, else your usual per-user cache folder), and any change to the app's files
-makes it stale. A pass counts only from a full run, built by the test itself and with the full 90-second settle. In an
-emergency, `--skip-new-disk-check` pushes anyway and says so. It doesn't lift the dated-tag rule: a push there still
-needs `--tag <YYYY.MM.DD>`.
-
-### Local Testing Workflow
-
-```bash
-# 1. Build images locally
-docker-compose build
-
-# 2. Start containers
-docker-compose up -d
-
-# 3. Check container status
-docker-compose ps
-
-# 4. View logs
-docker-compose logs -f myapp
-
-# 5. Test application
-curl http://localhost:8080
-
-# 6. Stop containers
-docker-compose down
-```
-
-### Testing URL Changes
-
-Test that your application handles URL changes correctly:
-
-```bash
-# Start with default URL
-docker-compose up -d
-
-# Verify application works
-curl http://localhost:8080
-
-# Stop and restart with new URL
-docker-compose down
-TEST_DOMAIN=newdomain.test TEST_PORT=9090 docker-compose up -d
-
-# Verify URL was updated
-curl http://newdomain.test:9090
-```
-
-### Testing Database Persistence
-
-```bash
-# Start containers
-docker-compose up -d
-
-# Create some data in the application
-# ...
-
-# Stop containers (preserves volumes)
-docker-compose down
-
-# Restart containers
-docker-compose up -d
-
-# Verify data persists
-# ...
-
-# Clean up (removes volumes)
-docker-compose down -v
-```
+`docs/testing/new-cluster-disks.md` says how a container is judged and what counts as a pass.
 
 ### Validation Checklist
 
-Before submitting your application to the marketplace:
+Before you submit an application to the marketplace:
 
-- [ ] **Container starts successfully** with `docker-compose up -d`
-- [ ] **Health checks pass** - verify with `docker-compose ps`
-- [ ] **Application is accessible** at configured URL
-- [ ] **Database connection works** - application can read/write data
-- [ ] **Data persists** across container restarts
-- [ ] **URL changes are handled** - application updates internal URLs
-- [ ] **Logs are clean** - no errors in `docker-compose logs`
-- [ ] **Marketplace manifest is valid** - all required metadata present
-- [ ] **Environment types are correct** - secrets, URLs, references properly typed
-- [ ] **Health check configuration** - appropriate for your application
-
----
-
-## Complete Marketplace Manifest Example
-
-Here's a complete example of a marketplace manifest (`clv-docker-compose.yml`):
-
-```yaml
-services:
-  myapp:
-    image: registry.example.com/myapp
-    container_name: myapp
-    restart: unless-stopped
-    ports:
-      - "8080:80"
-    environment:
-      # Database Configuration
-      DB_HOST: myapp-mysql
-      DB_PORT: 3306
-      DB_NAME: myapp
-      DB_USER: myapp
-      DB_PASSWORD: myapp-db-password
-      # Application Configuration
-      APP_URL: http://localhost:8080
-      ADMIN_USER: '{user.firstName}'
-      ADMIN_EMAIL: '{user.userEmail}'
-      ADMIN_PASSWORD: myapp-admin-password
-      # Feature Flags
-      DEBUG_MODE: "false"
-    x-clouve-environment-types:
-      DB_HOST: containerReference
-      DB_PORT: static
-      DB_NAME: static
-      DB_USER: static
-      DB_PASSWORD: secret
-      APP_URL: applicationUrl
-      ADMIN_USER: applicationUsername
-      ADMIN_EMAIL: static
-      ADMIN_PASSWORD: applicationPassword
-      DEBUG_MODE: userConfigurable
-    x-clouve-metadata:
-      containerName: myapp
-      purpose: Frontend
-      protocol: TCP
-      isPublic: true
-      memoryBase: 1
-      cpuBase: 1
-    x-clouve-healthcheck:
-      enabled: true
-      type: HTTP
-      path: /
-      port: 80
-      initialDelay: 30
-      interval: 15
-      timeout: 10
-      failureThreshold: 5
-      successThreshold: 1
-    x-clouve-bundle-metadata:
-      appVersion: "1.0.0"
-      appTitle: "My Application"
-      appDescription: |
-        My Application is a powerful platform that enables teams to collaborate
-        effectively. Features include real-time editing, file sharing, and
-        integrated communication tools.
-    volumes:
-      - app_data:/var/www/html
-      - upload_data:/var/www/html/upload
-    x-clouve-volumes:
-      - name: app-data
-        size: 10
-        description: "Volume for application files"
-      - name: upload-data
-        size: 20
-        description: "Volume for user uploads"
-    networks:
-      - app_network
-    depends_on:
-      myapp-mysql:
-        condition: service_healthy
-
-  myapp-mysql:
-    image: registry.example.com/myapp-mysql
-    container_name: myapp_db
-    restart: unless-stopped
-    environment:
-      MYSQL_DATABASE: myapp
-      MYSQL_USER: myapp
-      MYSQL_PASSWORD: myapp-db-password
-      MYSQL_ROOT_PASSWORD: myapp-root-password
-    x-clouve-environment-types:
-      MYSQL_DATABASE: static
-      MYSQL_USER: static
-      MYSQL_PASSWORD: secret
-      MYSQL_ROOT_PASSWORD: secret
-    x-clouve-metadata:
-      containerName: myapp-mysql
-      purpose: Database
-      protocol: TCP
-      isPublic: false
-      memoryBase: 1
-      cpuBase: 1
-    x-clouve-healthcheck:
-      enabled: false
-      type: Command
-      path: mysqladmin ping -h localhost
-      port: 3306
-    volumes:
-      - db_data:/var/lib/mysql
-    x-clouve-volumes:
-      - name: db-data
-        size: 10
-        description: "Volume for database files"
-    networks:
-      - app_network
-    healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-volumes:
-  app_data:
-    driver: local
-  upload_data:
-    driver: local
-  db_data:
-    driver: local
-
-networks:
-  app_network:
-    driver: bridge
-```
-
----
-
-## Additional Resources
-
-- **DEVELOPER_GUIDE.md** - Management scripts and operational documentation
-- **Individual app READMEs** - Application-specific documentation in `apps/<app>/README.md`
-- **Bundle READMEs** - Bundle-specific documentation in `bundles/<bundle>/README.md`
-
+- [ ] `./check-manifests.sh` passes, and every variable has the right type (secrets, addresses, references)
+- [ ] `bash tests/new-disk-start.test.sh <app>` passes: it starts on empty disks and its own health check passes in time
+- [ ] The app answers at its configured address, and can read and write its data
+- [ ] Data survives `./stop.sh <app>` and `./start.sh <app>`
+- [ ] `./test.sh apps/<app>` passes: the app follows a changed address (add its log line to `url_change_line` in `test.sh`)
+- [ ] The logs show no errors (`./logs.sh <app>`)
+- [ ] The texts about the AI Assistant pass `bash tests/listing-ai-copy.test.sh`
+- [ ] A new image with an sshd, a database or an install gate is in the lists of the shared tests (`docs/testing/`)
