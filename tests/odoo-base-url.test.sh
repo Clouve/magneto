@@ -21,6 +21,8 @@
 # Usage: bash tests/odoo-base-url.test.sh [--image odoo=REF] [--image odoo-postgres=REF] [--image odoo-old=REF]
 # Exit: 0 every check passes, 1 one fails, 2 it can't run. Containers, networks and volumes are odoo-url-<pid>-*.
 set -uo pipefail
+# shellcheck source=lib/docker-log-wait.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/docker-log-wait.sh"
 
 IMG_ODOO=r0.clv.zone/e2eorg/odoo:latest IMG_PG=r0.clv.zone/e2eorg/odoo-postgres:latest IMG_OLD=""
 usage() { sed -n 's/^# \(Usage:.*\)/\1/p' "${BASH_SOURCE[0]}" >&2; exit 2; }
@@ -121,9 +123,10 @@ via 203.0.113.9 erp.example.test
 check "... and an admin at another address signs in" "uid 2" "$(sign_in "$ADMIN_PASS" "${VIA[@]}")"
 check "with no X-Forwarded-Host, an X-Forwarded-For isn't taken: another visitor's address is no way out of the wait" "refused" \
   "$(for _ in 1 2 3 4 5 6 7 8 9 10; do sign_in wrong-one -H 'X-Forwarded-For: 192.0.2.44' >/dev/null; done; sign_in "$ADMIN_PASS" -H 'X-Forwarded-For: 192.0.2.45')"
+whole_log "$APP"
 # Each sign-in so far: three through the proxy for 203.0.113.9, eleven for 198.51.100.7, and the ones with no proxy.
 check "Odoo's log has each visitor's own address, and no other" "127.0.0.1 198.51.100.7 203.0.113.9" \
-  "$(docker logs "$APP" 2>&1 | sed -n 's/.*Login [a-z]* for login:admin@example\.com from \([0-9a-f.:]*\).*/\1/p' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+  "$(sed -n 's/.*Login [a-z]* for login:admin@example\.com from \([0-9a-f.:]*\).*/\1/p' <<< "$DOCKER_LOG" | sort -u | tr '\n' ' ' | sed 's/ $//')"
 
 echo "A changed address, and none"
 if start "$IMG_ODOO" https://new-name.example.test; then pass "a start with a new ODOO_URL serves"; else fail "a start with a new ODOO_URL serves"; fi

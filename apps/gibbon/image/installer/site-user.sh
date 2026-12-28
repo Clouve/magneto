@@ -4,8 +4,10 @@
 # changes nothing and prints nothing.
 
 # The settings that the start's www-data steps may read from their environment: the database's (but its password),
-# the site's address and names, the admin's login and details, the install's choices and the two paths.
-SITE_USER_NAMES=(DB_HOST DB_NAME DB_USER DEMO_DATA GIBBON_TITLE GIBBON_FIRSTNAME GIBBON_LASTNAME GIBBON_EMAIL
+# the site's address and names, the admin's login and details, the install's choices, whether install.sh has loaded the
+# ready-made database (for auto.php) and the two paths.
+SITE_USER_NAMES=(DB_HOST DB_NAME DB_USER DEMO_DATA CLOUVE_READY_DATABASE_LOADED GIBBON_TITLE GIBBON_FIRSTNAME
+  GIBBON_LASTNAME GIBBON_EMAIL
   GIBBON_USERNAME GIBBON_URL GIBBON_SYSTEM_NAME GIBBON_ORGANISATION_NAME GIBBON_ORGANISATION_INITIALS
   GIBBON_INSTALL_TYPE GIBBON_TIMEZONE GIBBON_COUNTRY GIBBON_CURRENCY GIBBON_INSTALL_PATH GIBBON_PACKAGE_PATH)
 

@@ -269,7 +269,15 @@ five_pm() {
   docker exec -u www-data "$PREFIX-$1-app" php -r 'define("CLI_SCRIPT", true); require "/var/www/html/config.php";
     echo gmdate("H:i", make_timestamp(2026, 7, 1, 17, 0));' 2>&1
 }
-zone_lines() { docker logs "$PREFIX-$1-app" 2>&1 | grep -c 'time zone'; }
+# in_log SITE OPTIONS TEXT: how many lines of SITE's log hold TEXT (grep OPTIONS), once the log is whole; "unread" when it
+# can't be read whole, so that a line that is missing from it isn't taken for one that wasn't printed.
+in_log() {
+  docker_log_whole "$PREFIX-$1-app" || { echo unread; return; }
+  grep "$2" -- "$3" <<< "$DOCKER_LOG" || :
+}
+# keep_log SITE: its log, for a look when a check failed.
+keep_log() { docker_log_whole "$PREFIX-$1-app" || :; printf '%s\n' "$DOCKER_LOG" > "$WORK/log-$1"; }
+zone_lines() { in_log "$1" -c 'time zone'; }
 site() {
   local s="$PREFIX-$1" image="$APP_IMAGE" options=() url=http://localhost
   case "$1" in
@@ -286,17 +294,17 @@ site() {
     india)
       is "$1: Location settings shows Asia/Kolkata" Asia/Kolkata "$(zone_page "$1" "$url")"
       is "$1: 5 PM is 5 PM in India (11:30 UTC)" 11:30 "$(five_pm "$1")"
-      is "$1: the log names it, with no warning" "1 1" "$(docker logs "$s-app" 2>&1 | grep -cxF "Moodle's time zone is Asia/Kolkata") $(zone_lines "$1")" ;;
+      is "$1: the log names it, with no warning" "1 1" "$(in_log "$1" -cxF "Moodle's time zone is Asia/Kolkata") $(zone_lines "$1")" ;;
     london)
       is "$1: Location settings shows Europe/London" Europe/London "$(zone_page "$1" "$url")"
       is "$1: 5 PM in July is 5 PM in London (16:00 UTC)" 16:00 "$(five_pm "$1")"
-      is "$1: the log names it, with no warning" "1 1" "$(docker logs "$s-app" 2>&1 | grep -cxF "Moodle's time zone is Europe/London") $(zone_lines "$1")" ;;
+      is "$1: the log names it, with no warning" "1 1" "$(in_log "$1" -cxF "Moodle's time zone is Europe/London") $(zone_lines "$1")" ;;
     wrong)
       is "$1: Location settings shows UTC" UTC "$(zone_page "$1" "$url")"
-      is "$1: one line in the log says the name wasn't taken" 1 "$(docker logs "$s-app" 2>&1 | grep -cF 'MOODLE_TIMEZONE "Londn" isn'"'"'t a time zone that Moodle lists, so a new site gets UTC')" ;;
+      is "$1: one line in the log says the name wasn't taken" 1 "$(in_log "$1" -cF 'MOODLE_TIMEZONE "Londn" isn'"'"'t a time zone that Moodle lists, so a new site gets UTC')" ;;
     none)
       is "$1: Location settings shows UTC" UTC "$(zone_page "$1" "$url")"
-      is "$1: no warning in the log" 0 "$(docker logs "$s-app" 2>&1 | grep -c 'MOODLE_TIMEZONE')" ;;
+      is "$1: no warning in the log" 0 "$(in_log "$1" -c 'MOODLE_TIMEZONE')" ;;
     old)
       is "$1: the older image takes no notice of the variable, and Moodle's own is Europe/London" Europe/London "$(zone_page "$1" "$url")"
       docker exec -u www-data "$s-app" php /var/www/html/admin/cli/cfg.php --name=timezone --set=Asia/Riyadh
@@ -310,16 +318,20 @@ site() {
       is "$1: starts again" "done" "$(started "$1" 2)"
       is "$1: Europe/London stays too, as on a site whose admin never chose" "Europe/London 0" "$(zone_page "$1" "$url") $(zone_lines "$1")" ;;
   esac
-  docker logs "$s-app" > "$WORK/log-$1" 2>&1
+  keep_log "$1"
 }
 
+# run_case NAME COMMAND...: a case, and its last line, which only a case that got to its end has.
+run_case() { local case_began=$SECONDS; "${@:2}"; echo "  ($1 took $((SECONDS - case_began)) s)"; }
 for c in "${CASES[@]}"; do
-  if [ "$c" = sites ]; then for s in "${SITES[@]}"; do site "$s" > "$WORK/out-sites-$s" 2>&1 & done
-  else "$c" > "$WORK/out-$c" 2>&1 & fi
+  if [ "$c" = sites ]; then for s in "${SITES[@]}"; do run_case "sites-$s" site "$s" > "$WORK/out-sites-$s" 2>&1 & done
+  else run_case "$c" "$c" > "$WORK/out-$c" 2>&1 & fi
 done
 wait
 FAILED=0
 for f in "$WORK"/out-*; do
+  # A case that dies (an unset variable) says no FAIL, and the checks it didn't get to are missing.
+  tail -n 1 "$f" | grep -qF "  (${f##*/out-} took " || echo "  FAIL ${f##*/out-} died before its end" >> "$f"
   echo "${f##*/out-}"; cat "$f"
   if grep -q 'FAIL' "$f" || ! grep -q 'PASS' "$f"; then
     FAILED=1

@@ -509,6 +509,12 @@ if [ -z "$writes" ]; then pass "no >, tee or touch writes anything in clouve/ins
   fail "no >, tee or touch writes anything in clouve/installed/"; printf '%s\n' "$writes" | sed 's/^/       line /'; fi
 check "the release timestamp is written with safe_write" \
   grep -qE '^[[:space:]]*safe_write "\$INSTALLED_VERSIONS_PATH/\$MOODLE_RELEASE" "\$TIMESTAMP"$' "$ENTRYPOINT"
+# Up to the line that takes the passwords out of the environment, a program would be started with them (D506-125).
+before_unset="$(printf '%s\n' "$code" | sed -n '1,/^unset MOODLE_PASSWORD /p')"
+check "the start takes the passwords out of the environment" grep -q '^unset MOODLE_PASSWORD ' <<< "$before_unset"
+starts="$(grep -n -E '\$\([^(]|`|<\(|\|' <<< "$before_unset" | grep -v -F '||' || true)"
+if [ -z "$starts" ]; then pass "no program is started for a value before that"; else
+  fail "no program is started for a value before that"; printf '%s\n' "$starts" | sed 's/^/       line /'; fi
 check "the Gibbon integration's marker is written with safe_write" \
   grep -qE '^[[:space:]]*safe_write "\$INSTALLED_VERSIONS_PATH/\.gibbon-integration-setup" "\$TIMESTAMP"$' "$ENTRYPOINT"
 folders_line="$(grep -n -m 1 -E '^stamp_folders "\$MOODLE_INSTALL_PATH"$' "$ENTRYPOINT" | cut -d: -f1)"

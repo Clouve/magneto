@@ -270,6 +270,38 @@ sc_db_cnf_www() {
 }
 sc_db_cnf_www_drop() { rm -rf -- "$SC_RUN_WWW"; }
 
+# What holds the owner's and the database's password in clear text while SuiteCRM's installer runs: the settings file it
+# writes and reads, public/legacy/config_si.php, and PHP's session. Both are in SC_RUN_INSTALL, a folder of www-data's (mode
+# 700) that goes with the container, so neither is ever on the volume, whatever cuts the install off (release 5.0.6, D506-47).
+# The installer writes config_si.php through the link that sc_install_secrets_ready leaves in its place: Symfony's dumpFile
+# follows one, its temporary file included. But SuiteCRM gives dumpFile the name alone, and for a link it wants a whole path
+# (it fails with 'The base path "." is not an absolute path'). So while the installer runs, SuiteCRM's file that writes it
+# names the whole path. The image's build checks that the line is there to change (Dockerfile). sc_install_secrets_drop
+# removes the folder and the link, and puts the package's own file back.
+# sc_install_secrets_sweep is for a start: an image from before 5.0.6 leaves the file on the volume when its install is cut
+# off. It goes wherever one is left. A link of that name goes too and is never followed, and a container that is started
+# again still has its /run.
+SC_RUN_INSTALL=/run/clouve-install
+SC_INSTALL_HANDLER=core/backend/Install/LegacyHandler/InstallHandler.php
+sc_install_secrets_ready() {
+    sc_install_secrets_drop
+    install -d -m 700 -o www-data -g www-data "$SC_RUN_INSTALL" &&
+        sc_as_www ln -sT -- "$SC_RUN_INSTALL/config_si.php" "$SC_ROOT/public/legacy/config_si.php" &&
+        sc_as_www sed -i "s|dumpFile('config_si\.php',|dumpFile(\$this->legacyDir . '/config_si.php',|" "$SC_ROOT/$SC_INSTALL_HANDLER" &&
+        sc_as_www grep -qF "dumpFile(\$this->legacyDir . '/config_si.php'," "$SC_ROOT/$SC_INSTALL_HANDLER"
+}
+sc_install_secrets_drop() {
+    rm -rf -- "$SC_RUN_INSTALL"
+    sc_as_www rm -f -- "$SC_ROOT/public/legacy/config_si.php"
+    [ ! -f "$SC_ROOT/$SC_INSTALL_HANDLER" ] ||
+        sc_as_www cp -a --no-preserve=ownership -- "$SC_PACKAGE/$SC_INSTALL_HANDLER" "$SC_ROOT/$SC_INSTALL_HANDLER"
+}
+sc_install_secrets_sweep() {
+    rm -rf -- "$SC_RUN_INSTALL"
+    sc_as_www find "$SC_ROOT" -maxdepth 3 \( -path "$SC_ROOT/vendor" -o -path "$SC_ROOT/tmp" -o -path "$SC_ROOT/cache" \
+        -o -path "$SC_ROOT/lost+found" \) -prune -o -name config_si.php ! -type d -exec rm -f -- {} + 2> /dev/null
+}
+
 # sc_sql QUERY: runs a query as the app's database user, with no database selected, and prints the rows
 # tab-separated without a header.
 sc_sql() { mysql --defaults-extra-file="$SC_DB_CNF" --connect-timeout=10 -N -B -e "$1"; }
@@ -738,12 +770,14 @@ sc_stop_since_here() {
 }
 
 # _gate_limit_over: the set-up ran past its limit (install-gate.sh's watchdog, in install.sh). Ends what install.sh
-# started, logs the stop, leaves the note, and ends install.sh. The record keeps installing.
+# started, removes what held the passwords, which install.sh no longer gets to, logs the stop, leaves the note, and ends
+# install.sh. The record keeps installing.
 _gate_limit_over() {
     local pid
     trap '' USR1
     _gate_limit_unwatch "${GATE_LIMIT_PID:-}"
     for pid in $(_gate_below "$$"); do kill -KILL "$pid" 2> /dev/null; done
+    sc_install_secrets_drop
     printf '\n'
     _gate_limit_stop "${GATE_LIMIT:-0}"
     rm -f -- "$GATE_LIMIT_DIR/limit" "$GATE_LIMIT_MARK"
@@ -801,15 +835,16 @@ sc_people_count() {
 
 # --- the stand-in for the health check ----------------------------------------------------------------------------
 
-# The platform's probe asks GET / on port 80 and restarts a container that doesn't answer for about 105 seconds.
-# A database that starts slowly, an install or an upgrade on a network disk can take longer. From before the
-# wait for the database until Apache starts, PHP's built-in server answers on port 80 with one router file
-# from the image (standin-router.php): 200 for GET / and HEAD /, 503 for everything else, each with the header
-# X-Clouve-Standin: suitecrm. It is not Apache, because stopping a temporary Apache signals every process in
-# the container, sshd included. It runs as nobody, with only the right to bind a low port, and with an empty
-# environment: it answers the network and needs none of the passwords. Where the container can't grant the
-# right, it runs as nobody without it, which works where unprivileged ports start at or below 80 (Docker's
-# default). Where neither works, there is no stand-in, and the log says so. It never runs as root.
+# The platform's probe asks GET / on port 80 and restarts a container that doesn't answer within about 5
+# minutes of its start (105 seconds in a version published before 5.0.6). A database that starts slowly, an
+# install or an upgrade on a network disk can take longer. From before the wait for the database until Apache
+# starts, PHP's built-in server answers on port 80 with one router file from the image (standin-router.php):
+# 200 for GET / and HEAD /, 503 for everything else, each with the header X-Clouve-Standin: suitecrm. It is
+# not Apache, because stopping a temporary Apache signals every process in the container, sshd included. It
+# runs as nobody, with only the right to bind a low port, and with an empty environment: it answers the
+# network and needs none of the passwords. Where the container can't grant the right, it runs as nobody
+# without it, which works where unprivileged ports start at or below 80 (Docker's default). Where neither
+# works, there is no stand-in, and the log says so. It never runs as root.
 #
 # sc_standin_start: starts it unless it runs already. sc_standin_stop: stops it by PID and waits until port 80
 # is free, so that Apache can bind it. Both are called by entrypoint.sh, which is the stand-in's parent.

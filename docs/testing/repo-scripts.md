@@ -10,6 +10,7 @@ are in `CLAUDE.md`, "Pushing images", and in `build.sh`'s header.
 bash tests/build-prune.test.sh          # --prune; -h or --help alone prints the usage; an unknown argument exits 2
 bash tests/build-pull.test.sh           # every build pulls its base (--pull); a --tag push names that one tag, no :latest
 bash tests/build-push-tag.test.sh       # the dated-tag and new-tag rules, the rig's exemption, the io.clouve.signal label
+bash tests/ready-db-record.test.sh      # each ready-made database fits its app; a UAT or prod push is refused when one doesn't. No Docker
 bash tests/build-closed-files.test.sh   # an image/ folder with a file others can't read is refused before any docker call
 bash tests/logout.test.sh               # which registry logout.sh clears, and the arguments it refuses
 
@@ -51,9 +52,10 @@ bash tests/early-grep.test.sh
   never the first one listed (AI Studio's first is SSH's).
 - An app whose `docker-compose.yml` takes no `${TEST_DOMAIN}` (AI Studio, the bundles) has no URL to change: `test.sh`
   tests only that it starts and answers, and says so.
-- The first start installs the app and may take `FIRST_START_WAIT` (600 s, more than the longest start a manifest allows,
-  Moodle's 510 s). When it never answers, the test fails there, so no install is stopped part way for a URL change. A
-  start or a stop that Compose can't make ends the test too, with Compose's own message.
+- The first start installs the app and may take `FIRST_START_WAIT` (660 s, more than the longest start the platform
+  allows, about 603 s for Moodle; 510 s in a version published before 5.0.6). When it never answers, the test fails there,
+  so no install is stopped part way for a URL change. A start or a stop that Compose can't make ends the test too, with
+  Compose's own message.
 - A stand-in's answer (the header `X-Clouve-Standin`) doesn't count as the app.
 - An unknown option, more than four arguments, a domain that isn't a host name, or a port outside 1 to 65535 is refused
   with status 2 before Compose runs.

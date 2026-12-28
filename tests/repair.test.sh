@@ -413,5 +413,8 @@ case_owncloud() {
   assert_eq "run as www-data: refused, nothing written" "1 1 " "$(line not-root)"
 }
 
-for c in "${CASES[@]}"; do "case_$c"; done
+for c in "${CASES[@]}"; do
+  declare -F "case_$c" > /dev/null || fail "$c: this test has no case_$c"
+  "case_$c"
+done
 if [ "$FAILED" = 0 ]; then echo "All repair checks passed"; else echo "Some repair checks FAILED"; exit 1; fi

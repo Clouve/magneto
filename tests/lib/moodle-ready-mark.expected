@@ -1,0 +1,49 @@
+whole: 0 11 43 utf8mb4_0900_ai_ci
+| SET NAMES utf8mb4;
+| SET SESSION wait_timeout = 60;
+| SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES';
+| SET SESSION foreign_key_checks = 0;
+| SET SESSION unique_checks = 0;
+| SET @clouve_now = UNIX_TIMESTAMP();
+| INSERT INTO `mdl_adminpresets` (`id`, `site`) VALUES (1,'MARK'),(2,'MARK');
+| INSERT INTO `mdl_config` (`id`, `name`, `value`) VALUES (1,'siteidentifier',''),(2,'rolesactive','0'),(3,'allversionshash','hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh'),(4,'supportemail','MARK'),(5,'auth_instructions',''),(6,'themerev',@clouve_now),(7,'plain','the same'),(10,'badges_defaultissuercontact','MARK'),(11,'badges_badgesalt','MARK'),(12,'calendar_exportsalt','MARK'),(13,'noreplyaddress','MARK'),(14,'timezone','Europe/London');
+| INSERT INTO `mdl_config_log` (`id`, `timemodified`, `plugin`, `name`, `value`) VALUES (1,@clouve_now,NULL,'badges_defaultissuercontact','MARK'),(2,@clouve_now,NULL,'badges_badgesalt','MARK'),(3,@clouve_now,NULL,'calendar_exportsalt','MARK'),(4,@clouve_now,NULL,'noreplyaddress','MARK'),(5,@clouve_now,NULL,'timezone','Europe/London'),(6,@clouve_now,'auth_shibboleth','auth_instructions','MARK'),(9,@clouve_now,NULL,'auth_instructions','');
+| INSERT INTO `mdl_config_plugins` (`id`, `plugin`, `name`, `value`) VALUES (1,'mod_lti','privatekey','MARK'),(2,'mod_lti','kid','MARK'),(3,'enrol_lti','lti_13_privatekey','MARK'),(4,'enrol_lti','lti_13_kid','MARK'),(5,'auth_shibboleth','auth_instructions','MARK'),(6,'tool_mobile','shownewsettings',@clouve_now+15552000);
+| INSERT INTO `mdl_course` (`id`, `fullname`, `shortname`, `timecreated`) VALUES (1,'MARK','MARK',@clouve_now);
+| INSERT INTO `mdl_logstore_standard_log` (`id`, `other`) VALUES (1,'a:4:{s:4:\"name\";s:27:\"badges_defaultissuercontact\";s:8:\"oldvalue\";N;s:5:\"value\";s:4:\"MARK\";s:6:\"plugin\";N;}'),(2,'a:4:{s:4:\"name\";s:16:\"badges_badgesalt\";s:8:\"oldvalue\";N;s:5:\"value\";s:4:\"MARK\";s:6:\"plugin\";N;}'),(3,'a:4:{s:4:\"name\";s:19:\"calendar_exportsalt\";s:8:\"oldvalue\";N;s:5:\"value\";s:4:\"MARK\";s:6:\"plugin\";N;}'),(4,'a:4:{s:4:\"name\";s:14:\"noreplyaddress\";s:8:\"oldvalue\";N;s:5:\"value\";s:4:\"MARK\";s:6:\"plugin\";N;}'),(5,'a:4:{s:4:\"name\";s:8:\"timezone\";s:8:\"oldvalue\";N;s:5:\"value\";s:13:\"Europe/London\";s:6:\"plugin\";N;}'),(6,'a:4:{s:4:\"name\";s:17:\"auth_instructions\";s:8:\"oldvalue\";N;s:5:\"value\";s:4:\"MARK\";s:6:\"plugin\";s:15:\"auth_shibboleth\";}'),(9,'a:4:{s:4:\"name\";s:5:\"plain\";s:8:\"oldvalue\";N;s:5:\"value\";s:2:\"é\";s:6:\"plugin\";N;}');
+| INSERT INTO `mdl_mnet_host` (`id`, `wwwroot`, `ip_address`) VALUES (1,'MARK','MARK'),(2,'','');
+| INSERT INTO `mdl_task_adhoc` (`id`, `identityhash`) VALUES (1,'MARK-1'),(2,'MARK-2');
+| INSERT INTO `mdl_task_scheduled` (`id`, `classname`, `minute`, `hour`, `nextruntime`) VALUES (1,'\\core\\task\\one','MARK','*',0),(2,'\\core\\task\\two','5','*',0);
+| INSERT INTO `mdl_user` (`id`, `username`, `password`, `email`, `timecreated`) VALUES (1,'guest','MARK','root@localhost',@clouve_now),(2,'MARK','MARK','MARK',1700000000);
+tables 11 lines that start with / or #: 0
+an unknown value: 1 differ: mdl_config, row 7 (7 'plain'): value
+a row more in one: 1 differ: mdl_config_plugins: 6 and 7 rows
+another definition: 1 differ: mdl_empty: its definition
+a cut key: 1 https://b.example.invalid: mdl_config_plugins mod_lti/privatekey isn't of the kind it should be
+a whole key of one line: 1 https://b.example.invalid: mdl_config_plugins mod_lti/privatekey isn't of the kind it should be
+a value that both lack: 1 https://a.example.invalid: not found: mdl_config_plugins enrol_lti/lti_13_kid
+another versions hash: 1 https://a.example.invalid: mdl_config allversionshash isn't of the kind it should be
+not finished: 1 https://a.example.invalid: mdl_config rolesactive isn't of the kind it should be
+no identifier: 1 https://a.example.invalid: mdl_config siteidentifier isn't of the kind it should be
+an identifier for another host: 1 https://a.example.invalid: mdl_config siteidentifier isn't of the kind it should be
+a salt from another time: 1 https://a.example.invalid: mdl_config badges_badgesalt isn't of the kind it should be
+a short calendar salt: 1 https://a.example.invalid: mdl_config calendar_exportsalt isn't of the kind it should be
+a no-reply address of another kind: 1 https://a.example.invalid: mdl_config noreplyaddress isn't of the kind it should be
+a text without the address: 1 https://a.example.invalid: mdl_config_log auth_shibboleth/auth_instructions isn't of the kind it should be
+another zone: 1 https://a.example.invalid: mdl_config timezone isn't of the kind it should be
+a drawn minute that isn't a number: 1 https://a.example.invalid: mdl_task_scheduled \core\task\one minute isn't of the kind it should be
+another kind of password hash: 1 https://a.example.invalid: mdl_user 1 password isn't of the kind it should be
+a hash that isn't one: 1 https://a.example.invalid: mdl_task_adhoc 1 identityhash isn't of the kind it should be
+a date in a longer value: 1 the file would have a date of the install, 1798401785, inside a longer value
+the address in another place: 1 the file would have the host of https://a.example.invalid
+one key in both: 1 the file would have "PRIVATE KEY"
+one password hash in both: 1 the file would have "$6$"
+one hash of another kind in both: 1 the file would have "$2y$"
+a third kind: 1 the file would have "$argon"
+a view: 1 https://a.example.invalid: line 124 is neither a table nor a row of the last one: CREATE VIEW v AS SELECT 1;
+a DEFINER: 1 https://a.example.invalid: line 124 is neither a table nor a row of the last one: /*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */
+a table that a redo wouldn't drop: 1 https://a.example.invalid: line 124 is neither a table nor a row of the last one: CREATE TABLE `other` (
+a table in another tablespace: 1 https://a.example.invalid: line 126: a table's end has something it shouldn't: ) /*!50100 TABLESPACE `t` */ ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+another collation: 1 https://a.example.invalid: the tables have more than one collation: utf8mb4_0900_ai_ci, utf8mb4_bin
+a dump cut short: 1 https://a.example.invalid: the dump isn't whole
+a second row of a value: 1 https://a.example.invalid: mdl_config_plugins mod_lti/kid is there twice

@@ -7,7 +7,7 @@
 # start took for installed: it never became ready (status.php says not installed), or it served Nextcloud's web
 # installer inside the namespace. This image stops on such a site (no record, and config.php without
 # 'installed' => true), with a STOPPED line that names these steps. The install gate does the install again by itself
-# only when its record says a first install began and didn't end (.clouve-state/installing without installed). This
+# only when its record says a first install began and didn't end (_oc_upgrade/installing without installed). This
 # script lets support say so for such a site, and only after it has checked, with positive evidence, that nobody has
 # used it: the redo removes every oc_ table and everything on the volume, every user's files included. A working
 # Nextcloud whose config.php lost its installed line looks the same from outside (RD-KIT6 M2), and these checks refuse
@@ -23,8 +23,8 @@
 #   3. oc_authtoken has no row: the install signs nobody in, and every sign-in, app password and client makes one
 #   4. data/ holds no user's file but the copy of Nextcloud's own skeleton files that a new account gets, and no other
 #      user folder
-# With --apply and every check OK, it writes .clouve-state/installing (root's, through install-gate.sh's writer, which
-# never follows a link) and removes .clouve-state/installed. The next start then logs the redo's line (WORDS 36),
+# With --apply and every check OK, it writes _oc_upgrade/installing (root's, through install-gate.sh's writer, which
+# never follows a link) and removes _oc_upgrade/installed. The next start then logs the redo's line (WORDS 36),
 # removes the cut install's tables and files, installs Nextcloud and serves it. A check that fails changes nothing, and
 # the site needs the repair or the restore from a backup instead. Status 0 when every check passed (and, with --apply,
 # the record was written), 1 otherwise. It runs no PHP of the site's, reads the site's files as www-data, and prints no

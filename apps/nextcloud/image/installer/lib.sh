@@ -380,6 +380,80 @@ nc_first_lines() {
     fi
 }
 
+# nc_is_app_id TEXT: succeeds when TEXT can be the id of an app that is on: small letters, digits, _ and -, a letter
+# first, a letter or a digit last, 32 characters at most. Nextcloud's AppManager::cleanAppId and its database allow no
+# other.
+nc_is_app_id() {
+    local LC_ALL=C
+    [[ ${1-} =~ ^[a-z]([a-z0-9_-]{0,30}[a-z0-9])?$ ]]
+}
+
+# nc_app_in_error TEXT: TEXT is what an occ that failed printed. When its error names a file under custom_apps/<app>/, this
+# prints <app>, and otherwise nothing, with status 1. occ loads every app that is on before it runs a command, so an app
+# with files missing, or with code that PHP refuses, ends every occ command (D506-89). The error is an exception that
+# nothing caught or a fatal error of PHP, up to its stack trace: an app that is only in the trace may have asked a
+# database that went away. The last such path counts, because PHP ends the error with the file whose code ran. An error
+# without such a path can still name a class OCA\<namespace>\... that isn't there or that Nextcloud could not make, as
+# after a cut-off copy of Team folders: then nc_app_of_namespace finds the app, unless the classes have two namespaces.
+# TEXT can hold any text of an app's, so nothing but an app id comes out.
+nc_app_in_error() {
+    local LC_ALL=C line rest app='' space='' error=no re='^.*/var/www/html/custom_apps/([^/]+)/'
+    local lost='(Could not resolve |(Class|Interface|Trait) ")OCA\\([^\"! ]+)\\[^"! ]*(!|" (does not exist|not found))(.*)$'
+    while IFS= read -r line; do
+        case $line in
+            'An unhandled exception has been thrown:'* | *'Fatal error: '* | *'Parse error: '*) error=yes ;;
+            'Stack trace:'*) [ "$error" = no ] || break ;;
+        esac
+        [ "$error" = yes ] || continue
+        if [[ $line =~ $re ]]; then app=${BASH_REMATCH[1]}; fi
+        rest=${line:0:8192}
+        while [[ $rest =~ $lost ]]; do
+            rest=${BASH_REMATCH[6]}
+            case $space in
+                '' | "${BASH_REMATCH[3]}") space=${BASH_REMATCH[3]} ;;
+                *) space='two namespaces' ;;
+            esac
+        done
+    done <<<"${1-}"
+    if [ -z "$app" ]; then
+        nc_app_of_namespace "$space"
+    else
+        nc_is_app_id "$app" && printf '%s\n' "$app"
+    fi
+}
+
+# nc_app_of_namespace NAME: prints the id of the one app in custom_apps/ whose classes are OCA\NAME\..., and otherwise
+# nothing, with status 1: also when two have that namespace. An app's namespace is the one in its appinfo/info.xml and,
+# without one there, its folder's name with a capital first letter, as in Nextcloud (AppManager::getAppNamespace). When
+# info.xml is missing, empty or cut off, as after a full disk, the folder's name without - and _ is compared, in small
+# letters. A folder whose name begins with a dot is no app: the AI Assistant moves a broken one there. www-data runs
+# this, and info.xml is only read, as text.
+nc_app_of_namespace() {
+    local LC_ALL=C want=${1-} dir id file text own bare app='' tag='<namespace>([^<]*)</namespace>'
+    [[ $want =~ ^[A-Za-z][A-Za-z0-9_]{0,63}$ ]] || return 1
+    bare=${want//_/}
+    for dir in /var/www/html/custom_apps/*/; do
+        id=${dir%/}
+        id=${id##*/}
+        nc_is_app_id "$id" || continue
+        file=${dir}appinfo/info.xml
+        text=''
+        if [ -f "$file" ]; then text=$(head -c 262144 -- "$file" 2>/dev/null | tr -d '\0[:space:]') || text=''; fi
+        if [[ $text =~ $tag ]]; then
+            own=${BASH_REMATCH[1]}
+        elif [[ $text == *'</info>'* ]]; then
+            own=${id^}
+        else
+            own=${id//[-_]/}
+            if [ "$own" = "${bare,,}" ]; then own=$want; else own=''; fi
+        fi
+        [ "$own" = "$want" ] || continue
+        [ -z "$app" ] || return 1
+        app=$id
+    done
+    [ -n "$app" ] && printf '%s\n' "$app"
+}
+
 # nc_occ ARGS...: runs occ with ARGS. The command is $OCC, or "php
 # /var/www/html/occ" when that is empty or unset, split at white space. What occ
 # prints and its exit status come back as they are. Two callers set OCC: the
@@ -473,17 +547,22 @@ _nc_status_maintenance() {
 # The value is the last line of stdout, since PHP notices can come before it.
 # stderr is dropped: in maintenance mode occ writes a notice there at every call.
 nc_clouve_marker() {
-    local out line value='' rc=0
-    out=$(nc_occ config:app:get clouve "${1-}" --default-value= --no-warnings 2>/dev/null) || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        return 2
-    fi
-    while IFS= read -r line; do
-        value=$line
-    done <<<"$out"
+    local value
+    value=$(_nc_app_config clouve "${1-}" '') || return 2
     if [ -z "$value" ]; then
         return 1
     fi
+    printf '%s\n' "$value"
+}
+
+# _nc_app_config APP KEY DEFAULT: an app config value, or DEFAULT when it is not set. Status 2 when occ failed, so a read
+# that failed never passes for DEFAULT (nc_clouve_marker says why it reads this way).
+_nc_app_config() {
+    local out line value=''
+    out=$(nc_occ config:app:get "$1" "$2" --default-value="$3" --no-warnings 2>/dev/null) || return 2
+    while IFS= read -r line; do
+        value=$line
+    done <<<"$out"
     printf '%s\n' "$value"
 }
 
@@ -607,17 +686,18 @@ nc_post_upgrade_steps() {
     return 0
 }
 
-# _nc_app_occ SECONDS COMMAND APP: occ COMMAND APP (app:install or app:enable) within SECONDS, and killed 10 s later if
-# it is still running. Run from occ, Nextcloud gives an app's release download no time limit (lib/private/Installer.php
+# _nc_app_occ SECONDS COMMAND APP [OPTION]: occ COMMAND APP (app:install or app:enable) within SECONDS, and killed 10 s
+# later if it is still running. Run from occ, Nextcloud gives an app's release download no time limit (lib/private/Installer.php
 # passes timeout 0 on the command line), so a download host that stalls would hold the start, the init lock and the
-# ingress's 502 window open for good. occ downloads to a temporary file and checks the signature before it moves the app
-# into place, so stopping it during the download leaves no half-copied app behind. nc_occ splits $OCC at white space,
-# so timeout in front of it runs occ itself. Like nc_try_occ, it passes occ's output through, warns when occ fails, and
-# returns 0. timeout exits 124 when its SIGTERM ended occ and 137 when its SIGKILL did. An occ killed for another reason,
-# such as the memory limit, can also give 137, so the time taken tells them apart.
+# set-up page for good. occ downloads to a temporary file, checks the signature and then copies the app into
+# custom_apps/ file by file, so one that is stopped during that copy leaves a part of the app there
+# (_nc_drop_half_app). nc_occ splits $OCC at white space, so timeout in front of it runs occ itself. Like nc_try_occ, it
+# passes occ's output through and warns when occ fails. The status is occ's or timeout's. timeout exits 124 when its
+# SIGTERM ended occ and 137 when its SIGKILL did. An occ killed for another reason, such as the memory limit, can also
+# give 137, so the time taken tells them apart.
 _nc_app_occ() {
     local limit=$1 rc=0 start=$SECONDS
-    OCC="timeout -k 10 $limit ${OCC:-php /var/www/html/occ}" nc_occ "$2" "$3" || rc=$?
+    OCC="timeout -k 10 $limit ${OCC:-php /var/www/html/occ}" nc_occ "$2" "$3" ${4:+"$4"} || rc=$?
     if [ "$rc" -eq 0 ]; then
         return 0
     fi
@@ -626,7 +706,48 @@ _nc_app_occ() {
     else
         nc_warn "occ $2 $3 failed (exit status $rc)"
     fi
-    return 0
+    return "$rc"
+}
+
+# _nc_first_apps WHAT APP: first-apps.php (what it answers is at its top), within a minute.
+_nc_first_apps() {
+    timeout -k 10 60 php -d display_errors=stderr /clouve/nextcloud/installer/first-apps.php "$1" "$2"
+}
+
+# _nc_drop_half_app APP [WHY]: takes away what an app:install that didn't end left of APP (D506-37): the part in
+# custom_apps/, and Calendar's tables that would stop every later install. Half an app would pass for a whole one:
+# app:install says "already installed" for any folder with the app's name, and app:enable switches it on.
+# nc_first_install_steps makes the note (nc_marker_path installing APP) before app:install and removes it once the copy
+# has passed its check, so without the note there is nothing to do, and an app that somebody else put there is never
+# touched. An app that Nextcloud has switched on stays too: the steps switch it on after they have removed the note, or
+# somebody did it since. The name is the caller's, never read from the note, and rm removes a link, not what it points to.
+# WHY goes in the log's line. Fails when it can't read whether the app is on, or can't remove everything. Then the note
+# stays, and the caller leaves the app as it is.
+_nc_drop_half_app() {
+    local note on tables rc=0 dir=/var/www/html/custom_apps/$1 why=${2:-"occ app:install $1 did not end"}
+    note=$(nc_marker_path installing "$1")
+    [ -e "$note" ] || return 0
+    if ! on=$(_nc_app_config "$1" enabled no); then
+        nc_warn "could not read whether $1 is on, so what occ app:install $1 left stays as it is."
+        return 1
+    fi
+    if [ "$on" = no ]; then
+        if [ -e "$dir" ] || [ -L "$dir" ]; then
+            if ! rm -rf -- "$dir"; then
+                nc_warn "the part of $1 in custom_apps could not be removed, so $1 stays off. The AI Assistant can remove it and add $1 again."
+                return 1
+            fi
+            nc_log "$why, so the part of $1 in custom_apps is removed."
+        fi
+        tables=$(_nc_first_apps tables "$1") || rc=$?
+        if [ "$rc" -eq 0 ] && [ -n "$tables" ]; then
+            nc_log "the empty tables that occ app:install $1 left in the database are removed: $tables"
+        elif [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+            nc_warn "the empty tables that occ app:install $1 may have left in the database could not be removed, so $1 stays off. The AI Assistant can remove them and add $1 again."
+            return 1
+        fi
+    fi
+    rm -f -- "$note"
 }
 
 # nc_first_install_steps: the settings a fresh install needs once nextcloud-config.sh has run, then the markers that say
@@ -642,10 +763,18 @@ _nc_app_occ() {
 #   3. Trash kept at most 30 days and file versions at most 365.
 #   4. AppAPI off (Clouve can't run external apps), no new local external storage, shares of disabled users hidden,
 #      the update checker off (the version comes from the image) and serverid 1.
-#   5. Calendar, Contacts and Team folders from the app store, each within NC_APP_INSTALL_TIMEOUT seconds (300 when it
-#      is not a positive whole number; it is for tests/nextcloud-image.test.sh, and nothing sets it in a deployment).
-#      app:install says "already installed" for an app that an earlier install left in custom_apps/, and leaves it
-#      disabled, so app:enable follows. It runs only for an app that app:getpath finds (the same lookup as
+#   5. Calendar, Contacts and Team folders from the app store, the three downloads together within
+#      NC_APP_INSTALL_TIMEOUT seconds (300 when it is not a positive whole number; it is for
+#      tests/nextcloud-image.test.sh, and nothing sets it in a deployment). Together, because the platform waits 10
+#      minutes for a launch, and two downloads that stalled for 300 s each would end it as failed (D506-12). An app that
+#      no time is left for is skipped with a warning.
+#      An app whose app:install didn't end is never switched on (D506-37): what is there of it goes, in this start after
+#      the limit, or in the next one after a container that ended during the install (_nc_drop_half_app). The next start
+#      then installs it again. In the same start it isn't tried again. Nor is a copy with files missing, as a full disk
+#      leaves it though app:install ends well: so app:install leaves each app off (--keep-disabled), and app:enable
+#      follows once the copy has passed its check (first-apps.php whole).
+#      app:install says "already installed" for an app that is in custom_apps/ otherwise, and leaves it
+#      disabled, so app:enable follows there too. It runs only for an app that app:getpath finds (the same lookup as
 #      app:install's "already installed" check). For any other app it would download the app again: a second warning
 #      for the same app, and after a failed release download a second try of it. Nextcloud keeps a failed fetch of
 #      the store's app list for 5 minutes, but no record of a failed release download.
@@ -660,7 +789,7 @@ _nc_app_occ() {
 # Each step goes through nc_try_occ or _nc_app_occ (the repair through _nc_repair_step), so a failure is a warning and
 # the next step runs. The status is always 0. No step puts a password on a command line.
 nc_first_install_steps() {
-    local app app_timeout=${NC_APP_INSTALL_TIMEOUT:-300} rc=0 now json version='' before=unknown repaired=yes
+    local app app_timeout=${NC_APP_INSTALL_TIMEOUT:-300} end left note why rc=0 now json version='' before=unknown repaired=yes
     case $app_timeout in
         '' | *[!0-9]* | 0*) app_timeout=300 ;;
     esac
@@ -689,10 +818,32 @@ nc_first_install_steps() {
     nc_try_occ config:system:set updatechecker --type=boolean --value=false
     nc_try_occ config:system:set serverid --type=integer --value=1
 
+    end=$((SECONDS + app_timeout))
     for app in calendar contacts groupfolders; do
-        _nc_app_occ "$app_timeout" app:install "$app"
+        left=$((end - SECONDS))
+        note=$(nc_marker_path installing "$app")
+        _nc_drop_half_app "$app" || continue
+        if [ "$left" -gt 0 ]; then
+            # no note for an app that is there already: its folder isn't this start's to remove
+            if [ ! -e "/var/www/html/custom_apps/$app" ] && ! { : >"$note"; } 2>/dev/null; then
+                nc_warn "could not write $note, so occ app:install $app did not run. The start goes on without $app, and the AI Assistant can add it later."
+                continue
+            fi
+            why=''
+            if _nc_app_occ "$left" app:install "$app" --keep-disabled; then
+                if _nc_first_apps whole "$app"; then
+                    rm -f -- "$note"
+                else
+                    why="the copy of $app did not pass its check"
+                    nc_warn "occ app:install $app ended well, but its copy in custom_apps did not pass the check, as after a full disk. The start goes on without $app, and the AI Assistant can add it later."
+                fi
+            fi
+            _nc_drop_half_app "$app" "$why" || continue
+        fi
         if nc_occ app:getpath "$app" >/dev/null 2>&1; then
-            _nc_app_occ "$app_timeout" app:enable "$app"
+            _nc_app_occ "$app_timeout" app:enable "$app" || :
+        elif [ "$left" -le 0 ]; then
+            nc_warn "the $app_timeout s for the app downloads are used up, so occ app:install $app did not run. The start goes on without $app, and the AI Assistant can add it later."
         fi
     done
 
@@ -711,7 +862,7 @@ nc_first_install_steps() {
     return 0
 }
 
-# nc_marker_path NAME: where a marker file is. The paths are written here and nowhere else.
+# nc_marker_path NAME [APP]: where a marker file is. The paths are written here and nowhere else.
 #   restore       data/clouve-backups/RESTORE-IN-PROGRESS in Nextcloud's data folder. The AI Assistant's restore.sh writes
 #                 it, with the backup's name, before it changes anything, and removes it once it has finished. So it is
 #                 only there when a restore was cut off or failed half way, and then the start must not open Nextcloud
@@ -726,11 +877,26 @@ nc_first_install_steps() {
 #   restore-note  /run/clouve/restore-cut-off. The root entrypoint writes it at every start when the restore marker is
 #                 there and removes it when it is not. The skill's scripts keep clouve-backups root's alone (mode 700),
 #                 so www-data, which runs the hooks, can't see the restore marker itself.
+#   page-wanted   /run/clouve/tmp/page-wanted, www-data's: the before-starting hook asks the root entrypoint for the
+#                 set-up page, before it takes the init lock for work that takes a while (nc_ask_for_page).
+#   page-answer   /run/clouve/page-answer, root's: the root entrypoint's answer, once the page is up.
+#   broken-app    /run/clouve/tmp/broken-app, www-data's: the before-starting hook ended because occ can't load an app
+#                 that is on, and this is the app's id. The root entrypoint then stops the start (stop_at_broken_app).
+#   plain-start   /run/clouve/plain-start, root's: this start has no set-up page and Apache doesn't run yet, so
+#                 healthcheck.sh doesn't take a moment's hold of the init lock for a long job (nc_note_plain_start).
+#   installing    custom_apps/.clouve-installing-APP, www-data's: the first-install steps began app:install for APP, and
+#                 its copy hasn't passed the check (_nc_drop_half_app). It is next to the app's folder, so a restore, which empties
+#                 custom_apps/, takes both. Nextcloud looks for no app in a name that begins with a dot.
 nc_marker_path() {
     case ${1-} in
         restore) printf '%s\n' /var/www/html/data/clouve-backups/RESTORE-IN-PROGRESS ;;
         backup) printf '%s\n' /var/www/html/data/clouve-backups/BACKUP-IN-PROGRESS ;;
         restore-note) printf '%s\n' /run/clouve/restore-cut-off ;;
+        page-wanted) printf '%s\n' /run/clouve/tmp/page-wanted ;;
+        page-answer) printf '%s\n' /run/clouve/page-answer ;;
+        broken-app) printf '%s\n' /run/clouve/tmp/broken-app ;;
+        plain-start) printf '%s\n' /run/clouve/plain-start ;;
+        installing) printf '%s\n' "/var/www/html/custom_apps/.clouve-installing-${2:?}" ;;
     esac
 }
 
@@ -796,6 +962,41 @@ nc_hold_upgrade_for_restore() {
     nc_marker_trusted "$(nc_marker_path restore)" || return 1
     [ -f /var/www/html/version.php ] || return 1
     ! cmp -s -- /var/www/html/version.php /usr/src/nextcloud/version.php
+}
+
+# nc_note_plain_start on|off: for the root entrypoint, as root: makes or removes the note plain-start. Every start does one
+# or the other in its first step, since Docker keeps /run when it restarts a container and a start that died leaves its
+# note there. The status is always 0: without the note the health check reads the lock as it does in any other start.
+nc_note_plain_start() {
+    local note
+    note=$(nc_marker_path plain-start)
+    if [ "${1-}" = on ]; then
+        { mkdir -p -- "${note%/*}" && (umask 022 && : >"$note"); } 2>/dev/null || :
+    else
+        rm -f -- "$note" || :
+    fi
+}
+
+# nc_ask_for_page: for the before-starting hook, as www-data, before it takes the init lock. The health check passes
+# while the lock is held, so the set-up page has to be on port 80 by then, or a launch or an upgrade ends on a closed
+# port (D506-12). Only root can start the page, so the hook asks for it and waits for the answer, 20 s at most: longer
+# than the stand-in's own start may take. It asks once, and only when the root entrypoint says it listens
+# (CLV_NC_PAGE=ask: the page isn't up yet). The status is always 0, and no answer is a warning: the hook's work matters
+# more than the page.
+nc_ask_for_page() {
+    local wanted answer i
+    [ "${CLV_NC_PAGE-}" = ask ] || return 0
+    CLV_NC_PAGE=''
+    wanted=$(nc_marker_path page-wanted)
+    answer=$(nc_marker_path page-answer)
+    if (: >"$wanted") 2>/dev/null; then
+        for ((i = 0; i < 100; i++)); do
+            [ ! -e "$answer" ] || return 0
+            sleep 0.2
+        done
+    fi
+    nc_warn 'the set-up page was asked for and did not come, so nothing may answer on port 80 until Nextcloud starts'
+    return 0
 }
 
 # nc_claim_new_volume [DIR]: for the root entrypoint, as root, before anything else writes to the volume. When DIR (by

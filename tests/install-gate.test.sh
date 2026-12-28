@@ -8,7 +8,7 @@
 # (version, install-in-progress), and their stopped page is their own stand-in's.
 #
 # WordPress and Nextcloud: both images take installer/install-gate.sh (the Moodle, Gibbon, ownCloud and Odoo images' file, byte for byte) and
-# decide from root's record in /var/www/html/.clouve-state whether a start installs the app, redoes a first install
+# decide from root's record in /var/www/html (.clouve-state, Nextcloud's _oc_upgrade) whether a start installs the app, redoes a first install
 # that was cut off, starts the installed site, or stops (installer/install-record.sh has each app's own test, database
 # check and redo). Every case runs real containers on new cluster disks (lib/new-disk-volumes.sh), the app in its
 # database's network namespace (no network of its own, nothing reaches outside):
@@ -162,7 +162,7 @@ declare -A OWNER_VAR=([wordpress]=WORDPRESS_ADMIN_PASSWORD [nextcloud]=NEXTCLOUD
 # S, from the volume's top folder. SuiteCRM and LimeSurvey keep the record in the state folders they had before 5.0.3
 # (design-kit 14.2). LimeSurvey's names for installed and installing are version and install-in-progress; state() prints
 # the shared names.
-declare -A SDIR=([wordpress]=.clouve-state [nextcloud]=.clouve-state [suitecrm]=tmp/clouve-backup [limesurvey]=clouve)
+declare -A SDIR=([wordpress]=.clouve-state [nextcloud]=_oc_upgrade [suitecrm]=tmp/clouve-backup [limesurvey]=clouve)
 # The stand-in's port and its two headings: SuiteCRM's and LimeSurvey's stand-ins are their own (standin-router.php)
 declare -A PORT=([wordpress]=80 [nextcloud]=80 [suitecrm]=80 [limesurvey]=8080)
 declare -A H_SETUP=([wordpress]="WordPress is being set up" [nextcloud]="Nextcloud is being set up"
@@ -527,7 +527,7 @@ case_static() {
     awk '/\/entrypoint\.sh true \|\| rc=\$\?$/ { c = NR } /^    gate_set installed \|\| exit 1$/ && c { i = NR }
       /^exec \/entrypoint\.sh "\$@"$/ && i { ok = 1 } END { exit !ok }' "$ep"
   check "nextcloud: the build keeps S out of the upgrade's rsync (/upgrade.exclude)" \
-    grep -qF "echo '/.clouve-state/'; } >> /upgrade.exclude" "$REPO/apps/nextcloud/image/Dockerfile"
+    grep -qF "echo '/_oc_upgrade/'; } >> /upgrade.exclude" "$REPO/apps/nextcloud/image/Dockerfile"
   check "nextcloud: the probe passes on the gate's note and during a set-up" \
     awk '/^if state_file needs-attention; then$/ { n = 1 } /^if state_file installing && ! state_file installed; then$/ && n { ok = 1 } END { exit !ok }' \
     "$REPO/apps/nextcloud/image/installer/healthcheck.sh"
@@ -1320,7 +1320,10 @@ unused, several users, PHP doesn't run: 3 the login WordPress made of WORDPRESS_
 case_logins() {
   [ "$1" = wordpress ] || return 0
   echo "logins: wordpress, the names the platform makes a login from"
-  if [ -n "${LOGINS_ONLY:-}" ]; then "$LOGINS_ONLY"; return; fi   # one part alone, such as login_answers
+  if [ -n "${LOGINS_ONLY:-}" ]; then   # one part alone, such as login_answers
+    declare -F "$LOGINS_ONLY" > /dev/null || fail "logins: this test has no part $LOGINS_ONLY"
+    "$LOGINS_ONLY"; return
+  fi
   login_answers
   login_sites accent "José_García" Jose_Garcia
   login_sites apostrophe "Sean_O'Brien" Sean_OBrien
@@ -1374,9 +1377,9 @@ case_upgrade() {
   if [ "$app" = nextcloud ]; then
     # shellcheck disable=SC2016  # the script is for the bash in the container
     out="$(docker run --rm --network none -u 0 --entrypoint bash "${IMG[$app]}" -c '
-      mkdir -p /tmp/v/.clouve-state /tmp/v/old-code && echo x > /tmp/v/.clouve-state/installed && chmod 700 /tmp/v/.clouve-state
+      mkdir -p /tmp/v/_oc_upgrade /tmp/v/old-code && echo x > /tmp/v/_oc_upgrade/installed && chmod 700 /tmp/v/_oc_upgrade
       rsync -rlDog --chown www-data:www-data --delete --exclude-from=/upgrade.exclude /usr/src/nextcloud/ /tmp/v/
-      echo "$(stat -c %U:%a /tmp/v/.clouve-state) $(cat /tmp/v/.clouve-state/installed) $([ -e /tmp/v/old-code ] && echo kept || echo removed)"' 2>&1)"
+      echo "$(stat -c %U:%a /tmp/v/_oc_upgrade) $(cat /tmp/v/_oc_upgrade/installed) $([ -e /tmp/v/old-code ] && echo kept || echo removed)"' 2>&1)"
     assert_eq "nextcloud: the official entrypoint's copy of new code (rsync --delete, as written) keeps S, and removes the rest" "root:700 x removed" "$out"
   fi
   docker rm -f "$s-app" "$s-db" > /dev/null 2>&1

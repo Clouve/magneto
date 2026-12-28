@@ -33,8 +33,8 @@ services:
       - nextcloud_data:/var/www/html
     networks:
       - nextcloud_network
-    # The platform runs this same script as its liveness and readiness probe
-    # (x-clouve-healthcheck in clv-docker-compose.yml). Here it gives Docker
+    # The platform runs this same script as its startup, readiness and liveness
+    # probe (x-clouve-healthcheck in clv-docker-compose.yml). Here it gives Docker
     # a health status to wait for.
     healthcheck:
       test: ["CMD", "/clouve/nextcloud/installer/healthcheck.sh"]

@@ -418,6 +418,8 @@ start_apache() {
     echo -e "${GREEN}[INFO]${NC} Starting Apache..."
     gate_limit_end
     standin_stop
+    # The last look for a stop request, after everything that can take a while. From here on the server takes its own signals.
+    stopped
     exec apache2-foreground
 }
 

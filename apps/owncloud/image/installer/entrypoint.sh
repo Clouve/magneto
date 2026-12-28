@@ -294,6 +294,7 @@ if [ "$*" != "owncloud server" ]; then
     if [ -f "$ORIGINAL_ENTRYPOINT" ]; then
         gate_limit_end
         standin_stop
+        stopped
         exec "$ORIGINAL_ENTRYPOINT" "$@"
     fi
     echo -e "${RED}[ERROR]${NC} Original ownCloud entrypoint not found at $ORIGINAL_ENTRYPOINT"
@@ -328,4 +329,6 @@ stopped
 gate_limit_end
 standin_stop
 pgrep -x apache2 > /dev/null || rm -f -- "${APACHE_PID_FILE:-${APACHE_RUN_DIR:-/var/run/apache2}/apache2.pid}"
+# The last look for a stop request, after everything that can take a while. From here on the server takes its own signals.
+stopped
 exec /clouve/app/installer/server.sh

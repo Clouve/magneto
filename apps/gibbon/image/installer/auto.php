@@ -148,9 +148,18 @@ $installer->useConfigConnection($config);
 echo "Create and check existance of the config file.\n";
 $installer->createConfigFile($context, $config);
 
-// Run database installation of the config
-echo "Run database installation of the config\n";
-$installer->install($context, $locale_code, $shouldInstallDemoData);
+if (getenv('CLOUVE_READY_DATABASE_LOADED') === 'yes') {
+    // install.sh has loaded the tables and rows that install() makes from gibbon.sql (installer/ready-db.sh; release
+    // 5.0.6), so what is left of install() is its two updates of the site's language. A failed one ends the install.
+    echo "The ready-made database is loaded: set the language\n";
+    foreach (["systemDefault='Y' WHERE code=:code", "systemDefault='N' WHERE NOT code=:code"] as $update) {
+        $installer->getPDO()->prepare("UPDATE gibboni18n SET $update")->execute(['code' => $locale_code]);
+    }
+} else {
+    // Run database installation of the config
+    echo "Run database installation of the config\n";
+    $installer->install($context, $locale_code, $shouldInstallDemoData);
+}
 
 // Connect database according to config file information.
 echo "Connect database according to config file information.\n";
@@ -183,9 +192,11 @@ foreach ($settings as $scope => $scopeSettings) {
 }
 
 // A setting that wasn't written ends the install here, before the record, so the next start installs again
-// (D503-938): a site recorded without its settings keeps Gibbon's, since nothing writes them later.
+// (D503-938): a site recorded without its settings keeps Gibbon's, since nothing writes them later. After a load of the
+// ready-made database the start goes on with Gibbon's own installer instead, and says so itself.
 if ($settingsFail) {
-    echo "Installer: settings failed, so the install ends here. The next start installs again.\n";
+    echo "Installer: settings failed, so the install ends here."
+        . (getenv('CLOUVE_READY_DATABASE_LOADED') === 'yes' ? "" : " The next start installs again.") . "\n";
     exit(1);
 } else {
     echo "Installer Finished!!!\n";

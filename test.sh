@@ -52,9 +52,10 @@ DEFAULT_DOMAIN_2="t2.test.clv"
 DEFAULT_PORT="8080"
 # The first start installs the app and must finish before the URL changes: stopped part way, an install leaves a site
 # whose next start has nothing to compare (Moodle then says "No previous URL found in database"). So that start may
-# take as long as the longest start any app's manifest allows (x-clouve-healthcheck: initialDelay + failureThreshold x
-# interval, 510 s for Moodle, Gibbon and Nextcloud), with some to spare, and the test stops when it never answers.
-FIRST_START_WAIT=600
+# take as long as the longest start the platform allows any app (about 603 s for Moodle, Gibbon, Nextcloud and Odoo; in a
+# version published before 5.0.6, x-clouve-healthcheck's initialDelay + failureThreshold x interval, 510 s at most), with
+# some to spare, and the test stops when it never answers.
+FIRST_START_WAIT=660
 
 # Global variables (will be set from arguments or defaults)
 TEST_DOMAIN_1=""

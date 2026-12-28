@@ -97,6 +97,12 @@ gibbon_sshd_start() {
 . "$GIBBON_PACKAGE_INSTALLER/install-gate.sh"
 # shellcheck source-path=SCRIPTDIR source=install-record.sh
 . "$GIBBON_PACKAGE_INSTALLER/install-record.sh"
+# The names typed at the launch, for auto.php and for the finish of a cut install, before either can run.
+gibbon_storable_names
+# The ready-made database that a first install loads instead of running gibbon.sql (installer/ready-db.sh; release 5.0.6,
+# tests/gibbon-ready-db.test.sh).
+# shellcheck source-path=SCRIPTDIR source=ready-db.sh
+. "$GIBBON_PACKAGE_INSTALLER/ready-db.sh"
 # The stand-in (/clouve/standin/standin.sh, the same files in every image that has one; tests/standin.test.sh): a
 # static page on port 80 while the site is stopped at the install gate (gate_wait starts it) or a first install or
 # its redo runs. It stops before Apache takes the port.
@@ -281,11 +287,30 @@ if [[ "$GATE_DECISION" == install || "$GATE_DECISION" == redo ]]; then
   echo "##################################################################"
   echo "INITIALIZING Gibbon $GIBBON_VERSION"
 
-  # The admin's password and the database's on install.sh's stdin, one line each.
-  "$GIBBON_PACKAGE_INSTALLER"/install.sh < <(printf '%s\n%s\n' "$gibbon_password" "$db_password")
-  # The installer ran the site's PHP as www-data: nothing of it may still run while root goes on, and a folder it may
-  # have swapped for a link is put right again.
-  reap_www_data "the installer" || exit 1
+  # The admin's password and the database's on install.sh's stdin, one line each. The installer runs the site's PHP as
+  # www-data: nothing of it may still run while root goes on, so each run is followed by its reap, and a folder it may
+  # have swapped for a link is put right again after.
+  # A site's first try takes its database from the image's ready-made copy when that fits (ready_db_usable, which says
+  # why when it doesn't). If that install fails, what it left goes as a cut install's does (redo_cut_install: the
+  # tables, then the files), and Gibbon's own installer runs in this same start. When it can't all be removed, the
+  # start ends as a redo's does, and nothing is installed over it. S/installing stays the whole time, so a start that
+  # dies on the way is a redo at the next one, which never uses the copy.
+  install_way=own
+  if ready_db_usable; then
+    install_way=ready
+    "$GIBBON_PACKAGE_INSTALLER"/install.sh ready < <(printf '%s\n%s\n' "$gibbon_password" "$db_password") || install_way=failed
+    reap_www_data "the installer" || exit 1
+  fi
+  if [[ "$install_way" == failed ]]; then
+    stopped
+    echo "[clouve-start] Gibbon couldn't be installed from the ready-made database, so what that left is removed and Gibbon's own installer runs."
+    redo_cut_install after-ready || exit 1
+    state_folders
+  fi
+  if [[ "$install_way" != ready ]]; then
+    "$GIBBON_PACKAGE_INSTALLER"/install.sh < <(printf '%s\n%s\n' "$gibbon_password" "$db_password")
+    reap_www_data "the installer" || exit 1
+  fi
   state_folders
 
   # The version marker comes after the install, never before: it no longer decides anything, but a marker of an install
@@ -501,4 +526,6 @@ fi
 
 gate_limit_end
 standin_stop
+# The last look for a stop request, after everything that can take a while. From here on the server takes its own signals.
+stopped
 exec "$@"

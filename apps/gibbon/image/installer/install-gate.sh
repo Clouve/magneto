@@ -68,9 +68,10 @@ GATE_BEFORE_RECORD=
 GATE_LIB="${BASH_SOURCE[0]}"
 # The signal lines (D503-570): the two STOPPED lines go through signal_line, from installer/clouve-signal.sh next to
 # this file, and the set-up limit's kill leaves its writer alone. Every other line goes where the caller's stdout goes,
-# which is stderr in an entrypoint that ran signal_start.
+# which is stderr in an entrypoint that ran signal_start. Nothing is started to read it: some starts read this file while
+# their environment still holds the passwords (D506-126).
 # shellcheck source=clouve-signal.sh
-. "$(dirname -- "$GATE_LIB")/clouve-signal.sh"
+. "${GATE_LIB%/*}/clouve-signal.sh"
 
 _gate_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 _gate_is_time() { [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; }
@@ -375,7 +376,7 @@ gate_wait() {
 # would keep the page up for good, with the pod ready and no alert. gate_limit_start, called right after the set-up
 # page starts, gives the set-up a time limit; gate_limit_end, right before the stand-in stops and the app starts, ends
 # it. Past the limit, a watchdog (a child of the entrypoint) sends the entrypoint SIGUSR1, then ends every other
-# process below the entrypoint (SIGTERM, then SIGKILL every 5 s for what is left): the hung step returns, and the
+# process below the entrypoint (all of them stopped first, then killed; again every 5 s): the hung step returns, and the
 # entrypoint's trap stops the start as a gate stop does: one STOPPED line (_gate_limit_stop), the note, the stopped
 # page and the wait (gate_wait). S/installing stays, so the next start redoes the install from the start. The limit is
 # the entrypoint's default (above the slowest first install measured, the image's README says which), or
@@ -465,29 +466,49 @@ _gate_limit_ours() {
 # processes, a program started here could be one of them.
 _gate_limit_marked() { [[ -n "$GATE_LIMIT_MARK" && -f "$GATE_LIMIT_MARK" ]]; }
 
-# _gate_limit_watch SECONDS MAIN: the watchdog. Sleeps SECONDS, leaves its mark, then, while MAIN lives: SIGUSR1 to
-# MAIN, then SIGTERM (later SIGKILL) to every process below MAIN but itself, every 5 s. Ends at once on SIGTERM
-# (_gate_limit_unwatch). Each kill may find its process gone: none of them ends the watchdog under the entrypoint's
-# set -e.
-_gate_limit_watch() {
-  local main="$2" me="$BASHPID" sig=TERM pid sp=""
-  trap '[[ -z "$sp" ]] || kill "$sp" 2> /dev/null; exit 0' TERM
-  exec < /dev/null
+# _gate_limit_pause SECONDS: the watchdog's sleep, which a request to end cuts short (its trap ends sp). A request that came
+# before sp was set has ended nothing, so it is looked at once more.
+_gate_limit_pause() {
   sleep "$1" &
   sp=$!
-  wait "$sp"
+  [[ -z "$ended" ]] || kill "$sp" 2> /dev/null || true
+  wait "$sp" || true
   sp=""
+}
+
+# _gate_limit_watch SECONDS MAIN: the watchdog. Sleeps SECONDS and leaves its mark. Then, while MAIN lives, a round every 5 s:
+# SIGUSR1 to MAIN; SIGSTOP to every process below MAIN, parents before their children, until no new one shows; SIGKILL to
+# them all. The set-up page and a sshd that the start had started go too: gate_wait starts both again.
+# They are stopped first because the end of one wakes others: a step whose child has ended goes on to its next command, and
+# the start, whose step has ended, ends this watchdog. SIGKILL and not SIGTERM, because a child can hold SIGTERM back. What a
+# step would have removed at its end stays: the next start clears a cut install.
+# SIGTERM (_gate_limit_unwatch) is a request to end: a sleep ends at once, but a round goes on to its end, so nothing is
+# left stopped. A kill may find its process gone: none of them ends the watchdog under the entrypoint's set -e.
+_gate_limit_watch() {
+  local main="$2" me="$BASHPID" sp="" ended="" pid new
+  local -A seen=()
+  trap 'ended=1; [[ -z "$sp" ]] || kill "$sp" 2> /dev/null || true' TERM
+  exec < /dev/null
+  _gate_limit_pause "$1"
+  [[ -z "$ended" ]] || exit 0
   [[ -z "$GATE_LIMIT_MARK" ]] || : > "$GATE_LIMIT_MARK" || true
-  while kill -0 "$main" 2> /dev/null; do
+  while [[ -z "$ended" ]] && kill -0 "$main" 2> /dev/null; do
     kill -USR1 "$main" 2> /dev/null || true
-    for pid in $(_gate_below "$main" "$me"); do
-      kill -"$sig" "$pid" 2> /dev/null || true
+    seen=()
+    new=1
+    while [[ -n "$new" ]]; do
+      new=""
+      for pid in $(_gate_below "$main" "$me"); do
+        [[ -z "${seen[$pid]:-}" ]] || continue
+        seen[$pid]=1
+        new=1
+        kill -STOP "$pid" 2> /dev/null || true
+      done
     done
-    sig=KILL
-    sleep 5 &
-    sp=$!
-    wait "$sp"
-    sp=""
+    for pid in "${!seen[@]}"; do
+      kill -KILL "$pid" 2> /dev/null || true
+    done
+    [[ -n "$ended" ]] || _gate_limit_pause 5
   done
 }
 
@@ -534,7 +555,8 @@ gate_limit_arm() {
   trap _gate_limit_exit EXIT
 }
 
-# _gate_limit_unwatch PID: ends the watchdog, when PID is this process's, and returns once it is gone. Nothing it runs
+# _gate_limit_unwatch PID: ends the watchdog, when PID is this process's, and returns once it is gone, so after the
+# round it may be in. Nothing it runs
 # before then can be ended by the watchdog and end this shell under set -e (D503-940): builtins, but for the sleep
 # where the watchdog is no job of this shell (after an exec), whose status isn't read.
 _gate_limit_unwatch() {

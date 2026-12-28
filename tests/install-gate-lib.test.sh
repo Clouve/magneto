@@ -222,8 +222,13 @@ if grep -qx 'COPY installer/clouve-signal.sh /clouve/odoo/installer/' "$REPO/app
   pass "Odoo's Dockerfile copies it next to the entrypoint and install-gate.sh"; else
   fail "Odoo's Dockerfile copies it next to the entrypoint and install-gate.sh"; fi
 # shellcheck disable=SC2016  # the line as written in the library
-if grep -qxF '. "$(dirname -- "$GATE_LIB")/clouve-signal.sh"' "$LIB"; then pass "install-gate.sh sources it from its own folder"
+if grep -qxF '. "${GATE_LIB%/*}/clouve-signal.sh"' "$LIB"; then pass "install-gate.sh sources it from its own folder"
 else fail "install-gate.sh sources it from its own folder"; fi
+# Read where no program can be found, it says nothing and has signal_line: a program it started would get the passwords,
+# which some starts still hold in their environment then (D506-126)
+# shellcheck disable=SC2016  # the script is for the inner bash
+assert_eq "reading install-gate.sh starts no program" "0 " \
+  "$(out="$(env -i PATH=/nonexistent "$BASH" -c '. "$1" && declare -F signal_line > /dev/null' _ "$LIB" 2>&1)"; echo "$? $out")"
 assert_eq "install-gate.sh writes its STOPPED lines with one signal_line, in _gate_stop_log, which its three stops call (the password check, gate_stop, the limit), and no line that isn't a comment writes one another way" \
   "1 0 3" "$(grep -cE '^[[:space:]]*signal_line "\[clouve-start\] STOPPED ' "$LIB") $(grep -vE '^[[:space:]]*#' "$LIB" |
     grep -F STOPPED | grep -vcE '^[[:space:]]*signal_line ') $(grep -cE '^[[:space:]]+_gate_stop_log ' "$LIB")"
@@ -808,9 +813,8 @@ site."
 for c in over over-installed over-plain loop stubborn lost swept late-end exec; do
   w="$(limit_wait "$c" 40)"
   t="${w#stopped }"
-  # 2 s, then the hung step's end and the stop's line (a child that ignores SIGTERM: its SIGKILL comes 5 s later)
+  # 2 s, then the hung step's end and the stop's line. A child that ignores SIGTERM takes no longer: it gets SIGKILL
   max="${LIMIT_MAX:-14}"
-  if [ "$c" = stubborn ]; then max=$((max + 6)); fi
   if [[ "$w" == stopped* ]] && ((t <= max)); then
     pass "$c: the set-up stops at its limit ($w s after the start, at most $max s)"
   else
@@ -882,9 +886,9 @@ assert_eq "own-exit: a step that fails inside the limit ends the start with its 
   "exited 7|own-exit none|0" "${w% *}|$(grep '^own-exit' <<< "$log")|$(grep -cE 'STOPPED|went-on' <<< "$log")"
 w="$(limit_wait exec-noarm 40)"
 whole_log "$LIMIT_RUN-exec-noarm"; log="$DOCKER_LOG"
-# the exec came (its line, with no trap and no settings), and at the limit the hung sleep's SIGTERM ended the start
-# under set -e with the sleep's status, 143
-if [[ "$w" =~ ^exited\ ([0-9]+)\ ([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" = 143 ] && ((BASH_REMATCH[2] >= 2)) &&
+# the exec came (its line, with no trap and no settings), and at the limit the hung sleep's SIGKILL ended the start
+# under set -e with the sleep's status, 137
+if [[ "$w" =~ ^exited\ ([0-9]+)\ ([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" = 137 ] && ((BASH_REMATCH[2] >= 2)) &&
   ((BASH_REMATCH[2] <= ${LIMIT_MAX:-14})) && grep -qx 'stage2 \[\] none none none' <<< "$log"; then
   pass "exec-noarm: with no trap after an exec, the hung step is ended and the start ends with it, as a failed install's does ($w)"
 else

@@ -12,7 +12,8 @@
 #   gate_db_empty       no mdl_ table in the database.
 #   redo_cut_install    for S/installing without S/installed: what the cut install made goes (everything in
 #                       /var/www/html but S and lost+found, everything in moodledata but lost+found, the site's mdl_
-#                       tables), once the killed install's statements have ended in the database.
+#                       tables), once the killed install's statements have ended in the database. Also after an install
+#                       from the ready-made database that failed in this start (ready-db.sh).
 #   finish_install_settings  on an installed site, what install.php does after rolesactive (its default settings,
 #                       registerauth, the site's names), when an install cut before 5.0.3 stopped in between (D503-277).
 # The start's ownership passes leave S out (site_tree_chown, site_tree_to_www_data), and upgrade.sh's code_entries
@@ -142,14 +143,15 @@ _empty_here() {
     -exec rm -rf -- {} +
 }
 
-# redo_cut_install: for S/installing without S/installed. Logs its line (WORDS 36), waits until the cut-off install's
-# statements have ended in the database, drops the site's mdl_ tables and checks that none is left, then empties
-# /var/www/html (S and lost+found stay) and moodledata (lost+found stays), so that the start installs as on a new
-# site. Status 1, after one line that says what is left (gate_redo_failed), when a step fails; S/installing stays
-# until an install has finished, so the next start tries again.
+# redo_cut_install [after-ready]: for S/installing without S/installed. Logs its line (WORDS 36), waits until the
+# cut-off install's statements have ended in the database, drops the site's mdl_ tables and checks that none is left,
+# then empties /var/www/html (S and lost+found stay) and moodledata (lost+found stays), so that the start installs as on
+# a new site. Status 1, after one line that says what is left (gate_redo_failed), when a step fails; S/installing stays
+# until an install has finished, so the next start tries again. With after-ready it leaves its line out: the install
+# that failed was this start's own, from the ready-made database, and the entrypoint has logged that (ready-db.sh).
 redo_cut_install() {
   local n rc=0
-  gate_redo_line
+  [[ "${1:-}" == after-ready ]] || gate_redo_line
   _wait_for_quiet_database || rc=$?
   case "$rc" in
     0) ;;

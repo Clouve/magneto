@@ -80,6 +80,12 @@
 #                     post-installation hooks killed during their repairs and
 #                     finished by the next start. Skipped with
 #                     NC_TEST_SKIP_REAL=1; it takes about a minute and a half.
+#   first-apps.php    on a SQLite install of its own: which copies of an app
+#                     pass its check, and that no result of it stays in
+#                     Nextcloud; when Calendar's two tables go, and that they
+#                     stay when any one of the three conditions fails (D506-37).
+#                     tests/nextcloud-store.test.sh runs it on MariaDB with the
+#                     real app store. Skipped with NC_TEST_SKIP_REAL=1 too.
 #
 # The file has four parts, in this order:
 #   1. On the host: run this file again inside the image.
@@ -1240,7 +1246,7 @@ section_lib_hygiene() {
   for fn in nc_log nc_warn nc_decode_entities nc_clean_admin_user nc_url_scheme nc_url_host \
             nc_memory_limit_mb nc_apache_workers nc_preview_concurrency nc_missing_trusted_domains \
             nc_first_lines nc_try_occ nc_post_upgrade_steps nc_first_install_steps nc_sweep_leftovers \
-            nc_json_line nc_marker_path nc_marker_name nc_note_restore_marker nc_clear_cut_off_backup \
+            nc_json_line nc_marker_path nc_marker_name nc_note_restore_marker nc_note_plain_start nc_clear_cut_off_backup \
             nc_claim_new_volume; do
     # shellcheck source=/dev/null
     tv_out="$( set -euo pipefail; source "$LIB"; "$fn" 2>&1 )"
@@ -1301,6 +1307,8 @@ section_lib_hygiene() {
   nc_marker_path backup >/dev/null
   nc_restore_cut_off
   nc_note_restore_marker >/dev/null 2>&1
+  nc_note_plain_start on
+  nc_note_plain_start off
   mkdir -p "$WORK/hyg-mark" && chmod 700 "$WORK/hyg-mark" && printf 'n1\n' > "$WORK/hyg-mark/BACKUP-IN-PROGRESS"
   nc_marker_name "$WORK/hyg-mark/BACKUP-IN-PROGRESS" >/dev/null
   nc_marker_name "$WORK/none/BACKUP-IN-PROGRESS" >/dev/null
@@ -1557,6 +1565,7 @@ code=1
 while [ $# -gt 0 ]; do
   case $1 in
     -n | -s) shift ;;
+    -w) shift 2 ;;
     -E) code=$2; shift 2 ;;
     *) break ;;
   esac
@@ -1601,7 +1610,7 @@ section_healthcheck() {
   local lock="$WORK/health.lock" sock="$WORK/health.sock" url="http://127.0.0.1:8099/status.php"
   local ask_valkey ask_curl
   export FAKE_LOG="$WORK/health.calls" NC_HEALTH_LOCK="$lock" NC_HEALTH_SOCK="$sock" NC_HEALTH_URL="$url"
-  export NC_HEALTH_MARKER="$WORK/hc-backups/RESTORE-IN-PROGRESS"
+  export NC_HEALTH_MARKER="$WORK/hc-backups/RESTORE-IN-PROGRESS" NC_HEALTH_PLAIN="$WORK/hc-plain-start"
   fake_health_tools "$bin"
   health_for_www_data "$bin"
   ask_valkey="valkey-cli|-s|$sock|ping"
@@ -1638,6 +1647,15 @@ section_healthcheck() {
   eq www-data "$(sort -u "$FAKE_LOG.who")" 'the lock is asked as www-data, never as root'
   row 'lock held, Valkey down, HTTP 500 (an upgrade)'                   0 held   down    22 ''
   row 'lock held, not installed yet'                                    0 held   pong    0  "$STATUS_NEW"
+
+  echo " a plain start's note (no set-up page, and Apache doesn't run yet): only a lock that is held for long counts"
+  : > "$NC_HEALTH_PLAIN"
+  row 'the note, the lock held for longer than the probe waits'         0 held   silent  7  ''
+  eq "flock|-w|6|-s|-E|75|$lock|true" "$(cat "$FAKE_LOG")" 'the note: the probe waits up to 6 s for the lock, and asks nothing else when it is still held'
+  row 'the note, nobody holds the lock, port 80 closed'                 1 free   pong    7  ''            'curl exit 7'
+  eq "flock|-w|6|-s|-E|75|$lock|true"$'\n'"$ask_valkey"$'\n'"$ask_curl" "$(cat "$FAKE_LOG")" 'the note, lock free: the real checks follow'
+  row 'a note that stayed while Nextcloud answers'                      0 free   pong    0  "$STATUS_OK"
+  rm -f "$NC_HEALTH_PLAIN"
 
   echo ' nothing holds the lock: healthy only when Valkey and Nextcloud are'
   row 'normal, no lock file'                                            0 absent pong    0  "$STATUS_OK"
@@ -1706,15 +1724,21 @@ section_healthcheck() {
   echo ' with none of the NC_HEALTH_* variables set'
   rm -f /var/www/html/nextcloud-init-sync.lock
   : > "$FAKE_LOG"
-  ( unset NC_HEALTH_LOCK NC_HEALTH_SOCK NC_HEALTH_URL NC_HEALTH_MARKER; FAKE_CURL_BODY="$STATUS_OK" probe )
+  ( unset NC_HEALTH_LOCK NC_HEALTH_SOCK NC_HEALTH_URL NC_HEALTH_MARKER NC_HEALTH_PLAIN; FAKE_CURL_BODY="$STATUS_OK" probe )
   eq 0 "$?" 'normal: healthy'
   eq $'valkey-cli|-s|/run/clouve/valkey/valkey.sock|ping\ncurl|-fsS|-m|8|-H|Host: localhost|http://127.0.0.1/status.php' "$(cat "$FAKE_LOG")" \
      'the defaults are the Valkey socket and http://127.0.0.1/status.php, and with no lock file flock is not asked'
   : > /var/www/html/nextcloud-init-sync.lock
   : > "$FAKE_LOG"
-  ( unset NC_HEALTH_LOCK NC_HEALTH_SOCK NC_HEALTH_URL NC_HEALTH_MARKER; FAKE_FLOCK=held probe )
+  ( unset NC_HEALTH_LOCK NC_HEALTH_SOCK NC_HEALTH_URL NC_HEALTH_MARKER NC_HEALTH_PLAIN; FAKE_FLOCK=held probe )
   eq 0 "$?" 'lock held: healthy'
   eq 'flock|-n|-s|-E|75|/var/www/html/nextcloud-init-sync.lock|true' "$(cat "$FAKE_LOG")" 'the default lock is /var/www/html/nextcloud-init-sync.lock'
+  mkdir -p /run/clouve
+  : > /run/clouve/plain-start
+  : > "$FAKE_LOG"
+  ( unset NC_HEALTH_LOCK NC_HEALTH_SOCK NC_HEALTH_URL NC_HEALTH_MARKER NC_HEALTH_PLAIN; FAKE_FLOCK=held probe )
+  eq 'flock|-w|6|-s|-E|75|/var/www/html/nextcloud-init-sync.lock|true' "$(cat "$FAKE_LOG")" "the default note is lib.sh's, /run/clouve/plain-start"
+  rm -f /run/clouve/plain-start
   rm -f /var/www/html/nextcloud-init-sync.lock
   conf_sock="$(awk '$1 == "unixsocket" { print $2 }' "$INSTALLER/valkey.conf" 2>/dev/null)"
   eq /run/clouve/valkey/valkey.sock "$conf_sock" "the probe's default socket is the one valkey.conf makes"
@@ -1732,6 +1756,7 @@ section_healthcheck_real() {
   local hc="$INSTALLER/healthcheck.sh" bin="$WORK/bin-health-real" www="$WORK/www" lock="$WORK/real.lock"
   local stub_pid='' holder='' rc made
   export FAKE_LOG="$WORK/health-real.calls" NC_HEALTH_LOCK="$lock" FAKE_FLOCK=real FAKE_CURL=real
+  export NC_HEALTH_PLAIN="$WORK/real-plain-start"
   unset NC_HEALTH_SOCK NC_HEALTH_URL NC_HEALTH_MARKER
   fake_health_tools "$bin"
   health_for_www_data "$bin"
@@ -1862,6 +1887,29 @@ PHP
     fail 'the test could not take the lock like the hook does'
   fi
 
+  echo " the real flock and a plain start's note"
+  : > "$NC_HEALTH_PLAIN"
+  if hold_like_entrypoint; then
+    ( sleep 1.5; : > "$WORK/release" ) &
+    FAKE_VALKEY=down probe
+    eq 1 "$?" 'held for a moment, as the official entrypoint does to compare the versions: no reason to be healthy'
+    wait "$holder" 2>/dev/null
+  else
+    fail 'the test could not take the lock for a moment'
+  fi
+  if hold_like_entrypoint; then
+    start=${EPOCHREALTIME//[!0-9]/}
+    FAKE_VALKEY=down probe
+    rc=$?
+    elapsed=$(( (${EPOCHREALTIME//[!0-9]/} - start) / 1000000 ))
+    eq 0 "$rc" "held for long, as a job of the AI Assistant's does: healthy, so nothing kills it"
+    if [[ "$elapsed" -ge 5 && "$elapsed" -lt 12 ]]; then pass "and the probe says so after $elapsed s, inside the platform's 15 s"; else fail "and the probe says so inside the platform's 15 s (it took $elapsed s)"; fi
+    release_holder
+  else
+    fail 'the test could not hold the lock for long'
+  fi
+  rm -f "$NC_HEALTH_PLAIN"
+
   echo ' the real flock, the lock path swapped or shared (www-data owns the folder, so anything can be there)'
   rm -f "$lock"
   : > "$lock"
@@ -1951,11 +1999,14 @@ HOOKS="$INSTALLER/hooks"
 #                                    code's 35.0.2.2, and the code's version. Runs that follow one another then see what
 #                                    the ones before them left
 #   app:install APP                  "APP already installed" and exit 1 for an app on disk, which it leaves as it is.
-#                                    Otherwise it puts APP on disk, enabled, and says "APP 1.0.0 installed", "APP enabled"
+#                                    Otherwise it puts APP on disk, enabled, and says "APP 1.0.0 installed", "APP enabled".
+#                                    With --keep-disabled it leaves APP off and says only the first
 #   app:getpath APP                  the app's folder for an app on disk, and exit 1 and no output for any other
 #   app:enable APP                   "APP already enabled" when it is. Otherwise it enables APP (downloading it first when
 #                                    it is not on disk), and says "APP 1.0.0 enabled". $LOG.apps holds the apps on disk,
-#                                    as {"APP": "enabled" or "disabled"}
+#                                    as {"APP": "enabled" or "disabled"}. Each has its folder in /var/www/html/custom_apps,
+#                                    and an app whose folder has gone is on disk no more. config:app:get APP enabled says
+#                                    yes or no for an app on disk
 #   upgrade                          what lib/private/Updater.php does to config.php: loglevel 0 while it runs, and
 #                                    maintenance on unless it already was. At the end it turns maintenance off again
 #                                    when it turned it on and the upgrade worked, and puts back the log level it found
@@ -1981,6 +2032,8 @@ HOOKS="$INSTALLER/hooks"
 #   FAKE_DB_HOST_OK     occ starts only while config.php's dbhost is this host. Otherwise every command fails the way
 #                       the real occ does when it cannot reach the database
 #   FAKE_OCC_DEAD       every command fails that way, whatever config.php says
+#   FAKE_BROKEN_OUT     every command prints this on stdout and ends with status 255, as when an app that is on can't be
+#                       loaded (D506-89). FAKE_BROKEN_ERR is the same for stderr, and both can be set
 #   FAKE_FAIL           commands whose arguments start with one of these (separated by |) fail. "*" is every command
 #   FAKE_FAIL_ONCE      the same, but only the first call that matches fails, and the later ones work
 #   FAKE_THROW          the same, but the way a command that throws on the way fails: the exception on stderr, exit 1,
@@ -1991,6 +2044,11 @@ HOOKS="$INSTALLER/hooks"
 #   FAKE_TRUSTED_OUT    what `config:system:get trusted_domains --output=json` prints
 #   FAKE_APPS_ON_DISK   apps (separated by |) that are on disk and disabled when the run starts, as an app that an
 #                       earlier install left in custom_apps/ is
+#   FAKE_HALF           app:install of this app puts a part of it into custom_apps/ and then waits 30 s and fails, as one
+#                       that the time limit stops in the middle of its copy does (D506-37)
+#   FAKE_HALF_KILLS     with FAKE_HALF: it kills the script that called occ instead of waiting, as a container that ends
+#                       at that moment does
+#   FAKE_HALF_ON        with FAKE_HALF: the app is switched on first, as somebody may have done since
 #   FAKE_HANG           commands whose arguments start with one of these (separated by |) wait 30 s before they do
 #                       anything, as an app download from a host that stalls does. One that lives that long then runs
 #                       as usual. maintenance:repair waits after it has turned maintenance on instead, as a slow repair
@@ -2047,7 +2105,8 @@ function apps_load(): array
 {
     global $log;
     if (is_file($log . '.apps')) {
-        return (array) json_decode((string) file_get_contents($log . '.apps'), true);
+        $apps = (array) json_decode((string) file_get_contents($log . '.apps'), true);
+        return array_filter($apps, fn ($app) => file_exists("/var/www/html/custom_apps/$app"), ARRAY_FILTER_USE_KEY);
     }
     $apps = [];
     foreach (array_filter(explode('|', (string) getenv('FAKE_APPS_ON_DISK')), 'strlen') as $app) {
@@ -2059,7 +2118,17 @@ function apps_load(): array
 function apps_save(array $apps): void
 {
     global $log;
+    foreach (array_keys($apps) as $app) {
+        if (!file_exists("/var/www/html/custom_apps/$app")) {
+            mkdir("/var/www/html/custom_apps/$app", 0777, true);
+        }
+    }
     file_put_contents($log . '.apps', json_encode($apps));
+}
+// parent PID: the process that started it
+function parent(int $pid): int
+{
+    return (int) explode(' ', (string) preg_replace('/^.*\) /s', '', (string) file_get_contents("/proc/$pid/stat")))[1];
 }
 // The app config (oc_appconfig): {"APP": {"KEY": "VALUE"}} in $NC_FAKE_APPCONFIG. Like config.php, it lasts from one run
 // to the next.
@@ -2100,7 +2169,7 @@ $known = [
     'maintenance:repair' => ['include-expensive'],
     'background:cron' => [],
     'user:setting' => ['output', 'delete', 'default-value', 'update-only', 'error-if-not-exists'],
-    'app:install' => [],
+    'app:install' => ['keep-disabled'],
     'app:getpath' => [],
     'app:enable' => [],
     'app:disable' => [],
@@ -2128,6 +2197,11 @@ if ((string) getenv('FAKE_OCC_DEAD') !== '' || ($okHost !== '' && $host !== $okH
     out('Stack trace:');
     out("#0 /var/www/html/3rdparty/doctrine/dbal/src/Connection.php(458): OC\\DB\\Connection->connect()");
     exit(1);
+}
+if ((string) getenv('FAKE_BROKEN_OUT') . (string) getenv('FAKE_BROKEN_ERR') !== '') {
+    echo (string) getenv('FAKE_BROKEN_OUT');
+    fwrite(STDERR, (string) getenv('FAKE_BROKEN_ERR'));
+    exit(255);
 }
 $cacheOnRedis = in_array('\\OC\\Memcache\\Redis', [$conf['memcache.distributed'] ?? null, $conf['memcache.locking'] ?? null], true);
 if ($cacheOnRedis && !isset($conf['redis']['host'])) {
@@ -2173,6 +2247,7 @@ function fake_hang(): void
     }
     sleep(30);
 }
+apps_load();    // the first call of a run puts the apps in FAKE_APPS_ON_DISK on disk
 $hangs = false;
 foreach (array_filter(explode('|', (string) getenv('FAKE_HANG')), 'strlen') as $prefix) {
     if (str_starts_with($line, $prefix)) {
@@ -2384,6 +2459,9 @@ switch ($cmd) {
             usage_error('Not enough arguments (missing: "name").');
         }
         $apps = appconfig_load();
+        if ($names[1] === 'enabled' && isset(apps_load()[$names[0]])) {
+            $apps[$names[0]]['enabled'] = apps_load()[$names[0]] === 'enabled' ? 'yes' : 'no';
+        }
         if (!isset($apps[$names[0]][$names[1]])) {
             if (!array_key_exists('default-value', $opts)) {
                 exit(1);
@@ -2490,10 +2568,24 @@ switch ($cmd) {
         if (isset($apps[$app])) {
             stop("$app already installed");
         }
-        $apps[$app] = 'enabled';
+        if ((string) getenv('FAKE_HALF') === $app) {
+            $apps[$app] = (string) getenv('FAKE_HALF_ON') !== '' ? 'enabled' : 'disabled';
+            apps_save($apps);
+            touch("/var/www/html/custom_apps/$app/part");
+            if ((string) getenv('FAKE_HALF_KILLS') !== '') {
+                // occ runs under timeout, and the script that called it is timeout's parent
+                exec('kill -9 ' . parent(parent((int) getmypid())));
+            } else {
+                sleep(30);
+            }
+            exit(9);
+        }
+        $apps[$app] = isset($opts['keep-disabled']) ? 'disabled' : 'enabled';
         apps_save($apps);
         out("$app 1.0.0 installed");
-        out("$app enabled");
+        if ($apps[$app] === 'enabled') {
+            out("$app enabled");
+        }
         break;
 
     case 'app:getpath':
@@ -2521,6 +2613,33 @@ switch ($cmd) {
         break;
 }
 PHP
+}
+
+# fake_first_apps DIR: writes DIR/php, the image's php for everything but first-apps.php. That one needs a real Nextcloud
+# and has a section of its own (section_real_first_apps), so here a fake answers for it. It logs "first-apps.php WHAT APP"
+# to $LOG, and the HOME it runs with to $LOG.home, like the fake occ. Switches:
+#   FAKE_NOT_WHOLE    the copy of this app does not pass the check
+#   FAKE_WHOLE_KILLS  the check of this app kills the script that called it, as a container that ends at that moment does
+#   FAKE_TABLES       the tables of Calendar's that it removes and prints
+#   FAKE_TABLES_RC    its status for the tables (3: they stay, and it says why)
+fake_first_apps() {
+  fake_cmd "$1" php <<'EOF'
+case " $* " in
+  *" /clouve/nextcloud/installer/first-apps.php "*) ;;
+  *) exec /usr/local/bin/php "$@" ;;
+esac
+app="${*: -1}" what="${*: -2:1}"
+echo "first-apps.php $what $app" >> "$LOG"
+echo "$HOME" >> "$LOG.home"
+if [ "$what" = whole ]; then
+  # it runs under timeout, and the script that called it is timeout's parent
+  if [ "$app" = "${FAKE_WHOLE_KILLS-}" ]; then kill -9 "$(cut -d ' ' -f 4 "/proc/$PPID/stat")"; exit 9; fi
+  if [ "$app" = "${FAKE_NOT_WHOLE-}" ]; then echo "first-apps.php: $app: INVALID_HASH: js/main.js" >&2; exit 1; fi
+elif [ "$app" = calendar ]; then
+  if [ -n "${FAKE_TABLES-}" ]; then echo "$FAKE_TABLES"; fi
+  exit "${FAKE_TABLES_RC:-0}"
+fi
+EOF
 }
 
 # fake_flock DIR: writes DIR/flock. `flock FILE COMMAND...` logs "flock FILE COMMAND..." to $LOG, runs the command, logs
@@ -2558,6 +2677,7 @@ nc_world() {
   mkdir -p "$NCW/bin" "$NCW/tmp" "$NCW/conf"
   chmod 700 "$NCW/tmp"
   fake_occ "$NCW/bin"
+  fake_first_apps "$NCW/bin"
   fake_flock "$NCW/bin"
   NCW_LOG="$NCW/log"
   NCW_CONF="$NCW/conf/config.php"
@@ -2615,7 +2735,12 @@ nc_run() {
   if [[ -n "${NC_RUN_KILL:-}" ]]; then limit=(-s KILL "$NC_RUN_KILL"); fi
   env_merge NCW_ENV "$@"
   : > "$NCW_LOG"
-  rm -f "$NCW_LOG.import" "$NCW_LOG.import.mode" "$NCW_LOG.tmp" "$NCW_LOG.php" "$NCW_LOG.home" "$NCW_LOG.apps" "$NCW_LOG.nclog" "$NCW_LOG.timeout"
+  rm -f "$NCW_LOG.import" "$NCW_LOG.import.mode" "$NCW_LOG.tmp" "$NCW_LOG.php" "$NCW_LOG.home" "$NCW_LOG.nclog" "$NCW_LOG.timeout"
+  # The apps on disk go too, unless this run is the next start after the one before it (NC_RUN_KEEP_APPS=1).
+  if [[ -z "${NC_RUN_KEEP_APPS:-}" ]]; then
+    rm -rf "$NCW_LOG.apps" /var/www/html/custom_apps
+    mkdir -p /var/www/html/custom_apps
+  fi
   # The braces' 2>/dev/null takes bash's own "Killed" notice for an NC_RUN_KILL run. The script's stderr is in $NCW/err.
   { env -i "${MERGED[@]}" timeout "${limit[@]}" sh -c "$script" </dev/null >"$NCW/out" 2>"$NCW/err"; } 2>/dev/null
   NC_RC=$?
@@ -2854,6 +2979,12 @@ section_config_urls() {
   eq 0 "$NC_RC" 'exit status 0'
   eq '"https"' "$(cfg_get overwriteprotocol)" 'overwriteprotocol is https again'
   eq '["localhost","abc.clouve.app","cloud.example.com","t1.test.clv"]' "$(cfg_get trusted_domains)" 'no host is lost or added'
+
+  echo ' a custom domain from the first start on: nothing names the Clouve host, so it is not trusted (the README says so)'
+  cfg_reset '{"overwrite.cli.url":"http://localhost","trusted_domains":["localhost"]}'
+  nc_run "$CONFIG_SH" NEXTCLOUD_URL=https://cloud.example.com
+  eq 0 "$NC_RC" 'exit status 0'
+  eq '["localhost","cloud.example.com"]' "$(cfg_get trusted_domains)" 'only localhost and the domain are trusted'
 
   echo ' a setting changed by hand is put back, even when the URL is the same'
   cfg_reset '{"overwrite.cli.url":"https://abc.clouve.app","overwriteprotocol":"http","trusted_domains":["localhost","abc.clouve.app"]}'
@@ -3291,20 +3422,20 @@ FIRST_INSTALL_STEPS=(
   'config:app:set files_sharing hide_disabled_user_shares --value=yes'
   'config:system:set updatechecker --type=boolean --value=false'
   'config:system:set serverid --type=integer --value=1'
-  'app:install calendar'
-  'app:install contacts'
-  'app:install groupfolders'
+  'app:install calendar --keep-disabled'
+  'app:install contacts --keep-disabled'
+  'app:install groupfolders --keep-disabled'
   "config:app:set clouve first_install_done --lazy --value=$ISO_UTC_RE"
 )
 
 section_hook_post_installation() {
   local hook="$HOOKS/post-installation/10-clouve.sh" i start elapsed value
   local -a steps=("user:setting O'Brien Smith settings email owner@example.com" "${FIRST_INSTALL_STEPS[@]}")
-  # Each app is looked for once app:install has run, and enabled when it is on disk.
+  # app:install leaves each app off. Its copy is checked, and then it is looked for, and enabled when it is on disk.
   local -a apps_enabled=(
-    'app:install calendar' 'app:getpath calendar' 'app:enable calendar'
-    'app:install contacts' 'app:getpath contacts' 'app:enable contacts'
-    'app:install groupfolders' 'app:getpath groupfolders' 'app:enable groupfolders'
+    'app:install calendar --keep-disabled' 'first-apps.php whole calendar' 'app:getpath calendar' 'app:enable calendar'
+    'app:install contacts --keep-disabled' 'first-apps.php whole contacts' 'app:getpath contacts' 'app:enable contacts'
+    'app:install groupfolders --keep-disabled' 'first-apps.php whole groupfolders' 'app:getpath groupfolders' 'app:enable groupfolders'
   )
   local all_enabled='{"calendar":"enabled","contacts":"enabled","groupfolders":"enabled"}'
   local admin="NEXTCLOUD_ADMIN_USER=O'Brien Smith" mail=NEXTCLOUD_ADMIN_EMAIL=owner@example.com pw=NEXTCLOUD_ADMIN_PASSWORD=adminpw-xyz
@@ -3330,14 +3461,15 @@ section_hook_post_installation() {
   eq '"https"' "$(cfg_get overwriteprotocol)" 'nextcloud-config.sh ran: overwriteprotocol is https'
   eq '["localhost","abc.clouve.app"]' "$(cfg_get trusted_domains)" 'nextcloud-config.sh ran: abc.clouve.app is trusted'
   eq 41943040 "$(cfg_get files.chunked_upload.max_size)" 'nextcloud-config.sh ran: the upload chunk size is 40 MiB'
-  logged_in_order 'each app is installed, then looked for and enabled' "${apps_enabled[@]}"
+  logged_in_order 'each app is installed and left off, its copy is checked, and then it is enabled' "${apps_enabled[@]}"
+  not_logged 'first-apps.php tables' 'nothing is taken away, so nobody looks for tables'
   eq "$all_enabled" "$(fake_apps)" 'the three apps are enabled'
-  contains 'calendar already enabled' "$NC_OUT" 'app:enable finds an app that app:install has just enabled, and leaves it so'
+  contains $'calendar 1.0.0 installed\ncalendar 1.0.0 enabled' "$NC_OUT" 'app:install says nothing of an enabled app, and app:enable does'
   matches "^$ISO_UTC_RE\$" "$(appcfg_get clouve first_install_done)" 'the marker clouve first_install_done holds the UTC time the steps ended'
   eq "$(grep -c '' "$NCW_LOG")" "$(grep -n '^config:app:set clouve first_install_done ' "$NCW_LOG" | cut -d: -f1)" 'the marker is the last thing written'
   eq 35.0.2.2 "$(appcfg_get clouve post_upgrade_done)" 'the marker clouve post_upgrade_done holds the version: a fresh install needs no post-upgrade steps'
   logged_in_order 'occ status comes before the steps, and the post-upgrade marker just before the first-install one' \
-    'status --output=json --no-warnings' "user:setting O'Brien Smith settings email owner@example.com" 'app:install groupfolders' \
+    'status --output=json --no-warnings' "user:setting O'Brien Smith settings email owner@example.com" 'app:install groupfolders --keep-disabled' \
     'config:app:set clouve post_upgrade_done --lazy --value=35.0.2.2' "config:app:set clouve first_install_done --lazy --value=$ISO_UTC_RE"
   eq false "$(cfg_get maintenance)" 'maintenance mode is off: the repair put back the off it found'
   not_logged 'config:app:set files max_chunk_size' 'no files max_chunk_size app key: Nextcloud 35 never reads it'
@@ -3393,7 +3525,7 @@ section_hook_post_installation() {
   contains 'could not be turned off, so the steps are not recorded as done' "$NC_ERR" 'and maintenance mode cannot be turned off: a warning says so'
   eq true "$(cfg_get maintenance)" 'and maintenance mode cannot be turned off: it is still on'
   eq '<unset> <unset>' "$(appcfg_get clouve first_install_done) $(appcfg_get clouve post_upgrade_done)" 'and maintenance mode cannot be turned off: no marker, so the next start turns it off and runs the steps again'
-  logged 'app:install groupfolders' 'and maintenance mode cannot be turned off: the steps after the repair still ran'
+  logged 'app:install groupfolders --keep-disabled' 'and maintenance mode cannot be turned off: the steps after the repair still ran'
   cfg_reset "$NCW_BASE"
 
   echo ' the admin email'
@@ -3407,7 +3539,7 @@ section_hook_post_installation() {
   nc_run "$hook" -NEXTCLOUD_ADMIN_USER "$mail"
   not_logged 'user:setting' 'no admin user: not set'
   eq 0 "$NC_RC" 'no admin user: exit status 0'
-  logged 'app:install groupfolders' 'no admin user: the other steps still run'
+  logged 'app:install groupfolders --keep-disabled' 'no admin user: the other steps still run'
 
   echo ' one step fails'
   appcfg_reset '{}'
@@ -3416,7 +3548,7 @@ section_hook_post_installation() {
   contains '[nextcloud] WARNING:' "$NC_ERR" 'app:install contacts fails: a WARNING line'
   contains 'app:install contacts' "$NC_ERR" 'app:install contacts fails: the warning names the step'
   eq 1 "$(grep -c WARNING <<<"$NC_ERR")" 'app:install contacts fails: one warning'
-  logged_in_order 'app:install contacts fails: groupfolders is still installed' 'app:install calendar' 'app:install contacts' 'app:install groupfolders'
+  logged_in_order 'app:install contacts fails: groupfolders is still installed' 'app:install calendar --keep-disabled' 'app:install contacts --keep-disabled' 'app:install groupfolders --keep-disabled'
   # The pass ran to its end, so the marker goes in: a store that can't be reached must not make every later start try
   # the downloads again. The AI Assistant adds the app later.
   matches "^$ISO_UTC_RE\$" "$(appcfg_get clouve first_install_done)" 'app:install contacts fails: the pass ran to its end, so the marker is written'
@@ -3431,7 +3563,7 @@ section_hook_post_installation() {
   contains 'contacts already installed' "$NC_OUT" 'app:install says why it fails'
   eq '[nextcloud] WARNING: occ app:install contacts failed (exit status 1)' "$NC_ERR" 'one warning, for app:install contacts'
   logged_in_order 'app:getpath finds contacts and app:enable runs for it, and groupfolders comes after' \
-    'app:install contacts' 'app:getpath contacts' 'app:enable contacts' 'app:install groupfolders'
+    'app:install contacts --keep-disabled' 'app:getpath contacts' 'app:enable contacts' 'app:install groupfolders --keep-disabled'
   contains 'contacts 1.0.0 enabled' "$NC_OUT" 'app:enable enables it'
   eq "$all_enabled" "$(fake_apps)" 'all three apps end up enabled'
   nc_run "$hook" "$admin" "$mail" 'FAKE_APPS_ON_DISK=calendar|contacts|groupfolders'
@@ -3452,28 +3584,44 @@ section_hook_post_installation() {
 
   echo ' a download that stalls is stopped'
   # Run from occ, Nextcloud gives the release download no time limit (lib/private/Installer.php: $isCLI ? 0 : 120), so
-  # the hook bounds each app:install and app:enable itself: NC_APP_INSTALL_TIMEOUT seconds, 300 when it is not set.
+  # the hook bounds them itself: NC_APP_INSTALL_TIMEOUT seconds (300 when it is not set) for the three app:install
+  # together, and as much for each app:enable, which downloads nothing here. The platform waits 10 minutes for a launch,
+  # so three downloads that stall may not each take 300 s (D506-12, R-NEXTCLOUD-R1 M2).
   # FAKE_HANG makes the fake wait 30 s first, as a download host that stalls does.
   start=$SECONDS
-  nc_run "$hook" "$admin" "$mail" NC_APP_INSTALL_TIMEOUT=1 'FAKE_HANG=app:install contacts'
+  nc_run "$hook" "$admin" "$mail" NC_APP_INSTALL_TIMEOUT=4 'FAKE_HANG=app:install contacts'
   elapsed=$((SECONDS - start))
   eq 0 "$NC_RC" 'exit status 0'
-  matches '^[1-9]$' "$elapsed" "app:install contacts is stopped after 1 s, so the hook does not wait out the 30 s (it took $elapsed s)"
-  eq '[nextcloud] WARNING: occ app:install contacts did not finish within 1 s and was stopped. The start goes on without contacts, and the AI Assistant can add it later.' \
-    "$NC_ERR" 'one warning, which names the app and the time limit'
-  logged_in_order 'the next app is still installed and enabled' \
-    'app:install contacts' 'app:getpath contacts' 'app:install groupfolders' 'app:getpath groupfolders' 'app:enable groupfolders'
+  matches '^([4-9]|1[0-9])$' "$elapsed" "app:install contacts is stopped when the 4 s are used up, so the hook does not wait out the 30 s (it took $elapsed s)"
+  matches '^\[nextcloud\] WARNING: occ app:install contacts did not finish within [1-4] s and was stopped\. The start goes on without contacts, and the AI Assistant can add it later\.$' \
+    "$(head -n 1 <<<"$NC_ERR")" 'a warning, which names the app and the time it had left'
+  eq '[nextcloud] WARNING: the 4 s for the app downloads are used up, so occ app:install groupfolders did not run. The start goes on without groupfolders, and the AI Assistant can add it later.' \
+    "$(tail -n +2 <<<"$NC_ERR")" 'the next app has no time left: it is skipped, with one warning of its own'
+  logged_in_order 'the next app is still looked for on disk' 'app:install contacts --keep-disabled' 'app:getpath contacts' 'app:getpath groupfolders'
+  not_logged 'app:install groupfolders' 'its download does not begin'
   not_logged 'app:enable contacts' 'contacts is not on disk, so app:enable is not tried for it'
-  eq '{"calendar":"enabled","groupfolders":"enabled"}' "$(fake_apps)" 'the stopped app:install left nothing on disk'
+  eq '{"calendar":"enabled"}' "$(fake_apps)" 'the stopped app:install left nothing on disk'
+  matches "^$ISO_UTC_RE\$" "$(appcfg_get clouve first_install_done)" 'the pass ran to its end, so the marker is written'
+
+  fake_cmd "$NCW/spy" timeout <<'EOF'
+printf '%s\n' "$*" >> "$LOG.timeout"
+exec /usr/bin/timeout "$@"
+EOF
+  # shellcheck disable=SC2031  # as above: this shell's PATH is what is extended
+  nc_run "$hook" "$admin" "$mail" NC_APP_INSTALL_TIMEOUT=2 FAKE_APPS_ON_DISK=groupfolders 'FAKE_HANG=app:install calendar' "PATH=$NCW/spy:$NCW/bin:$PATH"
+  eq 0 "$NC_RC" 'no time left, and an app an earlier install left on disk: exit status 0'
+  eq '-k 10 2' "$(sed -n 's/ php .* app:enable groupfolders$//p' "$NCW_LOG.timeout")" 'its app:enable gets the whole 2 s, not what the downloads left (timeout 0 sets no limit at all)'
+  eq '{"groupfolders":"enabled"}' "$(fake_apps)" 'it is enabled all the same, since that downloads nothing'
+  eq 2 "$(grep -c WARNING <<<"$NC_ERR")" 'and only the two missing apps get a warning'
 
   start=$SECONDS
-  nc_run "$hook" "$admin" "$mail" NC_APP_INSTALL_TIMEOUT=1 FAKE_APPS_ON_DISK=contacts 'FAKE_HANG=app:enable contacts'
+  nc_run "$hook" "$admin" "$mail" NC_APP_INSTALL_TIMEOUT=5 FAKE_APPS_ON_DISK=contacts 'FAKE_HANG=app:enable contacts'
   elapsed=$((SECONDS - start))
   eq 0 "$NC_RC" 'app:enable stalls: exit status 0'
-  matches '^[1-9]$' "$elapsed" "app:enable stalls: it is stopped after 1 s (the hook took $elapsed s)"
-  eq $'[nextcloud] WARNING: occ app:install contacts failed (exit status 1)\n[nextcloud] WARNING: occ app:enable contacts did not finish within 1 s and was stopped. The start goes on without contacts, and the AI Assistant can add it later.' \
-    "$NC_ERR" 'app:enable stalls: the "already installed" warning, then the time limit, both naming the app'
-  eq '{"calendar":"enabled","contacts":"disabled","groupfolders":"enabled"}' "$(fake_apps)" 'app:enable stalls: contacts stays as it was, and the others are enabled'
+  matches '^([5-9]|1[0-9])$' "$elapsed" "app:enable stalls: it is stopped after 5 s (the hook took $elapsed s)"
+  eq $'[nextcloud] WARNING: occ app:install contacts failed (exit status 1)\n[nextcloud] WARNING: occ app:enable contacts did not finish within 5 s and was stopped. The start goes on without contacts, and the AI Assistant can add it later.' \
+    "$(head -n 2 <<<"$NC_ERR")" 'app:enable stalls: the "already installed" warning, then the time limit, both naming the app'
+  eq '{"calendar":"enabled","contacts":"disabled"}' "$(fake_apps)" 'app:enable stalls: contacts stays as it was, and no time is left for the next download'
 
   # An occ that ignores SIGTERM is killed 10 s after the time limit.
   start=$SECONDS
@@ -3483,14 +3631,163 @@ section_hook_post_installation() {
   eq 0 "$NC_RC" 'an occ that ignores SIGTERM: exit status 0'
   if [[ "$elapsed" -ge 11 && "$elapsed" -lt 25 ]]; then pass "an occ that ignores SIGTERM is killed 10 s after the time limit (the hook took $elapsed s)"; else fail "an occ that ignores SIGTERM is killed 10 s after the time limit (the hook took $elapsed s, wanted 11 to 24)"; fi
   eq '[nextcloud] WARNING: occ app:install calendar did not finish within 1 s and was stopped. The start goes on without calendar, and the AI Assistant can add it later.' \
-    "$(grep -F '[nextcloud] WARNING:' <<<"$NC_ERR")" 'an occ that ignores SIGTERM: the same warning'
-  eq '{"contacts":"enabled","groupfolders":"enabled"}' "$(fake_apps)" 'an occ that ignores SIGTERM: calendar is not on disk'
+    "$(grep -F '[nextcloud] WARNING:' <<<"$NC_ERR" | sed -n 1p)" 'an occ that ignores SIGTERM: the same warning'
+  eq '{}' "$(fake_apps)" 'an occ that ignores SIGTERM: calendar is not on disk, and no time is left for the others'
 
-  echo ' the time limit is 300 s, and only the app commands have one'
-  fake_cmd "$NCW/spy" timeout <<'EOF'
-printf '%s\n' "$*" >> "$LOG.timeout"
-exec /usr/bin/timeout "$@"
+  echo ' an app whose install did not end is never switched on (D506-37)'
+  local dir=/var/www/html/custom_apps gone='[nextcloud] occ app:install contacts did not end, so the part of contacts in custom_apps is removed.'
+  # in_apps: what custom_apps/ holds, dot files too
+  in_apps() { find "$dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort | paste -sd ' '; }
+
+  # The time limit stops app:install in the middle of its copy.
+  nc_run "$hook" "$admin" "$mail" NC_APP_INSTALL_TIMEOUT=4 FAKE_HALF=contacts
+  eq 0 "$NC_RC" 'stopped by the limit: exit status 0'
+  contains "$gone" "$NC_OUT" 'stopped by the limit: the log says that the part is removed'
+  not_logged 'app:enable contacts' 'stopped by the limit: the half app is not switched on'
+  eq calendar "$(in_apps)" 'stopped by the limit: its folder and its note have gone, and calendar stays'
+  eq 2 "$(grep -c WARNING <<<"$NC_ERR")" 'stopped by the limit: one warning for contacts, and one for groupfolders, which has no time left'
+  matches "^$ISO_UTC_RE\$" "$(appcfg_get clouve first_install_done)" 'stopped by the limit: the pass ran to its end, so the marker is written'
+
+  # The container ends in the middle of the copy, and the next start finds the part.
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=contacts FAKE_HALF_KILLS=1
+  eq 137 "$NC_RC" 'killed: the run ends there'
+  eq '.clouve-installing-contacts calendar contacts' "$(in_apps)" 'killed: the part is there, and so is the note'
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail"
+  contains "$gone" "$NC_OUT" 'the next start: the log says that the part is removed'
+  logged_in_order 'the next start: contacts is installed again, and calendar, which is whole, is enabled as before' \
+    'app:install calendar --keep-disabled' 'app:enable calendar' 'app:install contacts --keep-disabled' 'app:enable contacts' \
+    'app:install groupfolders --keep-disabled'
+  eq no "$(exists "$dir/contacts/part")" 'the next start: nothing of the part is left'
+  eq "$all_enabled" "$(fake_apps)" 'the next start: all three are on'
+  eq 'calendar contacts groupfolders' "$(in_apps)" 'the next start: no note is left'
+
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=contacts FAKE_HALF_KILLS=1
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" 'FAKE_FAIL=app:install'
+  eq calendar "$(in_apps)" 'the next start without the app store: the part and the note have gone'
+  not_logged 'app:enable contacts' 'the next start without the app store: contacts is not switched on'
+
+  # Nextcloud has the app on: somebody switched it on since.
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=contacts FAKE_HALF_KILLS=1 FAKE_HALF_ON=1
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" 'FAKE_FAIL=app:install'
+  lacks 'is removed' "$NC_OUT" 'an app that is on: the log says nothing of a part'
+  eq 'calendar contacts' "$(in_apps)" 'an app that is on: its folder stays, and only the note goes'
+
+  # Whether the app is on can't be read (R-NEXTCLOUD-R2 N1): a failed read is no answer, for a half app and for a whole one.
+  local unread='[nextcloud] WARNING: could not read whether contacts is on, so what occ app:install contacts left stays as it is.'
+  for value in '' 1; do
+    nc_run "$hook" "$admin" "$mail" FAKE_HALF=contacts FAKE_HALF_KILLS=1 "FAKE_HALF_ON=$value"
+    NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" 'FAKE_FAIL=config:app:get contacts enabled'
+    eq 0 "$NC_RC" "whether the app is on (${value:-no}) can't be read: exit status 0"
+    contains "$unread" "$NC_ERR" "whether the app is on (${value:-no}) can't be read: a warning"
+    eq '.clouve-installing-contacts calendar contacts groupfolders' "$(in_apps)" "whether the app is on (${value:-no}) can't be read: its folder and the note stay"
+    eq '' "$(grep -E '^(app:(install|enable)|first-apps.php .*) contacts' "$NCW_LOG")" "whether the app is on (${value:-no}) can't be read: nothing is done with it"
+    logged 'app:enable groupfolders' "whether the app is on (${value:-no}) can't be read: the next app is still installed"
+  done
+  # PHP can print a warning on stdout before the answer: the answer is the last line.
+  fake_cmd "$NCW/bin" noisy-occ <<EOF
+echo 'Warning: PHP Startup: Unable to load dynamic library'
+exec php -n -d display_errors=stderr $NCW/bin/occ.php "\$@"
 EOF
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=contacts FAKE_HALF_KILLS=1
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" 'FAKE_FAIL=app:install' "OCC=$NCW/bin/noisy-occ"
+  eq calendar "$(in_apps)" 'PHP warns before the answer "no": the part and the note go'
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=contacts FAKE_HALF_KILLS=1 FAKE_HALF_ON=1
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" 'FAKE_FAIL=app:install' "OCC=$NCW/bin/noisy-occ"
+  eq 'calendar contacts' "$(in_apps)" 'PHP warns before the answer "yes": the app stays'
+
+  echo ' an app:install that ends well with a copy that is not whole, as on a full disk (D506-37)'
+  nc_run "$hook" "$admin" "$mail" FAKE_NOT_WHOLE=contacts
+  eq 0 "$NC_RC" 'not whole: exit status 0'
+  eq $'first-apps.php: contacts: INVALID_HASH: js/main.js\n[nextcloud] WARNING: occ app:install contacts ended well, but its copy in custom_apps did not pass the check, as after a full disk. The start goes on without contacts, and the AI Assistant can add it later.' \
+    "$NC_ERR" 'not whole: what the check found, and one warning'
+  contains '[nextcloud] the copy of contacts did not pass its check, so the part of contacts in custom_apps is removed.' "$NC_OUT" 'not whole: the log says that the copy is removed'
+  not_logged 'app:enable contacts' 'not whole: it is never switched on'
+  eq 'calendar groupfolders' "$(in_apps)" 'not whole: its folder and its note have gone, and the other two apps are there'
+  eq '{"calendar":"enabled","groupfolders":"enabled"}' "$(fake_apps)" 'not whole: the other two are on'
+  matches "^$ISO_UTC_RE\$" "$(appcfg_get clouve first_install_done)" 'not whole: the pass ran to its end, so the marker is written'
+
+  nc_run "$hook" "$admin" "$mail" FAKE_WHOLE_KILLS=contacts
+  eq '137 .clouve-installing-contacts calendar contacts' "$NC_RC $(in_apps)" 'the container ends during the check: the note is still there'
+  eq '{"calendar":"enabled","contacts":"disabled"}' "$(fake_apps)" 'the container ends during the check: the app that nobody checked is off'
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail"
+  contains "$gone" "$NC_OUT" 'the next start: it is removed'
+  eq "$all_enabled" "$(fake_apps)" 'the next start: it is installed again, and all three are on'
+
+  echo " the tables that a stopped app:install of Calendar leaves (D506-37)"
+  local tables='oc_calendar_appt_configs, oc_calendar_appt_bookings'
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=calendar FAKE_HALF_KILLS=1
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" "FAKE_TABLES=$tables"
+  contains "[nextcloud] the empty tables that occ app:install calendar left in the database are removed: $tables" "$NC_OUT" 'tables left behind: the log names them'
+  logged_in_order 'tables left behind: they go before Calendar is installed again' 'first-apps.php tables calendar' 'app:install calendar --keep-disabled' 'app:enable calendar'
+  eq "$all_enabled" "$(fake_apps)" 'tables left behind: all three apps are on'
+
+  # A start that ended between the folder and the tables: the folder has gone, and the note is there.
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=calendar FAKE_HALF_KILLS=1
+  rm -rf "$dir/calendar"
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" "FAKE_TABLES=$tables" 'FAKE_FAIL=app:install'
+  contains "are removed: $tables" "$NC_OUT" 'only the note is left: the tables go all the same'
+  lacks 'the part of calendar' "$NC_OUT" 'only the note is left: the log says nothing of a folder'
+
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=calendar FAKE_HALF_KILLS=1
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" 'FAKE_TABLES=the tables of calendar stay: one of them has rows' FAKE_TABLES_RC=3
+  lacks 'tables' "$NC_OUT$NC_ERR" 'the tables stay (status 3): the log says nothing of them'
+  eq "$all_enabled" "$(fake_apps)" 'the tables stay (status 3): Calendar is installed again'
+
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=calendar FAKE_HALF_KILLS=1
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" FAKE_TABLES_RC=4
+  eq 0 "$NC_RC" 'the tables cannot be removed: exit status 0'
+  contains '[nextcloud] WARNING: the empty tables that occ app:install calendar may have left in the database could not be removed, so calendar stays off. The AI Assistant can remove them and add calendar again.' \
+    "$NC_ERR" 'the tables cannot be removed: a warning'
+  eq '.clouve-installing-calendar contacts groupfolders' "$(in_apps)" 'the tables cannot be removed: Calendar is not installed, the note stays, and the other two apps are there'
+
+  # Calendar is on, or nobody left a note: the database is not looked at.
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=calendar FAKE_HALF_KILLS=1 FAKE_HALF_ON=1
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" 'FAKE_FAIL=app:install'
+  not_logged 'first-apps.php tables calendar' 'Calendar is on: nobody looks for its tables'
+  nc_run "$hook" "$admin" "$mail" FAKE_APPS_ON_DISK=calendar
+  not_logged 'first-apps.php tables calendar' 'Calendar is on disk with no note: nobody looks for its tables'
+
+  # A folder with no note may be anybody's.
+  nc_run "$hook" "$admin" "$mail" FAKE_APPS_ON_DISK=contacts 'FAKE_FAIL=app:install'
+  lacks 'is removed' "$NC_OUT" 'an app on disk with no note: it is not touched, though app:install fails'
+  eq '{"contacts":"enabled"}' "$(fake_apps)" 'an app on disk with no note: it is enabled as before'
+
+  # The names come from the list of three, never from a note, and a link goes without what it points to.
+  rm -rf "$dir" "$NCW_LOG.apps"
+  mkdir -p "$dir/own" "$NCW/outside"
+  : > "$NCW/outside/keep"
+  ln -s "$NCW/outside" "$dir/contacts"
+  : > "$dir/.clouve-installing-own"
+  echo ../own > "$dir/.clouve-installing-contacts"
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" 'FAKE_FAIL=app:install'
+  eq 'yes no yes' "$(exists "$dir/own") $(exists "$dir/contacts") $(exists "$NCW/outside/keep")" \
+    "a note's text and a note for another app do nothing, and a link in the app's place goes without what it points to"
+
+  # The part can't be removed.
+  fake_cmd "$NCW/norm" rm <<'EOF'
+case "$*" in *custom_apps/contacts) exit 1 ;; esac
+exec /usr/bin/rm "$@"
+EOF
+  nc_run "$hook" "$admin" "$mail" FAKE_HALF=contacts FAKE_HALF_KILLS=1
+  # shellcheck disable=SC2031  # as above: this shell's PATH is what is extended
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail" "PATH=$NCW/norm:$NCW/bin:$PATH"
+  eq 0 "$NC_RC" 'the part cannot be removed: exit status 0'
+  contains '[nextcloud] WARNING: the part of contacts in custom_apps could not be removed, so contacts stays off. The AI Assistant can remove it and add contacts again.' \
+    "$NC_ERR" 'the part cannot be removed: a warning'
+  not_logged 'app:enable contacts' 'the part cannot be removed: contacts is not switched on'
+  logged 'app:install groupfolders --keep-disabled' 'the part cannot be removed: the next app is still installed'
+
+  # The note can't be written: a file is in the folder's place.
+  rm -rf "$dir" "$NCW_LOG.apps"
+  : > "$dir"
+  NC_RUN_KEEP_APPS=1 nc_run "$hook" "$admin" "$mail"
+  eq 0 "$NC_RC" 'the note cannot be written: exit status 0'
+  contains "[nextcloud] WARNING: could not write $dir/.clouve-installing-contacts, so occ app:install contacts did not run. The start goes on without contacts, and the AI Assistant can add it later." \
+    "$NC_ERR" 'the note cannot be written: a warning'
+  not_logged 'app:install' 'the note cannot be written: no app:install runs, since nothing would tell the next start'
+  rm -f "$dir"
+
+  echo ' the time limit is 300 s for the downloads together, and only the steps of an app have one'
   for value in unset abc 0 '' 5m; do
     if [[ "$value" == unset ]]; then
       # shellcheck disable=SC2031  # as above: this shell's PATH is what is extended
@@ -3500,8 +3797,11 @@ EOF
       nc_run "$hook" "$admin" "$mail" "NC_APP_INSTALL_TIMEOUT=$value" "PATH=$NCW/spy:$NCW/bin:$PATH"
     fi
     # nc_run's own `timeout 120 sh -c <hook>` finds the spy too. That line is the harness's, not the hook's.
-    eq "$(printf -- "-k 10 300 php -n -d display_errors=stderr $NCW/bin/occ.php %s\n" 'app:install calendar' 'app:enable calendar' 'app:install contacts' 'app:enable contacts' 'app:install groupfolders' 'app:enable groupfolders')" \
-      "$(grep -vxF "120 sh -c $hook" "$NCW_LOG.timeout" 2>/dev/null)" "NC_APP_INSTALL_TIMEOUT ${value}: each app:install and app:enable runs under timeout -k 10 300, and nothing else does"
+    eq "$(for i in calendar contacts groupfolders; do
+        printf -- '-k 10 300 php -n -d display_errors=stderr %s app:install %s --keep-disabled\n' "$NCW/bin/occ.php" "$i"
+        printf -- '-k 10 60 php -d display_errors=stderr %s/first-apps.php whole %s\n' "$INSTALLER" "$i"
+        printf -- '-k 10 300 php -n -d display_errors=stderr %s app:enable %s\n' "$NCW/bin/occ.php" "$i"; done)" \
+      "$(grep -vxF "120 sh -c $hook" "$NCW_LOG.timeout" 2>/dev/null | sed -E 's/^-k 10 (2[5-9][0-9]|300) (.* app:install )/-k 10 300 \2/')" "NC_APP_INSTALL_TIMEOUT ${value}: app:enable runs under timeout -k 10 300, app:install under what is left of 300 s, the check of each copy under 60, and nothing else has a limit"
     eq 0 "$NC_RC" "NC_APP_INSTALL_TIMEOUT ${value}: exit status 0"
   done
 
@@ -3515,7 +3815,7 @@ EOF
   appcfg_reset '{}'
   nc_run "$hook" "$admin" "$mail" 'FAKE_FAIL=*'
   eq 0 "$NC_RC" 'exit status 0'
-  eq 17 "$(grep -c '\[nextcloud\] WARNING:' <<<"$NC_ERR")" 'one warning for nextcloud-config.sh, one for each of the 14 steps and one for each marker (occ status gave no version for the first)'
+  eq 20 "$(grep -c '\[nextcloud\] WARNING:' <<<"$NC_ERR")" 'one warning for nextcloud-config.sh, one for each of the 14 steps, one for each app that nobody can say is on or off, and one for each marker (occ status gave no version for the first)'
   logged_in_order 'every step was still tried' "${steps[@]}"
   not_logged 'app:enable' 'app:getpath fails too, so app:enable is not tried'
   contains '[nextcloud] WARNING: could not record that the first-install settings are done' "$NC_ERR" 'a warning says the marker could not be written'
@@ -3904,6 +4204,156 @@ section_hook_before_starting() {
   if [[ "$NC_RC" -ne 0 ]]; then pass "without a cut-off restore, nextcloud-config.sh's failure still stops the start (exit $NC_RC)"; else fail 'without a cut-off restore, a failing nextcloud-config.sh should still stop the start'; fi
   nc_run "$hook" FAKE_OCC_DEAD=1
   eq 1 "$NC_RC" 'without a cut-off restore, occ that is down still stops the start'
+
+  echo ' an app that is on stops occ: its id goes to the root entrypoint, which stops the start (D506-89)'
+  local broken=/run/clouve/tmp/broken-app apps=/var/www/html/custom_apps said cut fatal trace name odd
+  mkdir -p /run/clouve/tmp
+  # The texts are the real occ's, of Nextcloud 35.0.2: an app with files missing, and a class that PHP refuses.
+  trace=$'Stack trace:\n#0 /var/www/html/lib/private/App/AppManager.php(607): require_once()\n#1 {main}'
+  cut="An unhandled exception has been thrown:"$'\n'"Error: Failed opening required '$apps/calendar/composer/../vendor/autoload.php' (include_path='/var/www/html/apps:$apps') in $apps/calendar/composer/autoload.php:1"$'\n'"$trace"
+  fatal=$'PHP Fatal error:  Class OCA\\DemoApp\\AppInfo\\Application contains 2 abstract methods and must therefore be declared abstract or implement the remaining methods in '"$apps/demo_app/lib/AppInfo/Application.php on line 1"$'\n'"$trace"
+  # broken_run ARGS...: a start with these switches; $said is what the hook left for root
+  broken_run() { rm -f "$broken"; cfg_reset "$NCW_BASE"; nc_run "$hook" "$@"; said="$(cat "$broken" 2>/dev/null || echo none)"; }
+  broken_run "FAKE_BROKEN_OUT=$cut"
+  eq '1 calendar' "$NC_RC $said" 'files missing: exit status 1, and the app is named'
+  contains 'so Nextcloud is not started. occ said: An unhandled exception has been thrown: / Error: Failed opening required' "$NC_ERR" 'files missing: the error line as before'
+  eq 'status --output=json --no-warnings' "$(cat "$NCW_LOG")" 'files missing: occ was asked for the status, and nothing else (the app is not switched off)'
+  broken_run "FAKE_BROKEN_ERR=$fatal"
+  eq '1 demo_app' "$NC_RC $said" 'a class that PHP refuses: exit status 1, and the app is named (occ says it only on stderr)'
+  contains "$fatal" "$NC_ERR" "a class that PHP refuses: occ's stderr is still in the log, whole"
+  broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"TypeError: x(): two lines"$'\n'"of text in $apps/my-app2/lib/A.php:3"$'\n'"$trace"$'\n\n'"Next Error: y in $apps/other/lib/B.php:4"$'\n'"$trace"
+  eq '1 my-app2' "$NC_RC $said" 'a message of two lines, and an error that follows from it: the first one counts'
+  broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"Error: Failed opening required '$apps/away/lib/A.php' in $apps/calendar/lib/B.php:1"$'\n'"$trace"
+  eq '1 calendar' "$NC_RC $said" 'two apps in one error: the one whose code ran'
+
+  echo ' every other failure of occ leaves nothing for root, and ends as before'
+  broken_run FAKE_OCC_DEAD=1
+  eq '1 none' "$NC_RC $said" 'the database is away'
+  broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"Doctrine\\DBAL\\Exception: gone away in /var/www/html/lib/private/DB/Connection.php:236"$'\n'"Stack trace:"$'\n'"#0 $apps/calendar/lib/AppInfo/Application.php(12): query()"
+  eq '1 none' "$NC_RC $said" 'the database goes away while an app asks it: the app is only in the stack trace'
+  broken_run "FAKE_BROKEN_ERR=PHP Warning:  foo in $apps/calendar/lib/A.php on line 3"
+  eq '1 none' "$NC_RC $said" 'a warning that names an app is no error'
+  broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"Error: x in /var/www/html/apps/files/lib/A.php:3"$'\n'"$trace"
+  eq '1 none' "$NC_RC $said" "an app of the image's own (apps/)"
+  broken_run FAKE_BROKEN_OUT=x "FAKE_BROKEN_ERR=x"
+  eq '1 none' "$NC_RC $said" 'an occ that says something else'
+  broken_run "FAKE_STATUS_JSON=$healthy"
+  eq '0 none' "$NC_RC $said" 'an occ that works'
+  : > /run/clouve/restore-cut-off
+  broken_run "FAKE_BROKEN_OUT=$cut"
+  eq '0 none' "$NC_RC $said" 'a restore was cut off: the start goes on, as before'
+  rm -f /run/clouve/restore-cut-off
+
+  echo ' a folder whose name is no app id: nothing of it is run, and nothing is left for root'
+  rm -f /tmp/ran
+  for odd in 'x$(touch /tmp/ran)' 'x`touch /tmp/ran`' 'x;touch /tmp/ran;' '..' '.hidden' 'Calendar' 'two words' '-rf' '_x' 'x_' '9x' "x'y" 'x"y' $'x\ty' 'é' "$(printf 'a%.0s' {1..33})" '*' 'a[$(touch /tmp/ran)]'; do
+    broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"Error: Failed opening required '$apps/calendar/x' in $apps/$odd/lib/A.php:3"$'\n'"$trace"
+    eq '1 none' "$NC_RC $said" "$(printf 'custom_apps/%q' "$odd")"
+  done
+  eq no "$([[ -e /tmp/ran ]] && echo yes || echo no)" 'nothing in a name was run'
+  rm -rf /run/clouve/tmp
+  broken_run "FAKE_BROKEN_OUT=$cut"
+  eq '1 none' "$NC_RC $said" 'the note for root cannot be written: exit status 1, as before'
+
+  echo " an error that names no file of the app's, only a class of it that isn't there (D506-89)"
+  mkdir -p /run/clouve/tmp
+  local class
+  # app_dir FOLDER INFO: a folder in custom_apps/ whose info.xml holds INFO; without INFO it has no info.xml
+  app_dir() { rm -rf "${apps:?}/$1"; mkdir -p "$apps/$1/appinfo"; if [[ $# -gt 1 ]]; then printf '%s' "$2" > "$apps/$1/appinfo/info.xml"; fi; }
+  # info [TAGS]: a whole info.xml with TAGS in it
+  info() { printf '<?xml version="1.0"?>\n<info>\n\t<id>x</id>\n\t%s\n</info>\n' "${1-}"; }
+  # lost CLASS: the real occ's text, of Nextcloud 35.0.2, for a class that is missing in a command of the app's
+  lost() { printf '%s\n' 'An unhandled exception has been thrown:' "OC\\AppFramework\\Utility\\QueryNotFoundException: Could not resolve $1! Class \"$1\" does not exist in /var/www/html/lib/private/AppFramework/Utility/SimpleContainer.php:140" "$trace"; }
+  local NC_RUN_KEEP_APPS=1 # nc_run leaves these folders where they are
+  rm -rf "$apps"
+  app_dir calendar "$(info '<namespace>Calendar</namespace>')"
+  app_dir contacts "$(info)"
+  app_dir groupfolders "$(info '<namespace>GroupFolders</namespace>')"
+  for class in ACL\\ACLManagerFactory Folder\\FolderManager ACL\\RuleManager; do
+    broken_run "FAKE_BROKEN_OUT=$(lost "OCA\\GroupFolders\\$class")"
+    eq '1 groupfolders' "$NC_RC $said" "a cut copy of Team folders, without $class: the app is named"
+  done
+  broken_run "FAKE_BROKEN_ERR=PHP Fatal error:  Uncaught Error: Interface \"OCA\\GroupFolders\\Folder\\I\" not found in /var/www/html/lib/private/A.php:12"$'\n'"$trace"
+  eq '1 groupfolders' "$NC_RC $said" "PHP's own words for an interface that isn't there, on stderr"
+  broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"OCP\\AppFramework\\QueryException: Could not resolve OCA\\GroupFolders\\A! Class can not be instantiated in /var/www/html/lib/private/A.php:136"$'\n'"$trace"
+  eq '1 groupfolders' "$NC_RC $said" 'a class that Nextcloud could not make'
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\Contacts\A')"
+  eq '1 contacts' "$NC_RC $said" "an info.xml without a namespace: the folder's name with a capital first letter"
+  app_dir group_folders2 "$(info)"
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\GroupFolders2\A')"
+  eq '1 none' "$NC_RC $said" "a whole info.xml without a namespace: only that name counts, as in Nextcloud"
+  rm -rf "$apps/group_folders2"
+  app_dir groupfolders "$(info $'<namespace>\n\t\tGroupFolders </namespace>')"
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\GroupFolders\A')"
+  eq '1 groupfolders' "$NC_RC $said" 'white space around the namespace'
+
+  echo ' an info.xml that is missing, empty or cut off, as after a full disk'
+  app_dir groupfolders
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\GroupFolders\A')"
+  eq '1 groupfolders' "$NC_RC $said" "no info.xml: the folder's name, in small letters"
+  app_dir groupfolders ''
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\GroupFolders\A')"
+  eq '1 groupfolders' "$NC_RC $said" 'an empty info.xml'
+  app_dir groupfolders $'<?xml version="1.0"?>\n<info>\n\t<id>groupf'
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\GroupFolders\A')"
+  eq '1 groupfolders' "$NC_RC $said" 'an info.xml that is cut off before the namespace'
+  app_dir my-tool_2 $'<info><namespace>Toolbox</namespace><desc'
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\Toolbox\A')"
+  eq '1 my-tool_2' "$NC_RC $said" 'an info.xml that is cut off after the namespace: the namespace still counts'
+  app_dir my-tool_2
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\My_Tool2\A')"
+  eq '1 my-tool_2' "$NC_RC $said" 'no info.xml: - and _ do not count'
+  rm -rf "$apps/my-tool_2"
+  app_dir groupfolders
+  mkfifo "$apps/groupfolders/appinfo/info.xml"
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\GroupFolders\A')"
+  eq '1 groupfolders' "$NC_RC $said" 'a pipe in its place: the start does not wait for it'
+  app_dir groupfolders "$(info '<namespace>GroupFolders</namespace>')"
+
+  echo ' a class that leads to no app, or to more than one, leaves nothing for root'
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\Files\A')"
+  eq '1 none' "$NC_RC $said" "an app of the image's own has no folder in custom_apps/"
+  app_dir groupfolders-old "$(info '<namespace>GroupFolders</namespace>')"
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\GroupFolders\A')"
+  eq '1 none' "$NC_RC $said" 'two folders with the same namespace'
+  rm -rf "$apps/groupfolders-old"
+  app_dir .groupfolders.moved-aside "$(info '<namespace>GroupFolders</namespace>')"
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\GroupFolders\A')"
+  eq '1 groupfolders' "$NC_RC $said" 'the folder that the repair moved away does not count beside the new one'
+  mv "$apps/groupfolders" /tmp/groupfolders
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\GroupFolders\A')"
+  eq '1 none' "$NC_RC $said" 'nor alone'
+  mv /tmp/groupfolders "$apps/groupfolders"
+  rm -rf "$apps/.groupfolders.moved-aside"
+  app_dir Toolbox "$(info '<namespace>Toolbox</namespace>')"
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\Toolbox\A')"
+  eq '1 none' "$NC_RC $said" 'a folder whose name is no app id'
+  rm -rf "$apps/Toolbox"
+  broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"OC\\X: Could not resolve OCA\\Calendar\\A! Class \"OCA\\GroupFolders\\B\" does not exist in /var/www/html/lib/private/A.php:1"$'\n'"$trace"
+  eq '1 none' "$NC_RC $said" 'the classes of two apps in one error'
+  broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"Error: Class \"OCA\\GroupFolders\\B\" not found in $apps/calendar/lib/A.php:3"$'\n'"$trace"
+  eq '1 calendar' "$NC_RC $said" 'a file under custom_apps/ comes first'
+  broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"Error: Class \"OCA\\GroupFolders\\B\" not found in $apps/.x/lib/A.php:3"$'\n'"$trace"
+  eq '1 none' "$NC_RC $said" 'also a file whose folder is no app id: the class does not count then'
+  broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"Exception: gone in /var/www/html/lib/private/A.php:1"$'\n'"Stack trace:"$'\n'"#0 A.php(1): x('Class \"OCA\\GroupFolders\\B\" does not exist')"
+  eq '1 none' "$NC_RC $said" 'a class in the stack trace only'
+  broken_run "FAKE_BROKEN_OUT=An unhandled exception has been thrown:"$'\n'"TypeError: x(): Argument #1 must be of type OCA\\GroupFolders\\B, null given in /var/www/html/lib/private/A.php:1"$'\n'"$trace"
+  eq '1 none' "$NC_RC $said" 'a class that is named, but not as missing'
+
+  echo ' a namespace that is no name: nothing of it is run, and nothing is left for root, also when an info.xml has the same'
+  rm -f /tmp/ran
+  for odd in 'x$(touch${IFS}/tmp/ran)' 'x`touch${IFS}/tmp/ran`' 'x;touch${IFS}/tmp/ran;' '*' '[A-Z]*' '..' '.' '-rf' '_x' '9x' "x'y" 'x&y' 'x/y' 'é' "$(printf 'A%.0s' {1..65})" 'a[$(touch${IFS}/tmp/ran)]'; do
+    app_dir oddapp "$(info "<namespace>$odd</namespace>")"
+    broken_run "FAKE_BROKEN_OUT=$(lost "OCA\\$odd\\A")"
+    eq '1 none' "$NC_RC $said" "$(printf 'OCA\\%q' "$odd")"
+  done
+  app_dir oddapp "$(info '<namespace>$(touch /tmp/ran)</namespace>')"
+  broken_run "FAKE_BROKEN_OUT=$(lost 'OCA\GroupFolders\A')"
+  eq '1 groupfolders' "$NC_RC $said" "an odd info.xml of another app is only text"
+  eq no "$([[ -e /tmp/ran ]] && echo yes || echo no)" 'nothing of a namespace was run'
+  eq 'calendar contacts groupfolders oddapp' "$(ls "$apps" | paste -sd ' ')" 'the folders were there in every run, and the hook moved none of them'
+  NC_RUN_KEEP_APPS=''
+  rm -rf /run/clouve/tmp # the last note for root: a later section looks at what is left in this folder
 
   echo ' occ prints the JSON and then exits with an error'
   cfg_reset "$NCW_BASE"
@@ -4447,7 +4897,19 @@ section_lib_markers() {
   eq /var/www/html/data/clouve-backups/RESTORE-IN-PROGRESS "$restore" 'restore: in the backups folder of the data folder'
   eq /var/www/html/data/clouve-backups/BACKUP-IN-PROGRESS "$backup" 'backup: next to it'
   eq /run/clouve/restore-cut-off "$note" "restore-note: in /run/clouve, which www-data can read"
+  eq /run/clouve/plain-start "$(nc_marker_path plain-start)" 'plain-start: in /run/clouve, which only root can write to'
+  eq /var/www/html/custom_apps/.clouve-installing-calendar "$(nc_marker_path installing calendar)" 'installing: one for each app, next to its folder'
   eq '' "$(nc_marker_path other)" 'any other name: nothing'
+
+  echo ' nc_note_plain_start'
+  nc_note_plain_start on
+  eq 'root:root 644' "$(stat -c '%U:%G %a' /run/clouve/plain-start 2>&1)" "on: the note is there, and root's"
+  nc_note_plain_start on
+  eq 0 "$?" 'on, with a note that a dead start left: status 0'
+  nc_note_plain_start off
+  eq no "$(exists /run/clouve/plain-start)" 'off: it is gone'
+  nc_note_plain_start off
+  eq 0 "$?" 'off without a note: status 0'
 
   echo ' nc_restore_cut_off and nc_note_restore_marker'
   nc_restore_cut_off
@@ -5130,6 +5592,19 @@ real_cfg_set() {
   runuser -u www-data -- env "CHANGES=$1" php -r 'include "/var/www/html/config/config.php"; foreach (json_decode((string) getenv("CHANGES"), true) as $k => $v) { if ($v === null) { unset($CONFIG[$k]); } else { $CONFIG[$k] = $v; } } file_put_contents("/var/www/html/config/config.php", "<?php\n\$CONFIG = " . var_export($CONFIG, true) . ";\n");'
 }
 
+# real_install: a new Nextcloud on SQLite, by the official entrypoint
+real_install() {
+  echo ' the official entrypoint installs Nextcloud'
+  find /var/www/html -mindepth 1 -delete
+  if ! NEXTCLOUD_UPDATE=1 SQLITE_DATABASE=ncdb NEXTCLOUD_ADMIN_USER=admin NEXTCLOUD_ADMIN_PASSWORD=throwaway-admin-1 \
+       /entrypoint.sh true >"$WORK/real-install.log" 2>&1; then
+    fail 'the official entrypoint could not install Nextcloud'
+    tail -n 15 "$WORK/real-install.log" | sed 's/^/       /'
+    return 1
+  fi
+  pass 'the official entrypoint installed Nextcloud'
+}
+
 # shellcheck disable=SC2016  # PHP code, not shell
 section_real_occ() {
   local hook="$HOOKS/before-starting/10-clouve.sh" conf=/var/www/html/config/config.php lock=/var/www/html/nextcloud-init-sync.lock
@@ -5137,15 +5612,7 @@ section_real_occ() {
   need_script "$CONFIG_SH" || return 0
   need_script "$hook" || return 0
 
-  echo ' the official entrypoint installs Nextcloud'
-  find /var/www/html -mindepth 1 -delete
-  if ! NEXTCLOUD_UPDATE=1 SQLITE_DATABASE=ncdb NEXTCLOUD_ADMIN_USER=admin NEXTCLOUD_ADMIN_PASSWORD=throwaway-admin-1 \
-       /entrypoint.sh true >"$WORK/real-install.log" 2>&1; then
-    fail 'the official entrypoint could not install Nextcloud'
-    tail -n 15 "$WORK/real-install.log" | sed 's/^/       /'
-    return 0
-  fi
-  pass 'the official entrypoint installed Nextcloud'
+  real_install || return 0
   # What the root entrypoint makes ready: the private folder, and a lock file that is www-data's. www-data cannot open a
   # root-owned file in /var/www/html (sticky and world-writable in the official image) when fs.protected_regular is on.
   install -d -o www-data -g www-data -m 700 /run/clouve/tmp
@@ -5306,7 +5773,7 @@ section_real_occ() {
   lacks Fontconfig "$NC_OUT$NC_ERR" 'post-installation: no Fontconfig error'
   eq /var/www "$REAL_SEEN_HOMES" 'post-installation: HOME=/var/www for every call'
   lacks s3cret "$REAL_SEEN_CALLS" 'post-installation: no occ command line holds the database password'
-  eq $'app:install calendar\napp:getpath calendar\napp:install contacts\napp:getpath contacts\napp:install groupfolders\napp:getpath groupfolders' \
+  eq $'app:install calendar --keep-disabled\napp:getpath calendar\napp:install contacts --keep-disabled\napp:getpath contacts\napp:install groupfolders --keep-disabled\napp:getpath groupfolders' \
      "$(printf '%s\n' "$REAL_SEEN_CALLS" | grep -E '^app:(install|getpath|enable) ')" 'post-installation: with no app store, app:getpath finds none of the three apps, so app:enable never runs'
   for row in 'maintenance_window_start|1' 'trashbin_retention_obligation|auto, 30' 'versions_retention_obligation|auto, 365' \
              'files_external_allow_create_new_local|false' 'updatechecker|false' 'serverid|1'; do
@@ -5510,6 +5977,118 @@ section_real_occ() {
   rm -rf /var/www/html/data/clouve-backups
 }
 
+# --- first-apps.php ----------------------------------------------------------------
+# first_apps ARGS...: the script as the hook runs it, as www-data: R_RC, R_OUT and R_ERR
+first_apps() {
+  R_OUT="$(runuser -u www-data -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/var/www PHP_MEMORY_LIMIT=512M PHP_UPLOAD_LIMIT=512M \
+    php -d display_errors=stderr "$INSTALLER/first-apps.php" "$@" 2>"$WORK/real.err" </dev/null)"
+  R_RC=$?
+  R_ERR="$(cat "$WORK/real.err")"
+}
+# real_sql STATEMENT...: on the SQLite install's database, as www-data; the last one's rows
+# shellcheck disable=SC2016  # PHP code, not shell
+real_sql() {
+  runuser -u www-data -- php -r '$db = new PDO("sqlite:/var/www/html/data/ncdb.db"); $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION); foreach (array_slice($argv, 1) as $q) { $s = $db->query($q); } foreach ($s->fetchAll(PDO::FETCH_NUM) as $r) { echo implode("|", $r), "\n"; }' -- "$@"
+}
+section_real_first_apps() {
+  local app=/var/www/html/custom_apps/calendar both='oc_calendar_appt_bookings oc_calendar_appt_configs' f row label sql why n
+  if [[ ! -r "$INSTALLER/first-apps.php" ]]; then fail 'first-apps.php is there'; return 0; fi
+  real_install || return 0
+
+  echo ' tables: what a stopped app:install of Calendar left goes'
+  # appt_tables: which of the two there are. left_behind: both, empty, with nothing recorded of Calendar.
+  appt_tables() { real_sql "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'oc_calendar_appt%' ORDER BY name" | paste -sd ' '; }
+  left_behind() {
+    real_sql 'DROP TABLE IF EXISTS oc_calendar_appt_configs' 'DROP TABLE IF EXISTS oc_calendar_appt_bookings' "DELETE FROM oc_migrations WHERE app = 'calendar'" \
+      "DELETE FROM oc_appconfig WHERE appid = 'calendar'" 'CREATE TABLE oc_calendar_appt_configs (id INTEGER, name TEXT)' 'CREATE TABLE oc_calendar_appt_bookings (id INTEGER, name TEXT)'
+  }
+  left_behind
+  n="$(real_sql "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'")"
+  matches '^[1-9][0-9]*$' "$(real_sql "SELECT COUNT(*) FROM oc_migrations")" 'sanity check: other migrations are recorded, and none of them counts for Calendar'
+  first_apps tables calendar
+  eq '0|oc_calendar_appt_configs, oc_calendar_appt_bookings|' "$R_RC|$R_OUT|$R_ERR" 'both empty and nothing recorded: status 0, and their names'
+  eq "$((n - 2))|" "$(real_sql "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'")|$(appt_tables)" 'those two have gone, and no other table (Calendar shares its name with tables of Nextcloud itself)'
+  first_apps tables calendar
+  eq '0||' "$R_RC|$R_OUT|$R_ERR" 'none there: status 0, and nothing printed'
+  left_behind
+  real_sql 'DROP TABLE oc_calendar_appt_bookings'
+  first_apps tables calendar
+  eq '0|oc_calendar_appt_configs|' "$R_RC|$R_OUT|$(appt_tables)" 'stopped after the first table: that one goes'
+
+  echo ' tables: any one of these keeps them'
+  while IFS='|' read -r label sql why; do
+    left_behind
+    real_sql "$sql"
+    first_apps tables calendar
+    eq "3|the tables of calendar stay: $why|$both" "$R_RC|$R_OUT|$(appt_tables)" "$label: status 3, and both tables stay"
+  done <<'EOF'
+a migration of Calendar is recorded|INSERT INTO oc_migrations (app, version) VALUES ('calendar', '2040Date20210908101001')|migrations of it are recorded
+Calendar has an installed_version|INSERT INTO oc_appconfig (appid, configkey, configvalue) VALUES ('calendar', 'installed_version', '6.7.2')|it has an installed_version
+the first table has a row|INSERT INTO oc_calendar_appt_configs VALUES (1, 'a')|one of them has rows
+the second table has a row, and the first is empty|INSERT INTO oc_calendar_appt_bookings VALUES (1, 'a')|one of them has rows
+EOF
+  eq 1 "$(real_sql 'SELECT COUNT(*) FROM oc_calendar_appt_bookings')" 'the row is still there'
+
+  echo ' tables: nothing else is touched, and no answer is no permission'
+  left_behind
+  for row in contacts groupfolders calenda; do
+    first_apps tables "$row"
+    eq "0|||$both" "$R_RC|$R_OUT|$R_ERR|$(appt_tables)" "$row has no such tables: status 0, nothing printed, and Calendar's stay"
+  done
+  for row in '' 'calendar;x' '../calendar'; do
+    first_apps tables "$row"
+    eq "2||$both" "$R_RC|$R_OUT|$(appt_tables)" "an app called '$row': status 2"
+  done
+  php "$INSTALLER/first-apps.php" tables calendar >"$WORK/root.out" 2>&1
+  eq "2|first-apps.php: run it as www-data, not as root|$both" "$?|$(cat "$WORK/root.out")|$(appt_tables)" "root is refused: it doesn't run Nextcloud's code"
+  cp -p /var/www/html/config/config.php "$WORK/config.php.good"
+  real_cfg_set '{"dbtype":"mysql","dbhost":"old.invalid","dbname":"old","dbuser":"old","dbpassword":"old-pass"}'
+  first_apps tables calendar
+  matches '^[1-9][0-9]*\|$' "$R_RC|$R_OUT" 'the database is away: an error, and nothing on stdout'
+  lacks '|3|' "|$R_RC|" 'and not the status that says that the tables stay for a reason'
+  lacks old-pass "$R_ERR" 'and no password in it'
+  first_apps whole calendar
+  matches '^[1-9]' "$R_RC" 'the database is away: no copy passes'
+  cp -p "$WORK/config.php.good" /var/www/html/config/config.php
+
+  echo ' whole: which copies pass'
+  # A shipped app has a signature that is good under any name, so a copy of one stands in for Calendar here.
+  new_copy() { rm -rf "$app"; cp -r /var/www/html/apps/viewer "$app"; chown -R www-data:www-data "$app"; }
+  # check_copy WANT LABEL: the script's status (0 or not), and no result of it stays in Nextcloud
+  check_copy() {
+    first_apps whole calendar
+    eq "$1" "$R_RC" "$2: status $1"
+    real_capture config:app:get core oc.integritycheck.checker
+    eq 1 "$R_RC" "$2: no result stays for the admin's overview page"
+  }
+  new_copy
+  f="$(find "$app/js" -type f -name '*.mjs' -size +0 | LC_ALL=C sort | head -n 1)"
+  matches '^/var/www/html/custom_apps/calendar/js/.' "$f" 'sanity check: the copy has a file to spoil'
+  check_copy 0 'a whole copy'
+  first_apps whole calendar
+  eq '||' "$R_OUT|$R_ERR|" 'a whole copy: nothing printed'
+  : > "$f"
+  first_apps whole calendar
+  eq "first-apps.php: calendar: INVALID_HASH: ${f#"$app"/}" "$R_ERR" 'an empty file: stderr names it'
+  check_copy 1 'an empty file, as a full disk leaves it'
+  rm "$f"
+  check_copy 1 'a file that is missing'
+  new_copy
+  echo more > "$app/more.txt"
+  check_copy 0 "a file that the signature doesn't name"
+  : > "$f"
+  check_copy 1 "a file that the signature doesn't name, and an empty one"
+  new_copy
+  : > "$app/appinfo/signature.json"
+  check_copy 1 'an empty signature file'
+  rm "$app/appinfo/signature.json"
+  check_copy 1 'no signature file'
+  real_capture integrity:check-app calendar
+  eq 0 "$R_RC" 'sanity check: occ integrity:check-app passes that one, so the start cannot use it alone'
+  rm -rf "$app"
+  check_copy 1 'no copy at all'
+}
+
 # ----------------------------------------------------------------------------
 # 4. Run the sections
 # ----------------------------------------------------------------------------
@@ -5548,6 +6127,7 @@ run_section "hooks: before-starting finishes cut-off post-upgrade steps"  sectio
 run_section "hooks: the set"                                              section_hook_files
 if [[ -z "${NC_TEST_SKIP_REAL:-}" ]]; then
   run_section "the real occ: the scripts against a SQLite install"          section_real_occ
+  run_section "first-apps.php: a copy's check, and Calendar's tables"       section_real_first_apps
 fi
 
 finish

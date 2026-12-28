@@ -267,8 +267,9 @@ for name, svc in doc["services"].items():
     shell.append("KIT_PROBE_PATH[%s]=%s" % (key, shlex.quote(str(hc.get("path", "")))))
     shell.append("KIT_PROBE_TIMEOUT[%s]=%d" % (key, int(hc.get("timeout", 1))))
     delay, every, fails = int(hc.get("initialDelay", 0)), int(hc.get("interval", 10)), int(hc.get("failureThreshold", 3))
-    # The budget is the one tests/new-disk-start.test.sh gives a container. The last probe before the platform
-    # restarts the container runs earlier: the first after initialDelay, then one every interval.
+    # The budget is the one tests/new-disk-start.test.sh gives a container: the time a version published before 5.0.6
+    # has. There, the last probe before the platform restarts the container runs earlier: the first after initialDelay,
+    # then one every interval. Since 5.0.6 the platform allows longer.
     shell.append("KIT_PROBE_BUDGET[%s]=%d" % (key, delay + fails * every))
     shell.append("KIT_PROBE_LAST[%s]=%d" % (key, delay + (fails - 1) * every))
 write(os.path.join(work, tag + ".sh"), "\n".join(shell) + "\n")

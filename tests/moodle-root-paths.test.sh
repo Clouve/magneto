@@ -252,7 +252,7 @@ fi
 # From 5.0.3 install.sh runs install.php through as_site_user (site-user.sh: www-data, with none of the start's
 # passwords in its environment; tests/admin-password.test.sh checks what the helper passes on).
 install_php="$(code_lines "$INSTALLER/install.sh" | grep -E 'as_site_user|php -r|reap_www_data')"
-if grep -q 'as_site_user php -r' <<< "$install_php" && grep -q 'site-user.sh' "$INSTALLER/install.sh" &&
+if grep -qE 'as_site_user (\$\{limit\[@\]\+"\$\{limit\[@\]\}"\} )?php -r' <<< "$install_php" && grep -q 'site-user.sh' "$INSTALLER/install.sh" &&
     grep -q 'reap_www_data' <<< "$install_php"; then
   pass "install.sh runs install.php as www-data without CLOUVE_OPS_PASSWORD (as_site_user), then ends what it left"
 else
@@ -329,9 +329,10 @@ else
 fi
 # The entrypoint: after a step that ran the site's PHP, clouve/ and clouve/installed/ are checked again (a link the
 # step left there is removed, not followed) before root writes the stamp or a marker there.
-for step in 'reap_www_data "the install"' 'reap_www_data "purge_caches.php"' 'reap_www_data "the upgrade"'; do
-  next="$(STEP="$step" awk '/^[[:space:]]*(#|$)/ { next } want { print; exit } index($0, ENVIRON["STEP"]) { want = 1 }' \
-    "$ENTRYPOINT")"
+# (An install from the ready-made database that failed is cleared first, by the redo, which makes the site's folder empty.)
+for step in 'redo_cut_install after-ready' 'reap_www_data "the install"' 'reap_www_data "purge_caches.php"' 'reap_www_data "the upgrade"'; do
+  next="$(STEP="$step" awk '/^[[:space:]]*(#|$|fi$)/ { next } want { line = $0; want = 0 } index($0, ENVIRON["STEP"]) { want = 1; line = "" }
+    END { print line }' "$ENTRYPOINT")"
   if [[ "$next" =~ ^[[:space:]]*stamp_folders\ \"\$MOODLE_INSTALL_PATH\"[[:space:]]*$ ]]; then
     pass "the entrypoint checks clouve/ and clouve/installed/ again after: $step"
   else
@@ -613,7 +614,8 @@ run_swapped "rm" '\.vendor\.' "$STATE"
 check "clouve/installed swapped for a link as an earlier start's leftovers are removed: the shim ran" '[ -e /w/rv/flag ]'
 check "  nothing outside changes or goes" '[ "$(listing "$OUT")" = "$before" ]'
 INNER
-out="$(docker run --rm --network none -v "$WORK:/w" --entrypoint bash "$BASE_IMAGE" /w/rv/cases.sh 2>&1)"
+# A script that dies on the way (an unset variable) says neither PASS nor FAIL, here and in the three below: its status does.
+out="$(docker run --rm --network none -v "$WORK:/w" --entrypoint bash "$BASE_IMAGE" /w/rv/cases.sh 2>&1)" || out+=$'\nFAIL cases.sh: it died before its last check'
 while IFS= read -r line; do
   case "$line" in
     "PASS "*) pass "${line#PASS }" ;;
@@ -632,6 +634,7 @@ cp "$INSTALLER/moodle-cron.sh" "$WORK/rv/installer/moodle-cron.sh"
 if [ -f "$INSTALLER/www-data.sh" ]; then cp "$INSTALLER/www-data.sh" "$WORK/rv/installer/www-data.sh"; fi
 if [ -f "$INSTALLER/site-user.sh" ]; then cp "$INSTALLER/site-user.sh" "$WORK/rv/installer/site-user.sh"; fi
 cp "$INSTALLER/time-zone.php" "$WORK/rv/installer/time-zone.php"
+cp "$INSTALLER/site-names.php" "$WORK/rv/installer/site-names.php"
 cat > "$WORK/rv/units.sh" <<'INNER'
 #!/bin/bash
 set -uo pipefail
@@ -891,9 +894,23 @@ echo "install.sh"
 # could write moodledata (a new disk: root's top folder), and leaves a detached process behind. From 5.0.3 the two
 # passwords come on install.sh's stdin, as the entrypoint writes them, and are in no environment; install.php
 # compares them with copies in files of root's that www-data can read. cfg.php, which sets the time zone after it
-# (release 5.0.4, D504-55), records who ran it with what, and leaves a process too.
+# (release 5.0.4, D504-55), records who ran it with what, and leaves a process too. So does the site's config.php, which
+# site-names.php loads between the two to set the admin's name (release 5.0.6).
 mkdir -p /pkg /site/admin/cli /data
-cp /w/rv/installer/time-zone.php /pkg/time-zone.php
+cp /w/rv/installer/time-zone.php /w/rv/installer/site-names.php /pkg/
+cat > /site/config.php <<'PHP'
+<?php
+define('PARAM_NOTAGS', 'notags');
+function clean_param($value, $type) { return $value; }
+function get_admin() { return (object) ['id' => 2]; }
+$DB = new class {
+    function update_record($table, $row) {
+        file_put_contents('/tmp/names-result', posix_geteuid() . ' ' . (getenv('CLOUVE_OPS_PASSWORD') === false ? 'no-ops' : 'ops')
+            . " $table $row->id $row->firstname, $row->lastname\n");
+        exec('setsid -f sh -c \'echo $$ > /tmp/names-left; exec sleep 300\' > /dev/null 2>&1 < /dev/null');
+    }
+};
+PHP
 cat > /site/admin/cli/cfg.php <<'PHP'
 <?php
 file_put_contents('/tmp/cfg-result', posix_geteuid() . ' ' . (getenv('CLOUVE_OPS_PASSWORD') === false ? 'no-ops' : 'ops')
@@ -924,7 +941,7 @@ printf '%s' "$DB_PASSWORD" > /tmp/t-db
 printf '%s' "$MOODLE_PASSWORD" > /tmp/t-admin
 chmod 644 /tmp/t-db /tmp/t-admin
 export DB_HOST=db DB_NAME=moodle DB_USER=moodle MOODLE_INSTALL_PATH=/site MOODLEDATA_PATH=/data MOODLE_PACKAGE_INSTALLER=/pkg
-export MOODLE_TIMEZONE=Europe/London
+export MOODLE_TIMEZONE=Europe/London MOODLE_FULLNAME="Ada King Lovelace"
 rm -f /tmp/leak/found-*
 pollers 3
 out="$(printf '%s\n%s\n' "$MOODLE_PASSWORD" "$DB_PASSWORD" | bash /w/rv/installer/install.sh 2>&1)"
@@ -941,6 +958,12 @@ left="$(cat /tmp/install-left 2>/dev/null)"
 check "the process install.php left is gone" \
   '[ -n "$left" ] && { [ ! -d "/proc/$left" ] || grep -q "^State:[[:space:]]*Z" "/proc/$left/status"; }'
 check "the log says so" 'grep -qE "^\[clouve-www-data\] install.php: stopped [1-9][0-9]* process" <<< "$out"'
+check "site-names.php loads the site's config.php as www-data, without CLOUVE_OPS_PASSWORD, and sets the admin's name" \
+  '[ "$(cat /tmp/names-result 2>/dev/null)" = "$WWW no-ops user 2 Ada King, Lovelace" ]'
+left="$(cat /tmp/names-left 2>/dev/null)"
+check "the process it left is gone, and the log says so" \
+  '[ -n "$left" ] && { [ ! -d "/proc/$left" ] || grep -q "^State:[[:space:]]*Z" "/proc/$left/status"; } &&
+    grep -qE "^\[clouve-www-data\] site-names.php: stopped [1-9][0-9]* process" <<< "$out"'
 check "cfg.php runs as www-data, without CLOUVE_OPS_PASSWORD, with the time zone" \
   '[ "$(cat /tmp/cfg-result 2>/dev/null)" = "$WWW no-ops --name=timezone --set=Europe/London" ]'
 left="$(cat /tmp/cfg-left 2>/dev/null)"
@@ -965,8 +988,9 @@ found="$(leaks)"
 check "pollers see CLOUVE_OPS_PASSWORD in no process of the cron run" '[ -z "$found" ]'
 [ -z "$found" ] || echo "$found" | head -n 3
 reap_www_data "the cron test" 2>/dev/null
+exit 0
 INNER
-out="$(docker run --rm --network none -v "$WORK:/w" --entrypoint bash "$BASE_IMAGE" /w/rv/units.sh 2>&1)"
+out="$(docker run --rm --network none -v "$WORK:/w" --entrypoint bash "$BASE_IMAGE" /w/rv/units.sh 2>&1)" || out+=$'\nFAIL units.sh: it died before its last check'
 while IFS= read -r line; do
   case "$line" in
     "PASS "*) pass "${line#PASS }" ;;
@@ -1061,7 +1085,7 @@ else
   judge "the README's Permission Issues step"
 fi
 INNER
-out="$(docker run --rm --network none -v "$WORK:/w" --entrypoint bash "${IMAGE[moodle]}" /w/rv/race.sh 2>&1)"
+out="$(docker run --rm --network none -v "$WORK:/w" --entrypoint bash "${IMAGE[moodle]}" /w/rv/race.sh 2>&1)" || out+=$'\nFAIL race.sh: it died before its last check'
 while IFS= read -r line; do
   case "$line" in
     "PASS "*) pass "${line#PASS }" ;;
@@ -1238,7 +1262,7 @@ check "the previous code is gone" '[ ! -e "$SITE/clouve/upgrade-previous" ] && [
 
 check "nothing outside the volumes changed in any case (/usr/local/sbin, /etc, /opt)" '[ "$(outside)" = "$BEFORE" ]'
 INNER
-out="$(docker run --rm --network none -v "$WORK:/w" --entrypoint bash "${IMAGE[moodle]}" /w/rv/upgrade-cases.sh 2>&1)"
+out="$(docker run --rm --network none -v "$WORK:/w" --entrypoint bash "${IMAGE[moodle]}" /w/rv/upgrade-cases.sh 2>&1)" || out+=$'\nFAIL upgrade-cases.sh: it died before its last check'
 while IFS= read -r line; do
   case "$line" in
     "PASS "*) pass "${line#PASS }" ;;

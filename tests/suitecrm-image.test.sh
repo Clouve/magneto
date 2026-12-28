@@ -180,13 +180,15 @@ assert_eq "no command reads or writes a file of the state folder by its path" ""
 # www-data can move tmp/, with root's state folder in it, into any folder of its own. So root deletes nothing in the
 # install: every find that deletes runs as www-data (sc_clear), which can't remove root's state folder. sc_clear's
 # finds are in sc_clear_here, which runs only through sc_in_dir, in the folder sc_clear checked, so its checks and its
-# removals see one folder (D503-602). The one in sc_symfony_cache_drop runs in a shell of www-data's too. The four
-# numbers: deleting finds outside sc_clear_here that aren't sc_symfony_cache_drop's; those in sc_clear_here that are
-# not www-data's in "."; calls of sc_clear_here through sc_in_dir; other calls of it.
+# removals see one folder (D503-602). The one in sc_symfony_cache_drop runs in a shell of www-data's too, and
+# sc_install_secrets_sweep's (D506-47) removes files named config_si.php only, as www-data. The four numbers: deleting
+# finds outside sc_clear_here that aren't one of those two; those in sc_clear_here that are not www-data's in ".";
+# calls of sc_clear_here through sc_in_dir; other calls of it.
 lib_lines="$(logical "$IMAGE_DIR/installer/lib.sh")"
 clear_here="$(sed -n '/^sc_clear_here() {$/,/^}$/p' <<< "$lib_lines")"
 assert_eq "every find that deletes in the install runs as www-data, from the folder it checked" "0 0 1 0" \
   "$(grep -E -- '-exec rm' <<< "$(sed '/^sc_clear_here() {$/,/^}$/d' <<< "$lib_lines")$NL$upgrade_lines" |
+    grep -v '^ *sc_as_www find "\$SC_ROOT" -maxdepth 3 .* -prune -o -name config_si\.php ! -type d -exec rm -f -- {} + 2> /dev/null$' |
     grep -vc '^ *find cache -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2> /dev/null$') $(grep -E -- '-exec rm' <<< "$clear_here" |
     grep -vc '^ *sc_as_www find \. -mindepth 1 -maxdepth 1 "\$@" -exec rm -rf -- {} + 2> /dev/null$') $(grep -c \
     '^ *sc_in_dir "\$dir" sc_clear_here ' <<< "$lib_lines") $(grep -v '^sc_clear_here() {$' <<< "$lib_lines$NL$upgrade_lines" |

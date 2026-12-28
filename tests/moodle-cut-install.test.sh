@@ -105,7 +105,8 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 NC='\033[0m'
 FAILED=0
-pass() { printf "  ${GREEN}PASS${NC} %s\n" "$1"; }
+PASSES=0
+pass() { PASSES=$((PASSES + 1)); printf "  ${GREEN}PASS${NC} %s\n" "$1"; }
 fail() { printf "  ${RED}FAIL${NC} %s\n" "$1"; FAILED=1; }
 assert_eq() { if [[ "$2" == "$3" ]]; then pass "$1"; else
   fail "$1"; printf '       expected: %q\n       actual:   %q\n' "$2" "$3"; fi; }
@@ -964,6 +965,7 @@ need_db=false
 for c in "${CASES[@]}"; do [ "$c" = unit ] || need_db=true; done
 if [ "$need_db" = true ]; then nd_shaper_ready || exit 2; fi
 for c in "${CASES[@]}"; do
+  before=$PASSES
   case "$c" in
     unit) case_unit ;;
     no-password) case_no_password; end_site ;;
@@ -974,6 +976,8 @@ for c in "${CASES[@]}"; do
     runbook) case_runbook; end_site ;;
     window) case_window; end_site ;;
   esac
+  # A case whose function is gone or renamed says no FAIL and makes no check.
+  [ "$PASSES" -gt "$before" ] || fail "$c: the case made no check that passed"
 done
 
 echo
