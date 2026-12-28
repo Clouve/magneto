@@ -321,7 +321,7 @@ if wants cap; then
   assert_eq "each within 60 s, the ingress's read timeout" "0" "$slow"
   echo "       the slowest submit took $(awk '$1 == "submitted" {if ($2 > m) m = $2} END {print m + 0}' <<< "$burst") s"
   peak="$(cat "$peak_file")"
-  if [ "$peak" -le 41 ]; then pass "Apache ran at most 41 workers during the burst ($peak)"; else fail "Apache ran at most 41 workers during the burst ($peak)"; fi
+  if [ "$peak" -ge 1 ] && [ "$peak" -le 41 ]; then pass "Apache ran at most 41 workers during the burst ($peak)"; else fail "Apache ran at most 41 workers during the burst ($peak)"; fi
   assert_eq "nothing in the container was killed for memory" "oom_kill 0" \
     "$(docker exec "$A" sh -c 'grep "^oom_kill " /sys/fs/cgroup/memory.events' 2>/dev/null)"
   assert_eq "and the site still runs, never restarted" "true 0" "$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$A")"

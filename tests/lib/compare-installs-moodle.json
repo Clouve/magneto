@@ -1,0 +1,397 @@
+{
+  "rows": [
+    {
+      "table": "mdl_config",
+      "where": {
+        "name": "siteidentifier"
+      },
+      "column": "value",
+      "kind": "pattern",
+      "pattern": "[0-9A-Za-z]{32}[a-z0-9.-]+",
+      "must_differ": true,
+      "why": "Moodle makes an identifier for each site: 32 letters and digits, then its host."
+    },
+    {
+      "table": "mdl_config",
+      "where": {
+        "name": "calendar_exportsalt"
+      },
+      "column": "value",
+      "kind": "pattern",
+      "pattern": "[0-9A-Za-z]{60}",
+      "must_differ": true,
+      "why": "The setting's own default is random."
+    },
+    {
+      "table": "mdl_config",
+      "where": {
+        "name": "badges_badgesalt"
+      },
+      "column": "value",
+      "kind": "pattern",
+      "pattern": "badges[0-9]{10}",
+      "why": "Moodle makes it from the second in which the site course was made, so two sites can have the same."
+    },
+    {
+      "table": "mdl_config",
+      "where": {
+        "name": "themerev"
+      },
+      "column": "value",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_config",
+      "where": {
+        "name": "jsrev"
+      },
+      "column": "value",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_config",
+      "where": {
+        "name": "templaterev"
+      },
+      "column": "value",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_config",
+      "where": {
+        "name": "langrev"
+      },
+      "column": "value",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_config",
+      "where": {
+        "name": "localcachedirpurged"
+      },
+      "column": "value",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_config",
+      "where": {
+        "name": "scheduledtaskreset"
+      },
+      "column": "value",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_config_plugins",
+      "where": {
+        "plugin": "mod_lti",
+        "name": "privatekey"
+      },
+      "column": "value",
+      "kind": "pem-private-key",
+      "must_differ": true,
+      "why": "The key that signs what this site sends to other systems (LTI). Moodle makes one for each site."
+    },
+    {
+      "table": "mdl_config_plugins",
+      "where": {
+        "plugin": "enrol_lti",
+        "name": "lti_13_privatekey"
+      },
+      "column": "value",
+      "kind": "pem-private-key",
+      "must_differ": true,
+      "why": "The key that signs what this site sends to other systems (LTI). Moodle makes one for each site."
+    },
+    {
+      "table": "mdl_config_plugins",
+      "where": {
+        "plugin": "mod_lti",
+        "name": "kid"
+      },
+      "column": "value",
+      "kind": "pattern",
+      "pattern": "[0-9a-f]{20}",
+      "must_differ": true,
+      "why": "The random name of that key."
+    },
+    {
+      "table": "mdl_config_plugins",
+      "where": {
+        "plugin": "enrol_lti",
+        "name": "lti_13_kid"
+      },
+      "column": "value",
+      "kind": "pattern",
+      "pattern": "[0-9a-f]{20}",
+      "must_differ": true,
+      "why": "The random name of that key."
+    },
+    {
+      "table": "mdl_config_plugins",
+      "where": {
+        "plugin": "theme_boost",
+        "name": "themerev"
+      },
+      "column": "value",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_config_plugins",
+      "where": {
+        "plugin": "tool_mobile",
+        "name": "shownewsettings"
+      },
+      "column": "value",
+      "kind": "pattern",
+      "pattern": "1[0-9]{9}",
+      "why": "180 days after the install."
+    },
+    {
+      "table": "mdl_config_log",
+      "where": {
+        "name": "calendar_exportsalt"
+      },
+      "column": "value",
+      "kind": "pattern",
+      "pattern": "[0-9A-Za-z]{60}",
+      "must_differ": true,
+      "why": "The setting's value, in Moodle's log of settings."
+    },
+    {
+      "table": "mdl_config_log",
+      "where": {
+        "name": "badges_badgesalt"
+      },
+      "column": "value",
+      "kind": "pattern",
+      "pattern": "badges[0-9]{10}",
+      "why": "The setting's value, in Moodle's log of settings."
+    },
+    {
+      "table": "mdl_logstore_standard_log",
+      "where": {
+        "objecttable": "config_log",
+        "objectid": "1625"
+      },
+      "column": "other",
+      "kind": "pattern",
+      "pattern": "a:4:\\{s:4:\"name\";s:\\d+:\"calendar_exportsalt\";s:8:\"oldvalue\";N;s:5:\"value\";s:\\d+:\"[0-9A-Za-z]{60}\";s:6:\"plugin\";N;\\}",
+      "must_differ": true,
+      "why": "The same value, in the event of that row (objectid is the row's id in mdl_config_log)."
+    },
+    {
+      "table": "mdl_logstore_standard_log",
+      "where": {
+        "objecttable": "config_log",
+        "objectid": "341"
+      },
+      "column": "other",
+      "kind": "pattern",
+      "pattern": "a:4:\\{s:4:\"name\";s:\\d+:\"badges_badgesalt\";s:8:\"oldvalue\";N;s:5:\"value\";s:\\d+:\"badges[0-9]{10}\";s:6:\"plugin\";N;\\}",
+      "why": "The same value, in the event of that row (objectid is the row's id in mdl_config_log)."
+    },
+    {
+      "table": "mdl_user",
+      "column": "password",
+      "kind": "password-hash",
+      "must_differ": true,
+      "why": "Each hash has a salt of its own."
+    },
+    {
+      "table": "mdl_task_adhoc",
+      "column": "identityhash",
+      "kind": "sha1",
+      "must_differ": true,
+      "why": "Moodle draws one for each task it queues."
+    },
+    {
+      "table": "mdl_task_scheduled",
+      "column": [
+        "minute",
+        "hour",
+        "dayofweek"
+      ],
+      "kind": "pattern",
+      "pattern": "[0-9*/,-]+",
+      "why": "Moodle draws a site's own number where a task leaves it to chance. The test checks each field against the code."
+    },
+    {
+      "table": "mdl_task_scheduled",
+      "column": "nextruntime",
+      "kind": "int",
+      "min": 0,
+      "why": "It follows from those numbers. The test checks it against the task's own schedule."
+    },
+    {
+      "table": "mdl_mnet_host",
+      "where": {
+        "id": "1"
+      },
+      "column": "ip_address",
+      "kind": "pattern",
+      "pattern": "UNKNOWN|[0-9]{1,3}(\\.[0-9]{1,3}){3}",
+      "why": "Each container has its own address, and a host without one gets UNKNOWN."
+    },
+    {
+      "table": "mdl_course",
+      "column": "cacherev",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_analytics_models",
+      "column": [
+        "version",
+        "timecreated",
+        "timemodified"
+      ],
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_adminpresets",
+      "column": "timecreated",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_config_log",
+      "column": "timemodified",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_role_capabilities",
+      "column": "timemodified",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_upgrade_log",
+      "column": "timemodified",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_scale",
+      "column": "timemodified",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_user",
+      "column": "timemodified",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_repository_instances",
+      "column": [
+        "timecreated",
+        "timemodified"
+      ],
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_block_instances",
+      "column": [
+        "timecreated",
+        "timemodified"
+      ],
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_files",
+      "column": [
+        "timecreated",
+        "timemodified"
+      ],
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_gradepenalty_duedate_rule",
+      "column": [
+        "timecreated",
+        "timemodified"
+      ],
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_external_services",
+      "column": [
+        "timecreated",
+        "timemodified"
+      ],
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_course",
+      "column": [
+        "timecreated",
+        "timemodified"
+      ],
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_course_categories",
+      "column": "timemodified",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_logstore_standard_log",
+      "column": "timecreated",
+      "kind": "time",
+      "why": "The time of the install."
+    },
+    {
+      "table": "mdl_task_adhoc",
+      "column": [
+        "nextruntime",
+        "timecreated"
+      ],
+      "kind": "time",
+      "why": "The time of the install."
+    }
+  ],
+  "files": [
+    {
+      "path": "data/(local)?cache(/.*)?",
+      "kind": "any",
+      "why": "Moodle's caches. It makes them again whenever they are gone."
+    },
+    {
+      "path": "data/muc/config\\.php",
+      "mask": "^ *'siteidentifier' => '([^']*)',$",
+      "kind": "pattern",
+      "pattern": "[0-9a-f]{32}",
+      "must_differ": true,
+      "why": "Moodle keeps a checksum of the site's identifier with its cache settings."
+    },
+    {
+      "path": "html/clouve/installed/[0-9.]+",
+      "mask": "^(.+)$",
+      "kind": "time",
+      "why": "The version marker holds the time the start began."
+    },
+    {
+      "path": "html/\\.clouve-state/installed",
+      "mask": "^(.+)$",
+      "kind": "time",
+      "why": "The gate's record holds the time the install finished."
+    }
+  ]
+}

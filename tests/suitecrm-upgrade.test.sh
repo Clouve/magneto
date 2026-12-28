@@ -24,8 +24,10 @@
 #                is released, then runs as www-data. A second start doesn't
 #                upgrade again. Prints the wall time and the peak memory.
 # slow           The upgrade is made to last longer than the 105 seconds the
-#                platform's health check allows. The stand-in answers GET /
-#                with 200 all the way, API calls get 503, and sshd answers.
+#                platform's health check allows in a version published before
+#                5.0.6 (about 5 minutes since). The stand-in answers GET / with
+#                200 however long the upgrade takes, API calls get 503, and
+#                sshd answers.
 # stale-cache    SuiteCRM's compiled settings were written in the same second the
 #                upgrade reads them. Symfony's cache:clear then takes them for
 #                fresh and rebuilds nothing, and SuiteCRM 8.9.1's upgrade would
@@ -598,7 +600,7 @@ fi
 # --- slow -------------------------------------------------------------------------
 if wants slow; then
   echo
-  echo "slow: an upgrade that outlasts the health check's 105 seconds"
+  echo "slow: an upgrade that outlasts the health check's 105 seconds (in a version published before 5.0.6, about 5 minutes since)"
   c=slow
   clone $c
   db_start $c || fail "$c: the database starts"

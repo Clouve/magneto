@@ -15,7 +15,8 @@
 #   1. The clouve-ops sshd for the AI Assistant, when the platform set CLOUVE_OPS_PASSWORD. It answers during an
 #      install and an upgrade too.
 #   2. Apache's worker limit follows the container's memory limit.
-#   3. An earlier start's note for the AI Assistant goes. Nothing else on the volume changes before step 5.
+#   3. An earlier start's note for the AI Assistant goes, and so does a config_si.php, the file with both passwords that
+#      an image from before 5.0.6 leaves when its install is cut off. Nothing else on the volume changes before step 5.
 #   4. It starts the stand-in for the health check and waits for the database, up to 5 minutes. The stand-in
 #      answers the platform's probe from here until Apache takes the port, at every start, so a slow database,
 #      an install or an upgrade never gets the container restarted in the middle.
@@ -35,8 +36,8 @@
 #      An install needs the owner's password, and the record says installing before the first write. A volume's top
 #      folder that is root's, as on a new cluster disk, becomes www-data's only once the start goes on.
 #   6. It writes the database settings and the site address from the environment into SuiteCRM's own files,
-#      makes www-data an allowed cron user, removes config_si.php wherever one is left, and closes the OAuth2
-#      keys, the key that encrypts stored passwords and the settings files to others.
+#      makes www-data an allowed cron user, and closes the OAuth2 keys, the key that encrypts stored passwords and
+#      the settings files to others.
 #   7. It starts the two background loops and becomes Apache. Each loop is a small root shell that starts
 #      SuiteCRM's own command as www-data: the scheduler once a minute and, from SuiteCRM 8.10 on, the
 #      Messenger worker.
@@ -233,6 +234,9 @@ if ! sc_db_cnf; then
 fi
 db_wait=300
 db_err=$SC_RUN/db-wait.err
+# First what an install that was cut off can have left with the two passwords in clear text (lib.sh). Before every wait, and
+# whatever this start decides: it also goes when the start stops at the install gate, which changes nothing else on the volume.
+sc_install_secrets_sweep
 sc_log "waiting for the database at $DATABASE_HOST:$DATABASE_PORT (at most $db_wait s)"
 deadline=$((SECONDS + db_wait))
 next_log=$SECONDS
@@ -533,12 +537,8 @@ while :; do
     sc_state_dir_vet || :
     decide
 
-    # config_si.php holds the admin's and the database's passwords in clear text. It goes wherever one is left,
-    # before a backup can copy it.
-    if [ "$action" != stopped ] && sc_code_present; then
-        sc_as_www find "$SC_ROOT" -maxdepth 3 \( -path "$SC_ROOT/vendor" -o -path "$SC_ROOT/tmp" -o -path "$SC_ROOT/cache" \
-            -o -path "$SC_ROOT/lost+found" \) -prune -o -name config_si.php -type f -exec rm -f -- {} + 2> /dev/null
-    fi
+    # Again, before a backup can copy one: a restore that this start waited for can bring it back.
+    sc_install_secrets_sweep
 
     # The order (design-kit 15.5): the decision, the owner's password, the record's installing, and only then the
     # first write to the volume, the top folder's new owner included.
@@ -711,5 +711,7 @@ else
 fi
 
 sc_log "SuiteCRM ${installed_version:-?} at $SUITECRM_URL: starting Apache"
+# The last look for a stop request, after everything that can take a while. From here on the server takes its own signals.
+stopped
 trap - TERM INT WINCH
 exec "$@"

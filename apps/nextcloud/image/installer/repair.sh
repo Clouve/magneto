@@ -5,7 +5,7 @@
 # When the install gate's STOPPED line ends with "Clouve support puts the missing piece back from the image, which
 # keeps everything on the site", support runs this as root in the waiting Nextcloud container (kubectl exec or docker
 # exec, where the deployment's settings are in the environment), then restarts the container. It puts back what the
-# line names, and only on a site that the gate recorded as installed (.clouve-state/installed: 5.0.3's install got to
+# line names, and only on a site that the gate recorded as installed (_oc_upgrade/installed: 5.0.3's install got to
 # its end):
 #   - version.php, copied from the image, when config.php's version is the image's (an older or newer version.php
 #     would send the official entrypoint into an upgrade or a refusal; that site needs the restore from a backup);

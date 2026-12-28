@@ -50,11 +50,15 @@ bash tests/docker-log-wait.test.sh       # those functions, on a fake docker. No
   A loop inside a container runs the same look from `APACHE_READY_LOOK`.
 - A test names its containers, volumes, networks and image tags with its run's PID, so two runs at once don't touch each
   other's.
+- `tests/called-functions.test.sh` fails when a test calls a function that doesn't exist. bash only prints "command not
+  found" for one and goes on, so a case renamed without its call would pass unchecked. It reads names with an
+  underscore, so give a case's function one. It doesn't look inside a script that a test writes out or quotes.
 - What only the signal writer may print, and the helpers that check it: `signal-writer.md`.
 - Test caches and machine-local locks: `lib/new-disk-passes.sh`'s `nd_cache_base` and `nd_lock_dir` (see
   `new-cluster-disks.md`). Never `/tmp` on a machine with a devenv checkout.
 
 ```bash
 bash tests/apache-ready.test.sh          # Needs Docker
+bash tests/called-functions.test.sh      # every function a test calls exists. No Docker
 bash tests/test-run-names.test.sh        # app-ops-password and odoo-non-root name what they make with their PID. No Docker
 ```

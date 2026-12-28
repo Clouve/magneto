@@ -1,0 +1,41 @@
+{
+  "rows": [
+    {
+      "table": "gibbonPerson",
+      "column": "passwordStrongSalt",
+      "kind": "pattern",
+      "pattern": "[./a-zA-Z0-9]{22}",
+      "must_differ": true,
+      "why": "auto.php makes a new salt for the admin's password (getSalt)."
+    },
+    {
+      "table": "gibbonPerson",
+      "column": "passwordStrong",
+      "kind": "sha256",
+      "must_differ": true,
+      "why": "The admin's password is hashed with that salt."
+    }
+  ],
+  "files": [
+    {
+      "path": "config\\.php",
+      "mask": "^\\$guid = '([^']*)';$",
+      "kind": "pattern",
+      "pattern": "[a-z0-9-]{25,36}",
+      "must_differ": true,
+      "why": "auto.php makes a new id for the site's sessions (Installer::randomGuid)."
+    },
+    {
+      "path": "clouve/installed/[0-9.]+",
+      "mask": "^(.+)$",
+      "kind": "time",
+      "why": "The version marker holds the time the start began."
+    },
+    {
+      "path": "\\.clouve-state/installed",
+      "mask": "^(.+)$",
+      "kind": "time",
+      "why": "The gate's record holds the time the install finished."
+    }
+  ]
+}

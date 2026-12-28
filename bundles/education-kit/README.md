@@ -145,9 +145,11 @@ When you start the bundle, integration happens automatically:
 
    So a kit that already runs keeps the views it was made with, also after an Upgrade. [Change the views on a kit that already runs](#change-the-views-on-a-kit-that-already-runs) has the command.
 
-3. **Dependency Management**: Moodle waits for:
-   - Gibbon database to be ready (up to 60 attempts, 2 seconds each)
-   - Gibbon integration views to be created (up to 30 attempts, 2 seconds each)
+3. **Dependency Management**: Moodle waits for Gibbon's database, then for the `moodleUser` view in it. How long depends on the start:
+   - The first start, which installs Moodle: up to 10 minutes for both together. The set-up page answers meanwhile. A launch waits 10 minutes too, so if Gibbon never comes, the launch fails.
+   - A later start: up to 2 minutes for both together, so Moodle doesn't stay down because Gibbon is. Kubernetes restarts a container that hasn't answered for 10 minutes.
+
+   If the wait ends without Gibbon, Moodle starts without the link and logs an `✗ Error` line. It then asks for Gibbon every 10 seconds while it serves. When Gibbon has answered three times in a row, Moodle logs `[clouve-start] Gibbon is ready now, so Moodle restarts once to make its link with it.`, restarts, and makes the link in that start. If the link's SQL fails, Moodle doesn't restart by itself, and the next start tries again.
 
 4. **Verification**: After setup, scripts verify views are accessible and test database connections.
 
@@ -410,8 +412,8 @@ MOODLE_EMAIL: admin@example.com
 MOODLE_USERNAME: admin
 MOODLE_TIMEZONE: Europe/London
 MOODLE_PASSWORD: Admin@123
-MOODLE_FULLNAME: Administrator
-MOODLE_SHORTNAME: Admin
+MOODLE_FULLNAME: Admin User
+MOODLE_SHORTNAME: Moodle
 MOODLE_LOG_LEVEL: info
 
 # Gibbon Integration

@@ -1,0 +1,10 @@
+{
+  "app": "gibbon",
+  "version": "30.0.01",
+  "mysql": "8.0",
+  "source": "bff648172ebbaacc20bda29a612bc2d46d8f37dd1b8a32dcb6d0d678c25fbea6",
+  "sha256": "bb5194f17ce55f38d24d3138bd634b1f9c478ef5ccb444c132584f38d3cad295",
+  "tables": "208",
+  "rows": "2423",
+  "made": "2026-12-27T20:31:56Z"
+}

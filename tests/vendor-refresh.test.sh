@@ -478,12 +478,13 @@ INNER
 
 echo
 echo "Cases (as root in $BASE_IMAGE, no network)"
+# A script that dies on the way (an unset variable) says neither PASS nor FAIL: its status does.
 out="$(docker run --rm --network none -v "$WORK:/w" --entrypoint bash "$BASE_IMAGE" /w/t/cases.sh 2>&1)"
 rc=$?
 out+=$'\n'"$(docker run --rm --network none -v "$WORK:/w:ro" --tmpfs /site:size=1m --tmpfs /pkg:size=8m \
-  --entrypoint bash "$BASE_IMAGE" /w/t/space.sh 2>&1)"
+  --entrypoint bash "$BASE_IMAGE" /w/t/space.sh 2>&1)" || out+=$'\nFAIL space.sh: it died before its last check'
 out+=$'\n'"$(docker run --rm --network none -v "$WORK:/w:ro" --tmpfs /site --tmpfs /site/vendor.clouve-new --tmpfs /pkg \
-  --entrypoint bash "$BASE_IMAGE" /w/t/busy.sh 2>&1)"
+  --entrypoint bash "$BASE_IMAGE" /w/t/busy.sh 2>&1)" || out+=$'\nFAIL busy.sh: it died before its last check'
 while IFS= read -r line; do
   case "$line" in
     "PASS "*) pass "${line#PASS }" ;;

@@ -60,7 +60,7 @@ STOPS=(
   "gibbon|Gibbon|/var/www/html/.clouve-state|80"
   "odoo|Odoo|/var/lib/odoo/.clouve-state|8069"
   "wordpress|WordPress|/var/www/html/.clouve-state|80"
-  "nextcloud|Nextcloud|/var/www/html/.clouve-state|80"
+  "nextcloud|Nextcloud|/var/www/html/_oc_upgrade|80"
   "limesurvey|LimeSurvey||own"
   "suitecrm|SuiteCRM||own"
   "owncloud|ownCloud||none"
@@ -137,6 +137,8 @@ hits="$(grep -nE "(can(no|')t|cannot) be resumed" "$APPS_DIR"/*/image/context/*/
 if [ -z "$hits" ]; then pass "no persona says that a cut-off first install can't be resumed"
 else fail "no persona says that a cut-off first install can't be resumed"; echo "$hits" | cut -c1-240; fi
 flat="$(tr -s ' \n' '  ' < "$APPS_DIR/nextcloud/image/context/nextcloud/CONTEXT.md.tpl")"
+has "nextcloud: where the note is on an image from before 5.0.6 (D506-120)" "$flat" \
+  "If \`/var/www/html/.clouve-state\` is there, an image from before 5.0.6 runs, and the note is in that folder."
 has "nextcloud: a cut-off first install is done again" "$flat" "cut off halfway is done again from the beginning"
 has "nextcloud: ... and never over a site" "$flat" "It never installs over a volume that already holds a site."
 

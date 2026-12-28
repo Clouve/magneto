@@ -9,8 +9,9 @@ one that is already built. Each header has the invariants and cases.
 ```bash
 # tini is PID 1 and keeps the container's whole environment for the AI Assistant; no other process, file or log line holds
 # the owner's password, CLOUVE_OPS_PASSWORD or the start's other secrets, through a first install and a restart. PHP that
-# www-data planted runs only as www-data. Needs python3 with PyYAML. About 25 minutes for SuiteCRM and LimeSurvey, 2 to 10
-# for each of the others. --old-ref picks the 5.0.2 images' commit (default e5ddd17)
+# www-data planted runs only as www-data. Gibbon and Moodle are installed twice: from the ready-made database and by their
+# own installer. Needs python3 with PyYAML. About 25 minutes for SuiteCRM and LimeSurvey, 2 to 10 for each of the others.
+# --old-ref picks the 5.0.2 images' commit (default e5ddd17)
 bash tests/admin-password.test.sh [--image <name>=<ref>]... [--old-ref <commit>] [suitecrm|limesurvey|wordpress|moodle|nextcloud|gibbon|owncloud]...
 
 # The same rule without the timing: which programs a start runs with which passwords (names only). About 30 seconds

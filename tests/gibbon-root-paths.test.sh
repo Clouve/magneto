@@ -691,10 +691,14 @@ ins="$(code "$INSTALLER/install.sh")"
 # From 5.0.3 auto.php runs through as_site_user (site-user.sh: www-data, with none of the start's passwords in its
 # environment; tests/admin-password.test.sh checks what the helper passes on), with both passwords on its stdin.
 check "install.sh runs auto.php as www-data (as_site_user, site-user.sh), the passwords on its stdin" \
-  grep -qE '^[[:space:]]*as_site_user php auto\.php < <\(printf ' <<< "$ins"
+  grep -qE '^[[:space:]]*as_site_user "\$\{limit\[@\]\}" php auto\.php < <\(printf ' <<< "$ins"
 check "install.sh sources site-user.sh" grep -qxF '. "$(dirname -- "${BASH_SOURCE[0]}")/site-user.sh"' <<< "$ins"
 assert_eq "install.sh runs php in no other way" "" \
-  "$(grep -E '(^|[[:space:]/])php[[:space:]]' <<< "$ins" | grep -vE '^[[:space:]]*as_site_user php auto\.php < <\(printf ')"
+  "$(grep -E '(^|[[:space:]/])php[[:space:]]' <<< "$ins" | grep -vE '^[[:space:]]*as_site_user "\$\{limit\[@\]\}" php auto\.php < <\(printf ')"
+# From 5.0.6 the steps after a load of the ready-made database have a time limit (ready-db.sh): what comes before php
+# is nothing, or timeout with its two numbers.
+assert_eq "install.sh's limit is nothing, or timeout alone" 'limit=()|limit=(timeout -k 10 "$READY_DB_STEP_LIMIT")|' \
+  "$(grep -oE 'limit(\+?=|\[[^@]).*' <<< "$ins" | tr '\n' '|')"
 rv="$(code "$INSTALLER/refresh-vendor.sh")"
 check "refresh-vendor.sh checks a folder with /bin/pwd -P" grep -qF '"$(/bin/pwd -P' <<< "$rv"
 assert_eq "refresh-vendor.sh makes no file by a full path in the state folder (no mktemp, no > into it)" "" \
@@ -794,10 +798,13 @@ for f in "$ENTRYPOINT" "$INSTALLER/install.sh" "$INSTALLER/upgrade.sh"; do
 done
 assert_eq "every reap_www_data call is a statement of its own: reap_www_data \"...\" || exit 1" "" "$(grep . <<< "$bad")"
 for re in '^[[:space:]]*"\$GIBBON_PACKAGE_INSTALLER"/install\.sh < <\(printf .*\)[[:space:]]*$' \
+    '^[[:space:]]*"\$GIBBON_PACKAGE_INSTALLER"/install\.sh ready < <\(printf .*\) \|\| install_way=failed[[:space:]]*$' \
     '^[[:space:]]*"\$GIBBON_PACKAGE_INSTALLER"/upgrade\.sh[[:space:]]*$' '^clear_uploads_cache[[:space:]]*$' \
     '^DB_PASSWORD="\$db_password" "\$GIBBON_PACKAGE_INSTALLER"/update-config\.sh[[:space:]]*$'; do
   assert_eq "the entrypoint ends what www-data left after the line matching: $re" "" "$(followed_by_reap "$ENTRYPOINT" "$re")"
 done
+assert_eq "the entrypoint puts its folders right between clearing a failed install and running Gibbon's own installer" "state_folders" \
+  "$(code "$ENTRYPOINT" | grep -A1 -E '^[[:space:]]*redo_cut_install after-ready \|\| exit 1[[:space:]]*$' | sed -n '2s/[[:space:]]//gp')"
 assert_eq "install.sh ends what auto.php left, right after its subshell" "" \
   "$(followed_by_reap "$INSTALLER/install.sh" '^\)[[:space:]]*$')"
 assert_eq "upgrade.sh ends what its chmod as www-data left, right after it" "" \

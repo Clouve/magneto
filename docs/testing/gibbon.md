@@ -17,6 +17,9 @@ bash tests/vendor-refresh.test.sh         # installer/refresh-vendor.sh, as root
 bash tests/php-vendor.test.sh [--image <name>=<ref>]... [--old-ref <commit>] [gibbon|moodle]    # the built images, and an old site on them
 
 bash tests/gibbon-cut-install.test.sh     # the install gate (install-gate.md). About 20 minutes
+
+bash tests/gibbon-ready-db.test.sh [<case>...]    # the ready-made database: both ways give the same site, and every way it can fail
+bash tests/gibbon-ready-db.test.sh time           # the database step both ways at the listing's limits. On a quiet machine
 ```
 
 Shared tests that take `gibbon`: `new-disk-start`, `install-limit`, `standin`, `repair`, `admin-password`, `app-ops-password`,
@@ -34,6 +37,11 @@ Shared tests that take `gibbon`: `new-disk-start`, `install-limit`, `standin`, `
 - The images update libraries in `vendor/` that have critical advisories (Gibbon: `twig/twig`, `phpoffice/phpspreadsheet`;
   Moodle: `mtdowling/jmespath.php`). `refresh-vendor.sh` puts them on a site that already runs the same app version, before
   Apache starts, only when the site's package list and every package file still match what a Clouve image put there.
+- `gibbon-ready.sql.gz` and `gibbon-ready.json` belong to one `gibbon.sql`. After a change of `GIBBON_VERSION`, run
+  `apps/gibbon/ready-db/make.sh` (the README, "The ready-made database"). Until that is done `tests/ready-db-record.test.sh` and the `record` case fail, and
+  `build.sh` refuses a push to UAT or prod.
+- `tests/lib/compare-installs.py` compares two sites and allows only the differences in `tests/lib/compare-installs-gibbon.json`.
+  An entry names a table, a column and what both values have to be. Add one only for a value that every site makes for itself.
 - The Education Kit's SQL goes into a file made by `mktemp`, never a fixed name in `/tmp`.
 - The Education Kit's Moodle views give usernames in lower case and a course's number with its zeros. Without either, Moodle's
   sync leaves people out and still exits 0. Moodle's `unenrolaction` is 3, so a person who leaves a class keeps their grades.

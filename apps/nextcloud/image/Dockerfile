@@ -72,12 +72,12 @@ RUN cp /clouve/nextcloud/installer/apache-clouve.conf /etc/apache2/conf-availabl
 # expects, so a change upstream can't ship unpatched.
 RUN /clouve/nextcloud/installer/patch-official-entrypoint.sh /entrypoint.sh
 
-# The install gate's record, /var/www/html/.clouve-state (root's, at the volume's top; installer/install-gate.sh), stays
+# The install gate's record, /var/www/html/_oc_upgrade (root's, at the volume's top; installer/install-record.sh), stays
 # through an upgrade: the official entrypoint's copy of the new code (rsync --delete --exclude-from=/upgrade.exclude)
 # removes everything on the volume that the new code doesn't have, except what this file names (RD-KIT6 M1). The build
 # fails when the line isn't there.
-RUN { [ -z "$(tail -c 1 /upgrade.exclude)" ] || echo; echo '/.clouve-state/'; } >> /upgrade.exclude \
-    && grep -cx '/.clouve-state/' /upgrade.exclude > /dev/null
+RUN { [ -z "$(tail -c 1 /upgrade.exclude)" ] || echo; echo '/_oc_upgrade/'; } >> /upgrade.exclude \
+    && grep -cx '/_oc_upgrade/' /upgrade.exclude > /dev/null
 
 # Persona pulled at init by the Magneto Agent's sidecar-fetcher over clouve-ops SSH.
 # The plugin-name subdir (`context/nextcloud/`) makes the persona self-identifying

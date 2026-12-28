@@ -115,7 +115,7 @@ export NEXTCLOUD_DB_PASSWORD=pw
 V="$(php -r 'require "/usr/src/nextcloud/version.php"; echo implode(".", $OC_Version);')"
 fresh() {
   find "$H" -mindepth 1 -delete; chown www-data:www-data "$H"
-  mkdir -m 700 "$H/.clouve-state"; date > "$H/.clouve-state/installed"
+  mkdir -m 700 "$H/_oc_upgrade"; date > "$H/_oc_upgrade/installed"
   mkdir "$H/config"
   printf "<?php\n\$CONFIG = array (\n  'installed' => true,\n  'version' => '%s',\n);\n" "$V" > "$H/config/config.php"
   chown -R www-data:www-data "$H/config"
@@ -171,6 +171,9 @@ case_usage() {
   done
 }
 
-for c in "${CASES[@]}"; do "case_$c"; done
+for c in "${CASES[@]}"; do
+  declare -F "case_$c" > /dev/null || fail "$c: this test has no case_$c"
+  "case_$c"
+done
 if [ "$FAILED" = 0 ]; then echo "All support-script argument checks passed"
 else echo "Some support-script argument checks FAILED"; exit 1; fi

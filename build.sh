@@ -23,7 +23,8 @@
 #   --all          Build all apps/bundles found in apps/ and bundles/ directories
 #   --tag <tag>    Push/build a single explicit tag instead of the default
 #                  ":<DATE>" + ":latest" pair (e.g. --tag 2025.11.20)
-#   --skip-new-disk-check  Push to UAT or prod without a new-disk pass (below)
+#   --skip-new-disk-check  Push to UAT or prod without a new-disk pass, or with a
+#                  ready-made database that is out of date (below)
 #
 # Dated tags: a push to dev's, UAT's or prod's registry (any project on the hosts
 # their Harbors answer on: dev.cr0.io and dev.reg.clouve.com, demo.cr0.io and
@@ -61,6 +62,8 @@
 # tests/new-disk-start.test.sh on its current source (it starts the app the way
 # a cluster starts a new install, lib/new-disk-passes.sh keeps the record), or
 # nothing is built or pushed. --skip-new-disk-check overrides that, and says so.
+# The same pushes need an app's ready-made database to be made from its
+# current source; to another registry that is a warning (lib/ready-db-record.sh).
 #
 # Closed files: a target whose image/ has a file or folder that others can't
 # read is refused before anything is built (refuse_closed_files below).
@@ -107,7 +110,7 @@ show_usage() {
     echo "                 layer is rebuilt and uploaded fresh (fixes 'blob ... not found' pushes)"
     echo "  --all          Build all apps/bundles found in apps/ and bundles/ directories"
     echo "  --tag <tag>    Push/build a single explicit tag instead of :<DATE> + :latest"
-    echo "  --skip-new-disk-check  With build-uat.sh/build-prod.sh: push without a new-disk pass"
+    echo "  --skip-new-disk-check  With build-uat.sh/build-prod.sh: push without a new-disk pass, or with a ready-made database that is out of date"
     echo ""
     echo "Examples:"
     echo "  $0 gibbon                      # Build Gibbon multi-platform images locally"
@@ -402,6 +405,61 @@ new_disk_gate() {
         fi
     done
     if [ "$missing" -ne 0 ]; then
+        echo "  (or push anyway with --skip-new-disk-check)"
+        exit 1
+    fi
+}
+
+# ============================================================================
+# The ready-made databases (release 5.0.6)
+# ============================================================================
+# ready_db_gate TARGET_DIR...: with --push, checks that each app's ready-made
+# database was made from its current source (lib/ready-db-record.sh). Behind the
+# new-disk gate, a push to UAT or prod stops here, before anything is built, and
+# the image that the app's new-disk pass ran on, a build of this same source, is
+# asked too. Any other push prints the same lines as a warning, from the source
+# alone. lib/ is read here only, so a copy of this script without it still
+# builds.
+ready_db_gate() {
+    local dir name image line lines rc missing=0 strict=false
+    if [ "$PUSH_IMAGES" != true ] || [ "$CHECK_TAGS_ONLY" = true ]; then
+        return 0
+    fi
+    if [ "${NEW_DISK_GATE:-}" = 1 ] && [ "$SKIP_NEW_DISK_CHECK" != true ]; then
+        strict=true
+    fi
+    if [ ! -f "$SCRIPT_DIR/lib/ready-db-record.sh" ]; then
+        if [ "$strict" = true ]; then
+            echo "✗ $SCRIPT_DIR/lib/ready-db-record.sh is missing, so the ready-made databases can't be checked"
+            echo "  (or push anyway with --skip-new-disk-check)"
+            exit 1
+        fi
+        return 0
+    fi
+    # shellcheck source=lib/ready-db-record.sh
+    . "$SCRIPT_DIR/lib/ready-db-record.sh" || true  # a file that can't be read as shell: the check below fails
+    for dir in "$@"; do
+        name="$(basename "$dir")"
+        rc=0
+        lines="$(ready_db_record_check "$dir")" || rc=$?
+        if [ "$strict" = true ] && [ "$rc" = 0 ] && [ -z "$lines" ] && [ -f "$dir/image/installer/$name-ready.json" ]; then
+            image="$(ready_db_record_image "$name" "$(nd_pass_dir)/$name")" || image=""
+            if [ -z "$image" ] || ! docker image inspect "$image" > /dev/null 2>&1; then
+                lines="$name: the image that its new-disk pass ran on isn't on this machine, so its ready-made database can't be compared with it. Run bash tests/new-disk-start.test.sh $name"
+            else
+                lines="$(ready_db_record_check "$dir" "$image")" || rc=$?
+            fi
+        fi
+        if [ "$rc" != 0 ] && [ -z "$lines" ]; then
+            lines="$name: its ready-made database couldn't be checked"
+        fi
+        [ -n "$lines" ] || continue
+        missing=1
+        while IFS= read -r line; do
+            if [ "$strict" = true ]; then echo "✗ $line"; else echo "⚠ $line"; fi
+        done <<< "$lines"
+    done
+    if [ "$strict" = true ] && [ "$missing" -ne 0 ]; then
         echo "  (or push anyway with --skip-new-disk-check)"
         exit 1
     fi
@@ -768,13 +826,14 @@ if [ "$BUILD_ALL" = true ]; then
     echo "============================================================================"
     echo ""
 
-    # Both checks look at every app before anything is cleaned, pruned or built.
+    # These checks look at every app before anything is cleaned, pruned or built.
     GATE_DIRS=()
     for target in $(discover_targets); do
         GATE_DIRS+=("$SCRIPT_DIR/$target")
     done
     refuse_closed_files ${GATE_DIRS[@]+"${GATE_DIRS[@]}"}
     new_disk_gate ${GATE_DIRS[@]+"${GATE_DIRS[@]}"}
+    ready_db_gate ${GATE_DIRS[@]+"${GATE_DIRS[@]}"}
 
     # The new-tag rule for every target before any is built: a tag one target
     # already has stops them all.
@@ -911,6 +970,7 @@ fi
 # Closed files and the new-disk gate, before any docker call for this target.
 refuse_closed_files "$TARGET_DIR"
 new_disk_gate "$TARGET_DIR"
+ready_db_gate "$TARGET_DIR"
 
 # ============================================================================
 # Configure global variables

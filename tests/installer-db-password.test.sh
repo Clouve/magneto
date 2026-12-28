@@ -139,12 +139,13 @@ for app in gibbon moodle; do
 done
 
 echo "moodle: the first install passes no password on a command line"
-# install.sh runs upgrade.sh, then php with install.php's options, then php twice for the site's time zone
-# (time-zone.php and cfg.php, release 5.0.4, D504-55). From 5.0.3 it reads the admin's password and the database's on
+# install.sh runs upgrade.sh, then php for the short name (site-names.php, release 5.0.6), php with install.php's
+# options, php for the admin's name (site-names.php again), then php twice for the site's time zone (time-zone.php and
+# cfg.php, release 5.0.4, D504-55). From 5.0.3 it reads the admin's password and the database's on
 # its stdin, as the entrypoint writes them (release 5.0.3, the design's section 1), and install.php gets them on its
 # stdin; its www-data helper passes php none of its environment's other names, so the fake php writes to paths fixed in
 # it. It records its arguments and each run's stdin, and the fake upgrade.sh records its stdin, which must be empty:
-# what install.sh doesn't read first goes to the first step that reads it. So must the time zone's two runs' be. The
+# what install.sh doesn't read first goes to the first step that reads it. So must the other four php runs' be. The
 # image's real php is exercised by tests/admin-password.test.sh and tests/app-ops-password.test.sh.
 mkdir -p "$WORK/moodle-pkg" "$WORK/moodle-install/admin/cli" "$WORK/moodledata"
 printf '#!/bin/sh\ncat > %q\nexit 0\n' "$WORK/upgrade-stdin" > "$WORK/moodle-pkg/upgrade.sh"
@@ -160,14 +161,15 @@ moodle_install() {
     DB_USER=moodle bash "$REPO_DIR/apps/moodle/image/installer/install.sh" 2>&1
 }
 out="$(printf '%s\n%s\nnot-for-php\n' "$ADMIN_PW" "$PW" | moodle_install)"
-assert_eq "php ran install.php, then time-zone.php and cfg.php" "install.php time-zone.php cfg.php" \
-  "$(grep -oE '(install|time-zone|cfg)\.php' "$WORK/tools" | paste -sd ' ')"
+assert_eq "php ran site-names.php, install.php, site-names.php, then time-zone.php and cfg.php" \
+  "site-names.php install.php site-names.php time-zone.php cfg.php" \
+  "$(grep -oE '(site-names|install|time-zone|cfg)\.php' "$WORK/tools" | paste -sd ' ')"
 assert_eq "no command line holds the database password or the admin's" "0" \
   "$(grep -cF -e "$PW" -e "$ADMIN_PW" "$WORK/tools")"
 assert_eq "install.php got both on its stdin, the admin's first" "$ADMIN_PW|$PW" \
-  "$(paste -sd '|' "$WORK/php-stdin.1" 2>/dev/null)"
-assert_eq "time-zone.php and cfg.php got nothing on theirs" "0 0" \
-  "$(wc -c < "$WORK/php-stdin.2") $(wc -c < "$WORK/php-stdin.3")"
+  "$(paste -sd '|' "$WORK/php-stdin.2" 2>/dev/null)"
+assert_eq "the other four runs got nothing on theirs" "0 0 0 0" \
+  "$(for n in 1 3 4 5; do wc -c < "$WORK/php-stdin.$n"; done | paste -sd ' ')"
 assert_eq "and upgrade.sh, before it, got nothing on its stdin" "0" "$(wc -c < "$WORK/upgrade-stdin")"
 assert_eq "nor does the output" "0" "$(grep -cF -e "$PW" -e "$ADMIN_PW" <<< "$out")"
 : > "$WORK/tools"

@@ -257,8 +257,9 @@ gate_clear_note
 #     Every file there that isn't odoo's goes to odoo. That pass reads the
 #     whole folder, the filestore included, so it runs once per volume: it
 #     then writes $OWNER_PASS_MARKER, and later starts skip it (the start
-#     has 360 s before the health check gives up). Removing the marker runs
-#     it again at the next start.
+#     has about 10 minutes before the health check gives up; 360 s in a
+#     version published before 5.0.6). Removing the marker runs it again at
+#     the next start.
 #   - /mnt/extra-addons holds module code, which Odoo has to read. A module
 #     copied in as root can be unreadable to odoo, so every file there that
 #     isn't odoo's goes to odoo, at every start: modules come and go between

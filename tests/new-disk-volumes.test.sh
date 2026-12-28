@@ -412,6 +412,8 @@ if wants 3; then
   docker build -q -t nd-test-user:latest -f "$WORK/img/Dockerfile.user" "$WORK/img" >/dev/null
   # serve-200 etc.: an HTTP answer on :8080 for every connection, from busybox nc.
   serve() { printf "while true; do printf 'HTTP/1.1 %s\\\\r\\\\nLocation: http://elsewhere.invalid/\\\\r\\\\nContent-Length: 0\\\\r\\\\nConnection: close\\\\r\\\\n\\\\r\\\\n' | nc -l -p 8080 >/dev/null 2>&1; done" "$1"; }
+  # serve_once: one such answer, whenever the first connection comes, and then nothing listens any more.
+  serve_once() { printf "printf 'HTTP/1.1 %s\\\\r\\\\nLocation: http://elsewhere.invalid/\\\\r\\\\nContent-Length: 0\\\\r\\\\nConnection: close\\\\r\\\\n\\\\r\\\\n' | nc -l -p 8080 >/dev/null 2>&1" "$1"; }
   up_image() { # TAG MODE: nd-test-up:TAG whose start sets /data's owner (MODE chown-1000 or chown-0) or leaves it (keep)
     local cmd
     case "$2" in
@@ -568,23 +570,22 @@ if wants 3; then
       fail "14. ... in under 60 s (took $((SECONDS - started)) s)"; fi
 
     # 15-16. In the settle period, as on the platform, a probe may fail for less than failureThreshold x interval
-    # (here 2 x 3 = 6 s) without harm. Nextcloud's does for a few seconds between its install and Apache's start.
-    # $$ is Compose's escape for $.
-    fake blip "$(app_svc "($(serve "200 OK")) & P=\$\$!; sleep 3; kill \$\$P; sleep 3; $(serve "200 OK")")" \
-      "$(probe HTTP / 8080 1 3 2)"
+    # (2 x 5 = 10 s in case 15, 2 x 3 = 6 s in case 16) without harm. Nextcloud's does for a few seconds between its
+    # install and Apache's start. These apps and case 17's go away once the first probe has its answer (serve_once), not
+    # so long after their start: on a busy machine the first probe came later than that (release 5.0.6).
+    fake blip "$(app_svc "$(serve_once "200 OK"); sleep 5; $(serve "200 OK")")" "$(probe HTTP / 8080 1 5 2)"
     out="$(run_fake blip --settle 12)"
-    assert_contains "15. a probe that fails for 3 s in the settle period: PASS" "$out" "PASS blip"
+    assert_contains "15. a probe that fails for 5 s in the settle period: PASS" "$out" "PASS blip"
     assert_contains "... with a note" "$out" "  note: app failed its probe for "
-    fake outage "$(app_svc "($(serve "200 OK")) & P=\$\$!; sleep 3; kill \$\$P; sleep 600")" "$(probe HTTP / 8080 1 3 2)"
+    fake outage "$(app_svc "$(serve_once "200 OK"); sleep 600")" "$(probe HTTP / 8080 1 3 2)"
     out="$(run_fake outage --settle 15)"
     assert_contains "16. a probe that keeps failing past its 6 s: FAIL" "$out" \
       "  FAIL app: kept failing its probe for "
     assert_contains "... naming the tolerance" "$out" "past the 6 s the platform tolerates"
 
-    # 17. A probe that is failing when the settle period ends, still inside its tolerance (2 x 4 = 8 s), is probed on
+    # 17. A probe that is failing when the settle period ends, still inside its tolerance (2 x 10 = 20 s), is probed on
     # until it passes again: the platform wouldn't act on it either.
-    fake endblip "$(app_svc "($(serve "200 OK")) & P=\$\$!; sleep 3; kill \$\$P; pkill nc; sleep 5; $(serve "200 OK")")" \
-      "$(probe HTTP / 8080 1 4 2)"
+    fake endblip "$(app_svc "$(serve_once "200 OK"); sleep 8; $(serve "200 OK")")" "$(probe HTTP / 8080 1 10 2)"
     out="$(run_fake endblip --settle 4)"
     assert_contains "17. a probe failing as the settle period ends, inside its tolerance: PASS" "$out" "PASS endblip"
     assert_contains "... with a note" "$out" "  note: app failed its probe for "

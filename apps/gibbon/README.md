@@ -268,8 +268,9 @@ docker exec gibbon_mysql mysql -u gibbon -pgibbon_password gibbon -sN -e \
 - `GIBBON_PASSWORD` - Admin password
 - `GIBBON_SYSTEM_NAME` - System name
 - `GIBBON_ORGANISATION_NAME` - Organization name
-- `GIBBON_ORGANISATION_INITIALS` - Organization initials
-- `DEMO_DATA` - Include demo data (Y/N)
+- `GIBBON_ORGANISATION_INITIALS` - Organization initials. Gibbon can't store an emoji, or a rare character above U+FFFF such as 𠮷, in this or in the title and the names above. The start takes them out and keeps the rest: `🎉 Ada` becomes `Ada`, and `School (🎉)` becomes `School`. If nothing is left, the default is used
+- `DEMO_DATA` - Leave it at `N`. The image doesn't load Gibbon's demo data, whatever this says: its 1,178 people all have the same password, and Gibbon's public code shows its hash
+- `CLOUVE_READY_DATABASE` - `off` makes a new site's database with Gibbon's own installer instead of the ready-made one (`false`, `no` and `0` do the same). See "The ready-made database"
 - `GIBBON_LOG_LEVEL` - Apache log level (debug, info, warn, error)
 - `GIBBON_TIMEZONE` - The school's time zone (default `America/Los_Angeles`). Gibbon's attendance, timetable and scheduled tasks follow it, and it sets the install date the school years are worked out from. The launch form asks for it and shows the browser's own zone (`{browser.timeZone}`). An old name becomes today's (`Asia/Calcutta` is `Asia/Kolkata`), and a city is enough (`London` is `Europe/London`), in any letter case. A name that isn't on the list in Gibbon's System Settings falls back to the default, with a line in the container's log. Only the first install reads it: afterwards an administrator changes it in Gibbon, under Admin, System Admin, System Settings
 
@@ -579,6 +580,47 @@ site's `vendor/` is still the one a Clouve image put there:
   file list) record what was put there. Apache never serves `clouve/`.
 
 Don't edit files in `vendor/` in place: the next image with newer libraries leaves such a site on the old ones.
+
+## The ready-made database
+
+Gibbon's installer runs `gibbon.sql`, which makes 208 tables and then rebuilds them with 414 `ALTER TABLE` statements. On the
+listing's MySQL (0.5 CPU) that was most of a first install. The image therefore carries the finished result,
+`installer/gibbon-ready.sql.gz`, and a new site loads that (`installer/ready-db.sh`, release 5.0.6). Then `auto.php` runs as
+before, without its `gibbon.sql` step, and makes everything that belongs to this one site: the admin and their password, the
+site's id, the settings and `config.php`. `tests/gibbon-ready-db.test.sh` installs two sites with the same details, one each way,
+and compares every table, row and stored file.
+
+Nothing in the file belongs to a site. It has the rows that `gibbon.sql` adds to every new Gibbon: the settings with Gibbon's
+defaults, the roles, their permissions and the countries. It has no person, password or key, and no school's address.
+
+A start uses it only for a site's first try at its install, and only when all of this is true:
+
+- `CLOUVE_READY_DATABASE` isn't `off`, and `DEMO_DATA` isn't `Y`.
+- The file and its record, `installer/gibbon-ready.json`, are in the image, and the file has the record's SHA-256.
+- The record names this image's Gibbon version and the SHA-256 of this image's `gibbon.sql`.
+- The database is empty, and its MySQL has the record's series (8.0).
+
+Otherwise Gibbon's own installer makes the database, and the log says why:
+`[clouve-start] Gibbon's ready-made database isn't used: <reason>. Gibbon's own installer makes the database.`
+
+Three clients load the file side by side, as root, from the image. When the shell that runs them ends, they end with it, so none
+writes to a site whose start has stopped. After the load the start counts the tables and rows and compares them with the record.
+The load with its count, `auto.php` and the school years have 300 seconds each. If a step fails or runs out of time, or the counts
+differ, the start logs
+`[clouve-start] Gibbon couldn't be installed from the ready-made database, so what that left is removed and Gibbon's own installer runs.`,
+clears the database and the site's folder as it does after a cut install (`installer/INSTALL-GATE.md`), and installs with Gibbon's
+own installer in the same start. If it can't clear them, it ends, and the next start tries again. After a
+start that was cut off on the way, the next one installs again, also with Gibbon's own installer.
+
+The last line of a first install says which way it went:
+`[clouve-start] Gibbon was installed from the ready-made database. The database step took <n> s.` or
+`[clouve-start] Gibbon was installed by its own installer. The database step took <n> s.`
+
+**When Gibbon's version changes**, make the file again: build the image, run `apps/gibbon/ready-db/make.sh`, build the image again, run
+`bash tests/gibbon-ready-db.test.sh`, and commit `gibbon-ready.sql.gz` and `gibbon-ready.json`. If this is forgotten, new sites still
+install correctly, only slower. `tests/ready-db-record.test.sh` then fails, and `build.sh` refuses to push Gibbon to UAT or prod
+until the file is made again. `make.sh` writes nothing when `gibbon.sql` has something the file can't hold, such as a procedure or an
+event.
 
 ## What the start does on the site's volume
 
@@ -929,7 +971,10 @@ The `clv-docker-compose.yml` file contains Clouve-specific extensions for market
 - `image/installer/gibbon-tasks.php` - What the runner asks Gibbon: the time, the counts and the letters' starting line.
 - `image/installer/gibbon-repairs.sh` - Repairs of five lines of Gibbon's own that the tasks need.
 - `image/installer/time-zone.php` - The time zone typed at the launch, as Gibbon writes it.
+- `image/installer/storable-name.php` - A name typed at the launch, without the characters that Gibbon can't store.
 - `image/installer/update-config.sh` - Configuration update script.
+- `image/installer/ready-db.sh` - Whether a new site's database comes from the ready-made file, and the load.
+- `image/installer/gibbon-ready.sql.gz` and `gibbon-ready.json` - The ready-made database and its record. `ready-db/make.sh` writes both, and `ready-db/source.sh` prints the checksum of the image's `gibbon.sql`.
 - `image/installer/root-paths.sh` - The checks the entrypoint uses for its reads and writes on the site's volume
   (see "What the start does on the site's volume"). The ownCloud image has the same file.
 - `image/installer/start-clouve-ops-sshd.sh` - Applies the per-pod clouve-ops password, read on its stdin (or with `--from-pid1` from PID 1's environment, where tini keeps `CLOUVE_OPS_PASSWORD`), to the `clouve-ops` user via `chpasswd`, then `exec`s `sshd -D`.

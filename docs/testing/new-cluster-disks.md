@@ -1,7 +1,7 @@
 # Testing on new cluster disks, and the push gate
 
 Every app and bundle must start the way a cluster starts a new install: each volume a new disk, each container judged by
-its own `x-clouve-healthcheck` probe within Kubernetes' deadline, then a 90-second settle period in which nothing may exit,
+its own `x-clouve-healthcheck` probe within the deadline below, then a 90-second settle period in which nothing may exit,
 restart or fail its probe for longer than the platform allows. README.md, "Volumes on a cluster", says what a new disk
 looks like and the rules an image follows because of it. Run everything from the repo root. Needs Docker and python3 with
 PyYAML.
@@ -14,7 +14,8 @@ bash tests/new-disk-start.test.sh <app> --upgrade-from <previous dated tag>
 `tests/new-disk-start.test.sh`'s header has every option, what is judged and the exit codes. Each run uses its own Compose
 project with no published ports and no fixed container names, so it never collides with a local stack. It gives each
 container the CPU and memory of the smallest plan (`cpuBase`, `memoryBase`), with no swap beyond that. The deadline is
-`initialDelay + failureThreshold × interval` seconds, at most 600 (the time the platform's launch job waits). An HTTP probe
+`initialDelay + failureThreshold × interval` seconds, at most 600 (the time the platform's launch job waits). That is the
+time Kubernetes gives a version published before 5.0.6; since then it gives longer, so the test is stricter. An HTTP probe
 asks the container's IP, follows redirects to the same host and judges the last answer, as the kubelet does.
 
 ## What counts as a pass

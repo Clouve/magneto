@@ -26,6 +26,11 @@ before `installed`, with one of these lines, and the next start installs again, 
 `Installer: settings failed, so the install ends here. The next start installs again.`
 `✗ Error: could not set the school years from the install date, so the install ends here. The next start installs again.`
 
+A new site's database comes from the image's ready-made copy (the README, "The ready-made database"). When an install from it
+fails, the start says so, removes what it left as in 2 below, and installs with Gibbon's own installer without a restart. The record
+stays at `installing` all the while. So a start that is cut off, whichever way it was installing, is done again as in 2, and
+that install doesn't use the copy.
+
 Gibbon counts as installed when `config.php` is a regular file that isn't empty (Gibbon's own test) and `gibbonPerson`
 has a row: `gibbon.sql` adds no person, and `auto.php` adds the admin at its end. Each start decides, in this order:
 

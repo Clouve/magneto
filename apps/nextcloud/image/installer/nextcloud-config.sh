@@ -13,7 +13,9 @@
 #   2. overwrite.cli.url from NEXTCLOUD_URL. A change is logged as "Nextcloud URL has changed: OLD -> NEW".
 #   3. overwriteprotocol: https for an https URL, removed for an http one.
 #   4. trusted_domains: localhost and the URL's host, each added when it is missing. Nothing is ever removed, so
-#      a custom domain leaves the Clouve host working, and going back to the Clouve host adds nothing.
+#      a custom domain added later leaves the Clouve host working, and going back to the Clouve host adds nothing.
+#      With a domain chosen at the install, NEXTCLOUD_URL never names the Clouve host and nothing else here does, so
+#      Nextcloud answers that host with HTTP 400.
 #   5. trusted_proxies, indexes 0 to 2: the private ranges the image's Apache already trusts for X-Real-IP.
 #   6. The Valkey socket, then memcache.distributed and memcache.locking on Valkey.
 #   7. preview_concurrency_new and preview_concurrency_all, from CLV_PREVIEW_CONCURRENCY_NEW and

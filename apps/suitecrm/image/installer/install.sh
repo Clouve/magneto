@@ -18,8 +18,9 @@
 #      from release 5.0.3 they are in no process's environment but tini's. The installer makes the database again from nothing: it DROPS a
 #      database of that name first. That is why the entrypoint never calls this script for a database that
 #      holds tables, unless the stamp says this install made them.
-#   4. config_si.php goes: the installer leaves it behind with the admin's and the database's passwords in
-#      clear text. The settings files with the database password are closed to others.
+#   4. The installer's config_si.php and its session go: they hold the admin's and the database's passwords in clear text.
+#      They were never on the volume (lib.sh, sc_install_secrets_ready), and they also go when the install is stopped or runs
+#      past its limit. The settings files with the database password are closed to others.
 #   5. The OAuth2 key pair for the API, mode 600, the markers the earlier image wrote, and the scheduler's
 #      setting: a new install runs its scheduled jobs from the first start (scheduler-setting.php).
 #   6. The stamp goes, and the script checks that it is gone: a stamp that stayed would make the next start
@@ -39,7 +40,7 @@ set -u
 
 # A stop request ends the install where it is. entrypoint.sh sends it to this script and to everything it
 # started, so the command that was running has ended by the time the trap runs.
-trap 'sc_log "the install was stopped on request. The next start clears it and installs again."; exit 143' TERM INT WINCH
+trap 'sc_install_secrets_drop; sc_log "the install was stopped on request. The next start clears it and installs again."; exit 143' TERM INT WINCH
 
 version=$(sc_image_version)
 if [ -z "$version" ]; then
@@ -117,26 +118,23 @@ sc_pause install
 if [ "$demo" = yes ]; then sc_log "demo data will be installed"; fi
 cd "$SC_ROOT" || exit 1
 status=0
-# SuiteCRM's installer keeps its settings, both passwords among them, in PHP's session, and PHP writes the session to
-# a file when the installer switches sessions. That file goes in a folder of the installer's own, made by www-data
-# with mode 700 and removed when the installer ends, never in /tmp itself (PHP's default here), where it would stay.
-# A folder that a cut-off install left goes first.
-sc_as_www find /tmp -maxdepth 1 -name 'clouve-install-sessions.*' -user www-data -exec rm -rf -- {} + 2> /dev/null
-if ! sessions=$(sc_as_www mktemp -d /tmp/clouve-install-sessions.XXXXXXXX); then
-    sc_err "could not make a folder for the installer's session"
+# SuiteCRM's installer writes its settings, both passwords among them, to config_si.php and keeps them in PHP's session,
+# which PHP writes to a file when the installer switches sessions. Both go in SC_RUN_INSTALL, off the volume (lib.sh).
+if ! sc_install_secrets_ready; then
+    sc_install_secrets_drop
+    sc_err "could not make the folder that keeps the installer's passwords off the volume"
     exit 1
 fi
-# umask 027: what the installer writes (config_si.php, .env.local, config.php) is never open to others.
+# umask 027: what the installer writes (.env.local, config.php) is never open to others.
 # shellcheck disable=SC2016  # $1 is for the bash that sc_as_www starts
 printf '%s\n%s\n' "$admin_password" "$db_password" | CLV_SC_DEMO_DATA=$demo DATABASE_PORT=${DATABASE_PORT:-3306} \
     sc_as_www bash -c 'umask 027
         exec php -d "session.save_path=$1" -d auto_prepend_file=/clouve/suitecrm/installer/install-args.php bin/console' \
-    _ "$sessions" || status=$?
+    _ "$SC_RUN_INSTALL" || status=$?
 unset admin_password db_password
-sc_as_www rm -rf -- "$sessions"
+sc_install_secrets_drop
 
-# --- 4. config_si.php and the settings files ---------------------------------------------------------------------
-sc_as_www rm -f "$SC_ROOT/public/legacy/config_si.php"
+# --- 4. the settings files ---------------------------------------------------------------------------------------
 if [ "$status" -ne 0 ]; then
     sc_err "SuiteCRM's installer failed (exit status $status)"
     exit 1

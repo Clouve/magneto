@@ -19,6 +19,9 @@
 #   Exit: 0 all passed, 1 a check failed, 2 it can't run. Containers and volumes are gibbon-tasks-<pid>-*.
 set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# docker_log_whole: a log read once Docker has copied everything the container printed so far
+# shellcheck source=lib/docker-log-wait.sh
+. "$REPO/tests/lib/docker-log-wait.sh"
 INST="$REPO/apps/gibbon/image/installer"
 APP_IMAGE=r0.clv.zone/e2eorg/gibbon:latest DB_IMAGE=r0.clv.zone/e2eorg/gibbon-mysql:latest PARTS=()
 while [ $# -gt 0 ]; do
@@ -30,7 +33,7 @@ while [ $# -gt 0 ]; do
 done
 [ ${#PARTS[@]} -gt 0 ] || PARTS=(runner site)
 for i in "$APP_IMAGE" "$DB_IMAGE"; do docker image inspect "$i" > /dev/null 2>&1 || { echo "$i isn't on this machine (./build.sh gibbon, or --image)" >&2; exit 2; }; done
-P="gibbon-tasks-$$" FAILED=0 TMP="$(mktemp -d)" || exit 2
+P="${GIBBON_TASKS_TEST_PREFIX:-gibbon-tasks}-$$" FAILED=0 TMP="$(mktemp -d)" || exit 2
 cleanup() { docker rm -f "$P"-run{0,1,2} "$P-app" "$P-db" > /dev/null 2>&1; docker volume rm -f "$P-html" "$P-data" > /dev/null 2>&1; docker network rm "$P-net" > /dev/null 2>&1; rm -rf -- "$TMP"; }
 trap cleanup EXIT
 wanted() { local w; for w in "${PARTS[@]}"; do [ "$w" = "$1" ] && return 0; done; return 1; }
@@ -366,7 +369,8 @@ if wanted site; then
   echo "Cron in a site that still has GIBBON_CRON_INTERVAL in its settings (D504-74)"
   for ((i = 0; i < 100; i++)); do docker exec "$A" test -e /run/gibbon-cron.ticked && break; sleep 1; done
   is "cron starts the runner within two minutes" ticked "$(docker exec "$A" sh -c '[ -e /run/gibbon-cron.ticked ] && echo ticked')"
-  is "... and the start says once that the interval does nothing" 1 "$(docker logs "$A" 2>&1 | grep -c 'GIBBON_CRON_INTERVAL.*no longer does anything')"
+  docker_log_whole "$A" || no "the start's log is read whole before it is searched" "the whole log" "it may lack lines"
+  is "... and the start says once that the interval does nothing" 1 "$(grep -c 'GIBBON_CRON_INTERVAL.*no longer does anything' <<< "$DOCKER_LOG")"
   docker exec "$A" sh -c 'service cron stop > /dev/null; flock /run/gibbon-cron.lock rm -f /run/gibbon-cron.ticked /run/gibbon-cron.said-* /var/www/html/.clouve-state/task-*; : > /var/log/gibbon-cron.log'
 
   echo "A new site, installed by the image"
