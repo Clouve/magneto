@@ -23,6 +23,17 @@ bash tests/moodle-version-stamp.test.sh [--image <name>=<ref>]... [--no-docker]
 # MOODLE_TIMEZONE sets a new site's time zone, and no later start touches it. About 5 minutes; listing needs PyYAML alone
 bash tests/moodle-time-zone.test.sh [--image <name>=<ref>]... [listing|image|names|step|sites]...
 
+# MOODLE_SHORTNAME and MOODLE_FULLNAME name a new site and its admin, and no later start touches them. About 5 minutes
+bash tests/moodle-names.test.sh [--image <name>=<ref>]... [listing|names|step|sites]...
+
+# The ready-made database: both ways give the same site, no two sites share a key, and every way it can fail. About 8 minutes
+bash tests/moodle-ready-db.test.sh [--image <name>=<ref>]... [<case>...]
+bash tests/moodle-ready-db.test.sh [--image <name>=<ref>]... time    # both ways at the listing's limits, on a quiet machine
+
+# The Education Kit's Moodle waits up to 10 minutes for Gibbon on its first start, and makes its link by one restart when
+# Gibbon comes later. clock and watch take seconds and no Docker, late and after about 8 minutes, never about 16
+bash tests/moodle-gibbon-wait.test.sh [--image <name>=<ref>]... [clock|watch|late|never|after]...
+
 # The Education Kit's Moodle keeps its copy of Gibbon's database password in step at every start
 bash tests/moodle-gibbon-password.test.sh
 
@@ -36,6 +47,18 @@ Shared tests that take `moodle`: `new-disk-start`, `install-limit`, `standin`, `
 
 ## Rules
 
+- `moodle-ready.sql.gz` and `moodle-ready.json` belong to one Moodle release, its plugins and the image's PHP extensions.
+  After a change of any of them in the Dockerfile, run `apps/moodle/ready-db/make.sh` (the README, "The ready-made
+  database"). Until then the `record` case fails after a change of the release or a plugin, and
+  `tests/ready-db-record.test.sh` after a change of the release. After a change of the extensions only the cases
+  `make` and `same` fail.
+- `ready-db/mark.py` finds a date of the install by its second. A date without a time, such as that day's midnight, would be
+  the same in both installs and stay in the file as a fixed date. Moodle 5.3 has none. After `make.sh` for a new Moodle, look
+  for one among the numbers in the file that are dates.
+- `tests/lib/compare-installs.py` compares two sites and allows only the differences in
+  `tests/lib/compare-installs-moodle.json`. An entry names a table, a column and what both values have to be. Add one only
+  for a value that every site makes for itself, and see that `ready-site.php` makes it.
+- A new site with an `http://` address never uses the ready-made database. A test that has to cover it needs an `https://` one.
 - Two images with the same Moodle have no upgrade to test: `moodle-site-upgrade` says so and exits 2. Check a release that
   keeps Moodle's version with `tests/new-disk-start.test.sh moodle --upgrade-from <previous dated tag>` instead.
 - `upgrade.sh` holds back, in `clouve/upgrade-stash/`, an added plugin that the new Moodle ships itself or whose `version.php`

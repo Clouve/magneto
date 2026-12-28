@@ -537,8 +537,10 @@ for it.
 
 ## Health Checks and Readiness
 
-`healthcheck` is Docker Compose's own check, for local runs. The platform reads `x-clouve-healthcheck` and makes a liveness probe
-and a readiness probe from it.
+`healthcheck` is Docker Compose's own check, for local runs. The platform reads `x-clouve-healthcheck` and makes three probes
+from it. The startup probe checks every 3 seconds until the first pass, for at least `initialDelay` plus `interval` times
+`failureThreshold` seconds. After that the readiness probe checks at the interval, and so does the liveness probe once
+`initialDelay` has passed too. A listing's version keeps the probes it was published with.
 
 ### Marketplace Health Check Extension (`x-clouve-healthcheck`)
 
@@ -548,8 +550,8 @@ x-clouve-healthcheck:
   type: HTTP                 # HTTP, TCP, or Command
   path: /                    # HTTP endpoint path
   port: 80                   # Port to check
-  initialDelay: 30           # Seconds to wait before first check
-  interval: 15               # Seconds between checks
+  initialDelay: 30           # Seconds added to the time it may take to start
+  interval: 15               # Seconds between checks after the first pass
   timeout: 10                # Seconds to wait for response
   failureThreshold: 5        # Failures before marking unhealthy
   successThreshold: 1        # Successes before marking healthy
@@ -565,9 +567,12 @@ Set `enabled: false` for a supporting container, such as a database, that needs 
 
 ### A stand-in for a long install or upgrade
 
-The platform restarts a container that fails its probe for long enough: about 105 seconds for LimeSurvey and SuiteCRM. A
-first install on a network disk, or an upgrade of an existing site, can take longer. So all the app images but AI Studio's
-answer the probe through a stand-in until the app is ready:
+The platform restarts a container that refuses its probe from the start: WordPress after about 4 minutes, LimeSurvey,
+SuiteCRM and ownCloud after about 5, AI Studio after about 6, and Moodle, Gibbon, Nextcloud and Odoo after about 10. One
+that takes the connection and never answers waits longer (`thermo/docs/CONTAINER_SPECIFICATIONS.md` has the rule). In a
+version published before 5.0.6, LimeSurvey and SuiteCRM have about 105 seconds. A first install on a network disk, or an
+upgrade of an existing site, can take longer. So all the app images but AI Studio's answer the probe through a stand-in
+until the app is ready:
 
 - WordPress, Nextcloud, Moodle, Gibbon, ownCloud and Odoo have `image/standin/` (a static busybox that serves one page).
   LimeSurvey and SuiteCRM have PHP's built-in server with one router file (`image/installer/standin-router.php`). Neither

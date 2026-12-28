@@ -8,8 +8,9 @@ set -e
 . /clouve/moodle/installer/clouve-signal.sh
 signal_start
 
-TIMESTAMP=$(date +"%Y-%m-%d-%H-%M-%S")
-export TIMESTAMP=$TIMESTAMP
+# From bash's own clock: date would be started with the passwords, which the environment still holds here (D506-125).
+printf -v TIMESTAMP '%(%Y-%m-%d-%H-%M-%S)T' -1
+export TIMESTAMP
 export MOODLE_PACKAGE_PATH="/clouve/$MOODLE_PATH"
 export MOODLE_INSTALL_PATH="/var/www/html"
 export MOODLE_PACKAGE_INSTALLER="/clouve/moodle/installer"
@@ -85,6 +86,10 @@ moodle_sshd_start() {
 . "$MOODLE_PACKAGE_INSTALLER/install-gate.sh"
 # shellcheck source-path=SCRIPTDIR source=install-record.sh
 . "$MOODLE_PACKAGE_INSTALLER/install-record.sh"
+# The ready-made database that a first install loads instead of having Moodle's installer make it (installer/ready-db.sh;
+# release 5.0.6, tests/moodle-ready-db.test.sh).
+# shellcheck source-path=SCRIPTDIR source=ready-db.sh
+. "$MOODLE_PACKAGE_INSTALLER/ready-db.sh"
 # reap_www_data: after each step that runs the site's PHP as www-data, and before root touches files again, every
 # process that PHP left running is ended; when it can't make sure, the start stops there (`|| exit 1`;
 # installer/www-data.sh, tests/moodle-root-paths.test.sh).
@@ -226,9 +231,31 @@ if [[ "$GATE_DECISION" == install || "$GATE_DECISION" == redo ]]; then
   echo "Creating $INSTALLED_VERSIONS_PATH directory ..."
   mkdir -p "$INSTALLED_VERSIONS_PATH"
 
-  # The admin's password and the database's on install.sh's stdin, one line each.
-  "$MOODLE_PACKAGE_INSTALLER"/install.sh < <(printf '%s\n%s\n' "$moodle_password" "$db_password")
-  reap_www_data "the install" || exit 1
+  # The admin's password and the database's on install.sh's stdin, one line each. The installer runs the site's PHP as
+  # www-data, so each run is followed by its reap.
+  # A site's first try takes its database from the image's ready-made copy when that fits (ready_db_usable, which says
+  # why when it doesn't). If that install fails, what it left goes as a cut install's does (redo_cut_install: the
+  # tables, then the files), and Moodle's own installer runs in this same start. When it can't all be removed, the
+  # start ends as a redo's does, and nothing is installed over it. S/installing stays the whole time, so a start that
+  # dies on the way is a redo at the next one, which never uses the copy.
+  install_way=own
+  if ready_db_usable; then
+    install_way=ready
+    "$MOODLE_PACKAGE_INSTALLER"/install.sh ready < <(printf '%s\n%s\n' "$moodle_password" "$db_password") || install_way=failed
+    reap_www_data "the install" || exit 1
+  fi
+  if [[ "$install_way" == failed ]]; then
+    stopped
+    echo "[clouve-start] Moodle couldn't be installed from the ready-made database, so what that left is removed and Moodle's own installer runs."
+    redo_cut_install after-ready || exit 1
+    # The redo empties the site's folder: clouve/installed/ is made again, as above.
+    stamp_folders "$MOODLE_INSTALL_PATH"
+    mkdir -p "$INSTALLED_VERSIONS_PATH"
+  fi
+  if [[ "$install_way" != ready ]]; then
+    "$MOODLE_PACKAGE_INSTALLER"/install.sh < <(printf '%s\n%s\n' "$moodle_password" "$db_password")
+    reap_www_data "the install" || exit 1
+  fi
   # install.php ran as www-data: a link it left at clouve/ or clouve/installed/ is removed, as above, before the stamp
   # is written there.
   stamp_folders "$MOODLE_INSTALL_PATH"
@@ -282,58 +309,79 @@ if [[ -n "$MOODLE_INTEGRATION_SQL_1" ]]; then
         echo "  Required: GIBBON_DB_HOST, GIBBON_DB_NAME, GIBBON_DB_USER, GIBBON_DB_PASSWORD"
         echo "  Continuing with startup..."
       else
+        # How many minutes the two waits below have together. A start that installed Moodle gives them 10, behind the
+        # set-up page: as long as a launch waits, so a Gibbon that never comes fails the launch instead of leaving a kit
+        # without its link. A start of an installed site gives them 2, so Moodle doesn't stay down because Gibbon is.
+        # They go by the clock, because a try can take its 10 seconds: when Gibbon's name is gone, 60 tries took longer
+        # than the 10 minutes after which Kubernetes starts a container that doesn't answer again, so Moodle never came
+        # up (tests/moodle-gibbon-wait.test.sh).
+        gibbon_wait_minutes=2
+        if [[ "$GATE_DECISION" == install || "$GATE_DECISION" == redo ]]; then
+          gibbon_wait_minutes=10
+        fi
+        gibbon_wait_until=$((SECONDS + gibbon_wait_minutes * 60))
+        # gibbon_try_again TRIES: whether one more try may start after TRIES of them. The first always may.
+        gibbon_try_again() { [ "$1" -eq 0 ] || [ "$SECONDS" -lt "$gibbon_wait_until" ]; }
+        # gibbon_tried TRIES: the end of a wait's log line.
+        gibbon_tried() { echo "(attempt $1, up to $gibbon_wait_minutes minutes in all)"; }
+
         echo "Waiting for Gibbon database to be ready..."
 
         # Wait for Gibbon database to be accessible
-        max_attempts=60
         attempt=0
-        while [ $attempt -lt $max_attempts ]; do
-          if in_bg timeout 10 mysqladmin --connect-timeout=5 ping -h"$GIBBON_DB_HOST" --skip-ssl --silent 2>/dev/null; then
+        gibbon_db_ready=false
+        while gibbon_try_again "$attempt"; do
+          # KILL: mysqladmin takes no notice of TERM while it tries.
+          if in_bg timeout -s KILL 10 mysqladmin --connect-timeout=5 ping -h"$GIBBON_DB_HOST" --skip-ssl --silent 2>/dev/null; then
             echo "✓ Gibbon database is ready"
+            gibbon_db_ready=true
             break
           fi
           stopped
           attempt=$((attempt + 1))
-          echo "  Waiting for Gibbon database... (attempt $attempt/$max_attempts)"
+          echo "  Waiting for Gibbon database... $(gibbon_tried "$attempt")"
           pause 2
           stopped
         done
         stopped
 
-        if [ $attempt -eq $max_attempts ]; then
+        if [[ "$gibbon_db_ready" != "true" ]]; then
           echo "✗ Error: Gibbon database did not become ready in time"
+          gibbon_late=true
           echo "  Continuing with startup..."
         else
           # Wait for Gibbon integration views to be created
           echo "Waiting for Gibbon integration views to be created..."
-          view_check_attempts=30
           view_attempt=0
           views_ready=false
 
-          while [ $view_attempt -lt $view_check_attempts ]; do
-            if MYSQL_PWD="$gibbon_db_password" mysql --skip-ssl -h "$GIBBON_DB_HOST" -u "$GIBBON_DB_USER" "$GIBBON_DB_NAME" \
-               -e "SELECT 1 FROM moodleUser LIMIT 1;" 2>/dev/null >/dev/null; then
+          while gibbon_try_again "$view_attempt"; do
+            if MYSQL_PWD="$gibbon_db_password" in_bg timeout 10 mysql --connect-timeout=5 --skip-ssl -h "$GIBBON_DB_HOST" \
+               -u "$GIBBON_DB_USER" "$GIBBON_DB_NAME" -e "SELECT 1 FROM moodleUser LIMIT 1;" 2>/dev/null >/dev/null; then
               echo "✓ Gibbon integration views are ready"
               views_ready=true
               break
             fi
+            stopped
             view_attempt=$((view_attempt + 1))
-            echo "  Waiting for Gibbon integration views... (attempt $view_attempt/$view_check_attempts)"
+            echo "  Waiting for Gibbon integration views... $(gibbon_tried "$view_attempt")"
             pause 2
             stopped
           done
 
           if [[ "$views_ready" != "true" ]]; then
             echo "✗ Error: Gibbon integration views not found"
+            gibbon_late=true
             echo "  Make sure the Gibbon container has ENABLE_MOODLE_INTEGRATION=true"
             echo "  Continuing with startup..."
           else
             echo "Configuring Moodle External Database plugins..."
 
-            # Concatenate all SQL parts in order, in a new file of root's that only root can read, with a name no
-            # one can know before (it holds Gibbon's database password).
+            # Concatenate all SQL parts in order, in a variable that isn't exported and never in a file: it holds
+            # Gibbon's database password, and a start that the set-up's limit or a stop cuts off would leave a file
+            # behind (D506-50).
             echo "Collecting SQL parts..."
-            integration_sql="$(mktemp)"
+            integration_sql=""
 
             part_num=1
             while true; do
@@ -359,8 +407,7 @@ if [[ -n "$MOODLE_INTEGRATION_SQL_1" ]]; then
                 var_value="${var_value//"$placeholder"/"$replacement"}"
               done
 
-              echo "$var_value" >> "$integration_sql"
-              echo "" >> "$integration_sql"  # Add newline between parts
+              integration_sql+="$var_value"$'\n\n'
               part_num=$((part_num + 1))
             done
 
@@ -368,12 +415,12 @@ if [[ -n "$MOODLE_INTEGRATION_SQL_1" ]]; then
 
             # Execute SQL to configure Moodle
             echo "Executing SQL to configure Moodle plugins..."
-            if MYSQL_PWD="$db_password" mysql --skip-ssl -h "$DB_HOST" -u "$DB_USER" "$DB_NAME" < "$integration_sql" 2>&1; then
+            if MYSQL_PWD="$db_password" mysql --skip-ssl -h "$DB_HOST" -u "$DB_USER" "$DB_NAME" < <(printf '%s' "$integration_sql") 2>&1; then
               echo "✓ Moodle integration configured successfully"
 
               # Test connection to Gibbon database
               echo "Testing connection to Gibbon database..."
-              if MYSQL_PWD="$gibbon_db_password" mysql --skip-ssl -h "$GIBBON_DB_HOST" -u "$GIBBON_DB_USER" "$GIBBON_DB_NAME" \
+              if MYSQL_PWD="$gibbon_db_password" in_bg timeout 10 mysql --connect-timeout=5 --skip-ssl -h "$GIBBON_DB_HOST" -u "$GIBBON_DB_USER" "$GIBBON_DB_NAME" \
                  -e "SELECT COUNT(*) as user_count FROM moodleUser;" 2>/dev/null; then
                 echo "✓ Moodle can successfully connect to Gibbon database"
               else
@@ -405,12 +452,9 @@ if [[ -n "$MOODLE_INTEGRATION_SQL_1" ]]; then
               echo "✓ Moodle-to-Gibbon integration setup completed successfully!"
             else
               echo "✗ Error: Failed to configure Moodle integration"
-              rm -f "$integration_sql"
               echo "  Continuing with startup..."
             fi
-
-            # Cleanup
-            rm -f "$integration_sql"
+            unset integration_sql var_value replacement gibbon_value
           fi
         fi
       fi
@@ -502,8 +546,9 @@ fi
 
 # The Education Kit: Moodle's own copy of Gibbon's database password (the sign-in through Gibbon and the enrolment
 # sync) follows the deployment's, so a rotated password reaches it here too (release 4.5.6). It does nothing outside
-# the kit.
-GIBBON_DB_PASSWORD="$gibbon_db_password" "$MOODLE_PACKAGE_INSTALLER"/gibbon-integration-password.sh
+# the kit. The password goes there on stdin: in the script's environment, every program it starts would get it
+# (D506-127).
+"$MOODLE_PACKAGE_INSTALLER"/gibbon-integration-password.sh < <(printf '%s\n' "$gibbon_db_password")
 reap_www_data "gibbon-integration-password.php" || exit 1
 
 # ============================================================================
@@ -565,6 +610,15 @@ echo "DONE!"
 # it, and it signs in as clouve-ops, who has passwordless sudo. The AI Assistant reads it from PID 1, tini
 # (tests/app-ops-password.test.sh).
 "$MOODLE_PACKAGE_INSTALLER"/start-clouve-ops-sshd.sh < <(printf '%s\n' "$ops_password") &
+
+# ============================================================================
+# A MOODLE THAT GAVE UP ON GIBBON
+# ============================================================================
+# It serves without its link, and gibbon-late.sh restarts it once when Gibbon answers. In a subshell that ends at once, so
+# tini becomes its parent and not Apache, which this script becomes.
+if [[ "${gibbon_late:-}" == true ]]; then
+  ("$MOODLE_PACKAGE_INSTALLER"/gibbon-late.sh < <(printf '%s\n' "$gibbon_db_password") &)
+fi
 unset ops_password moodle_password db_password gibbon_db_password
 
 # ============================================================================
@@ -625,5 +679,7 @@ fi
 
 gate_limit_end
 standin_stop
+# The last look for a stop request, after everything that can take a while. From here on the server takes its own signals.
+stopped
 exec "$@"
 

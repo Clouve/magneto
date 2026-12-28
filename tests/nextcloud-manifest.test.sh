@@ -57,10 +57,10 @@
 #   - the two files agree: the same variables for the app and the database, and
 #     the same skills URL.
 #
-# README.md has one check of its own: it must still hold the line
-# "## A half-finished first install". The before-starting hook's refusal
+# README.md has two checks of its own. It must still hold the line
+# "## A half-finished first install": the before-starting hook's refusal
 # message sends operators to that heading, and nothing else would notice a
-# rename.
+# rename. And its trusted_domains row says when the Clouve host isn't trusted.
 #
 # The files come from apps/nextcloud/ in this repo. NC_APP_DIR points the test
 # at another folder with the same layout (the two compose files,
@@ -239,7 +239,8 @@ MANIFEST_VOLUME = {
     DB: ("dbdata", "/var/lib/mysql", 10, "Nextcloud's MariaDB database files"),
 }
 
-# The probe: Moodle's budget (about 8.5 minutes before a restart), the same numbers twice.
+# The probe: Moodle's budget (about 10 minutes before a restart, 8.5 in a version published before 5.0.6), the same
+# numbers twice.
 MANIFEST_PROBE = {"enabled": True, "type": "Command", "path": PROBE, "port": 80, "initialDelay": 60,
                   "interval": 30, "timeout": 15, "failureThreshold": 15, "successThreshold": 1}
 DB_PROBE = {"enabled": False, "type": "TCP", "path": "/", "port": 3306, "initialDelay": 30, "interval": 10,
@@ -598,6 +599,10 @@ def check_readme():
         return
     check("README.md has the line %r, which the before-starting hook's refusal message cites" % HALF_FINISHED_HEADING,
           HALF_FINISHED_HEADING in lines, "no line of README.md is exactly %r" % HALF_FINISHED_HEADING)
+    # nextcloud-image.test.sh shows it: a site that starts with a custom domain doesn't trust the Clouve host (D506-113).
+    row = [line for line in lines if line.startswith("| `trusted_domains` |")]
+    check("README.md says that the Clouve host answers HTTP 400 when the domain was chosen at the install",
+          len(row) == 1 and "chosen at the install, the Clouve host answers HTTP 400" in row[0], "its trusted_domains row: %r" % row)
 
 
 print("clv-docker-compose.yml (the marketplace manifest)")
@@ -610,7 +615,7 @@ compose_text, compose_doc = load(COMPOSE)
 if compose_doc is not None:
     check_compose(compose_text, compose_doc, manifest_doc)
 
-print("README.md (the heading that the before-starting hook cites)")
+print("README.md (the heading that the before-starting hook cites, and the trusted_domains row)")
 check_readme()
 
 print()

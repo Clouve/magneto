@@ -160,7 +160,8 @@ The container starts as root: tini, the entrypoint and the clouve-ops sshd run a
   `odoo` while they are root's (a new cluster disk), and keeps their mode. It also gives `odoo` every file in
   `/var/lib/odoo` that isn't `odoo`'s, since older images ran Odoo as root and left such files. That pass reads the
   whole folder, filestore included, so it runs once per volume: it then writes `/var/lib/odoo/.odoo_owner_pass` (as
-  `odoo`), and later starts skip it, which keeps them inside the 360 s the health check allows. Every file in
+  `odoo`), and later starts skip it, which keeps them inside the 10 minutes or so that the health check allows (360 s in
+  a version published before 5.0.6). Every file in
   `/mnt/extra-addons` that isn't `odoo`'s goes to `odoo` at every start: a module copied in as root can be unreadable
   to `odoo`, modules come and go between starts, and the folder is small. `lost+found` stays as it is in both.
 - A deployment moved back to an image from before 2026-11-03 and then forward again keeps the files of root's that

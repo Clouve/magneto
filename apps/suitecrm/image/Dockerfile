@@ -213,7 +213,8 @@ COPY Dockerfile /clouve/suitecrm/Dockerfile
 # COPY keeps the modes of the checkout, so set them here: files 644, and the scripts 755 (lib.sh is sourced, not
 # run). The sshd drop-in lands where the system-wide sshd_config's Include picks it up, and the Apache drop-in
 # is enabled and checked. Then the package's keep-list gets the image's own entries, so that SuiteCRM's upgrade
-# leaves them on a volume this image installed. Last, the build id is recorded (installer/build-id.sh): an
+# leaves them on a volume this image installed. The line of SuiteCRM's installer that install.sh changes while it runs
+# (lib.sh, sc_install_secrets_ready) has to be there once. Last, the build id is recorded (installer/build-id.sh): an
 # upgrade that failed twice is tried again only by another build, so the id changes with everything a fix can
 # be in.
 RUN chmod -R u=rwX,go=rX /clouve/suitecrm/installer /clouve/suitecrm/Dockerfile \
@@ -225,6 +226,7 @@ RUN chmod -R u=rwX,go=rX /clouve/suitecrm/installer /clouve/suitecrm/Dockerfile 
     && keep=/clouve/suitecrm/app/config/services/system/upgrades.yaml \
     && /clouve/suitecrm/installer/patch-keep-list.sh "$keep" clouve .suitecrm_initialized .suitecrm_url lost+found \
     && chmod 0644 "$keep" \
+    && test "$(grep -cF "dumpFile('config_si.php'," /clouve/suitecrm/app/core/backend/Install/LegacyHandler/InstallHandler.php)" = 1 \
     && chown -hR root:root /clouve /etc/apache2 \
     && /clouve/suitecrm/installer/build-id.sh > /clouve/suitecrm/BUILD \
     && grep -qE '^[0-9a-f]{16}$' /clouve/suitecrm/BUILD

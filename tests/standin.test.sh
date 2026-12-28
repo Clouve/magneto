@@ -13,7 +13,9 @@
 # static   the four copies are the same; each Dockerfile copies standin/ and adds busybox-static; each entrypoint
 #          sources standin.sh, sets STANDIN_APP to its app, starts the set-up page for an install or a redo and stops
 #          the stand-in before its exec, ending the set-up's limit on the line before (ownCloud: its pre-server hook,
-#          D503-540); gate_wait starts the stopped page.
+#          D503-540). Between that stop and the exec only comments, the last look for a stop request (stopped,
+#          D506-36) and ownCloud's removal of an old Apache's pid file may stand, and a copy of each entrypoint with
+#          another command there has to fail. gate_wait starts the stopped page.
 # images   each image's own files, as root in the image (--network none; SYS_PTRACE added only so the test can read
 #          an answer's environment), with the STANDIN_ settings its entrypoint sets: the stopped page (/, the health
 #          check's path, HEAD, another path, a POST with a body, IPv6, a request with a script in its path), who runs
@@ -70,6 +72,36 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# May stand between standin_stop and the exec: awk's condition for such a line
+BETWEEN='/^ *#/ || /^ *stopped$/ || /^ *pgrep -x apache2 > \/dev\/null \|\| rm -f -- "[^"]*"$/'
+# stop_then_exec FILE [limit]: every standin_stop in FILE is followed by its exec (Odoo: by the line that gives it its
+# default command), with nothing between them but the lines above. A stop that an if holds alone (ownCloud's, on a start
+# that installs nothing) has none. With "limit", gate_limit_end is on the line before each stop that an exec follows. One
+# such line is enough for the others when an unindented gate_limit_end, which every start runs, comes before them
+# (Nextcloud's, which ends the limit before its hooks).
+stop_then_exec() {
+  awk -v limit="${2:-}" "
+    s && ($BETWEEN) { next }"'
+    s { if (/^ *(exec |\[ \$# -gt 0 \] \|\| set -- )/) { n++; if (ends) right++; else if (limit != "" && !every) bad = 1 } else if (!/^ *fi$/) bad = 1
+        s = 0 }
+    /^ *gate_limit_start / { every = 0 }
+    /^ *gate_limit_end$/ { g = NR } /^gate_limit_end$/ { every = 1 }
+    /^ *standin_stop$/ { s = 1; ends = (g && NR - g == 1) }
+    END { exit !(n && !s && !bad && (limit == "" || right)) }' "$1"
+}
+# another_command FILE: FILE once for each of its stops that an exec follows, with another command right before that exec.
+# Prints how many of these copies stop_then_exec takes, or "no copy" when FILE has no such stop.
+another_command() {
+  local line taken="no copy"
+  while read -r line; do
+    sed "${line}i sleep 1" "$1" > "$WORK/another.sh"
+    [ "$taken" != "no copy" ] || taken=0
+    ! stop_then_exec "$WORK/another.sh" || taken=$((taken + 1))
+  done < <(awk "s && ($BETWEEN) { next }"'
+    s && /^ *(exec |\[ \$# -gt 0 \] \|\| set -- )/ { print NR } { s = 0 } /^ *standin_stop$/ { s = 1 }' "$1")
+  echo "$taken"
+}
+
 case_static() {
   local a f ep df p
   echo "static: the copies, the Dockerfiles and the entrypoints"
@@ -85,14 +117,11 @@ case_static() {
     check "$a: the entrypoint sources the stand-in" grep -qx '\. /clouve/standin/standin\.sh' "$ep"
     check "$a: ... names its app" grep -qx "STANDIN_APP=$a" "$ep"
     check "$a: ... starts the set-up page for an install or a redo" grep -qE '^ *standin_start setup$' "$ep"
-    check "$a: ... and stops the stand-in right before its exec" \
-      awk '/^ *standin_stop$/ { s = NR } /^ *(exec |\[ \$# -gt 0 \]|pgrep -x apache2)/ && s && NR - s <= 2 { ok = 1 } END { exit !ok }' "$ep"
+    check "$a: ... and stops the stand-in right before its exec" stop_then_exec "$ep"
+    assert_eq "$a: ... where another command would be found" 0 "$(another_command "$ep")"
     # A set-up that finished ends its limit's watchdog there; without it, the watchdog outlives the exec and takes the
-    # working site down at the limit, with no STOPPED line (D503-540). ownCloud's wrapper keeps the page through its
-    # install, so its pre-server hook ends both (below).
-    [ "$a" = owncloud ] || check "$a: ... and ends the set-up's limit on the line before that stop (D503-540)" \
-      awk '/^ *gate_limit_end$/ { g = NR } /^ *standin_stop$/ { s = (g && NR - g == 1) ? NR : 0 }
-        /^ *(exec |\[ \$# -gt 0 \]|pgrep -x apache2)/ && s && NR - s <= 2 { ok = 1 } END { exit !ok }' "$ep"
+    # working site down at the limit, with no STOPPED line (D503-540). ownCloud's pre-server hook ends both too (below).
+    check "$a: ... and ends the set-up's limit on the line before that stop (D503-540)" stop_then_exec "$ep" limit
   done
   # The stopped page sends people to the AI Assistant only where there is one: CLOUVE_OPS_PASSWORD is set only then
   # (D503-1351). The entrypoint's own lines run here with it, without it and with an empty one.
@@ -124,8 +153,9 @@ case_static() {
   # Another command than the image's: its exec replaces the shell that holds the limit's trap, so the limit and the page
   # end first, or the limit kills the command with no STOPPED line (D503-1104).
   check "owncloud: another command's exec comes after the set-up's limit and the stand-in end (D503-1104)" awk \
-    '/^ *gate_limit_end$/ { g = NR } /^ *standin_stop$/ { s = (g && NR - g == 1) ? NR : 0 }
-      /^ *exec "\$ORIGINAL_ENTRYPOINT" "\$@"$/ { n++; if (!(s && NR - s == 1)) bad = 1 } END { exit !(n == 1 && !bad) }' \
+    "s && ($BETWEEN) { next }"'
+      /^ *exec "\$ORIGINAL_ENTRYPOINT" "\$@"$/ { n++; if (!s) bad = 1 }
+      { s = 0 } /^ *gate_limit_end$/ { g = NR } /^ *standin_stop$/ { s = (g && NR - g == 1) } END { exit !(n == 1 && !bad) }' \
     "$REPO/apps/owncloud/image/installer/entrypoint.sh"
   check "install-gate.sh's gate_wait starts the stopped page" \
     grep -qE '^ +standin_start stopped$' "$REPO/apps/moodle/image/installer/install-gate.sh"

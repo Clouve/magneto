@@ -113,8 +113,9 @@ database update did.
    makes sure the image's state folder is safe (see "The state folder").
 4. It starts a stand-in for the health check on port 8080 (`standin-router.php`, on PHP's built-in server). The
    stand-in answers `GET /` with 200 and a short page, and everything else with 503 and `Retry-After`. It runs until
-   Apache takes the port. The platform restarts a container that doesn't answer for about 105 seconds, and a first
-   copy of 22,000 files or an upgrade can take longer than that.
+   Apache takes the port. The platform restarts a container that doesn't answer within about 5 minutes of its start
+   (105 seconds in a version published before 5.0.6), and a first copy of 22,000 files or an upgrade can take longer
+   than that.
 5. When the AI Assistant's skill has a restore under way (`clouve/backups/RESTORE-IN-PROGRESS`), it waits until
    that marker is gone (see "A restore that the skill has under way").
 6. It waits for the database.

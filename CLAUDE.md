@@ -76,6 +76,9 @@ For the local AI Assistant, export `MAGNETO_AGENT_LLM_BASE_URL` and `MAGNETO_AGE
 - **UAT and prod pushes need a new-disk pass.** `build-uat.sh` and `build-prod.sh` refuse an app until
   `bash tests/new-disk-start.test.sh <app>` has passed on its current source, on this machine. Any change to a file under the
   app's folder, its README included, makes the pass stale. `--skip-new-disk-check` pushes anyway, for emergencies only.
+- **An app with a ready-made database (`image/installer/<app>-ready.json`) needs an up-to-date one too.** When the app's version,
+  its MySQL or the source it was made from changed, the push stops and names the `apps/<app>/ready-db/make.sh` to run
+  (`lib/ready-db-record.sh`). Any other push only warns.
 - **Push with these scripts, never `docker push`.** The app images' Dockerfiles set `io.clouve.signal=1`, which marks Clouve's
   own images. A push to a project that isn't Clouve's own (`HOUSE_PROJECTS` in `build.sh`), e2eorg included, sets it to 0, and
   thermo refuses a listing with a `1` image unless its organization is a house organization.

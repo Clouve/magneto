@@ -181,7 +181,7 @@ services:
       DB_PASSWORD: moodle-mysql-password
       MOODLE_URL: http://localhost:8080
       MOODLE_SITE_NAME: '{org.name}'
-      MOODLE_SHORTNAME: NA
+      MOODLE_SHORTNAME: '{org.name}'
       MOODLE_FULLNAME: '{user.firstName} {user.lastName}'
       MOODLE_EMAIL: '{user.userEmail}'
       MOODLE_USERNAME: '{user.firstName}_{user.lastName}'

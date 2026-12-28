@@ -15,7 +15,8 @@
 #   gate_db_empty       no gibbon table in the database.
 #   redo_cut_install    for S/installing without S/installed: what the cut install made goes (every gibbon table, and
 #                       everything in /var/www/html but S and lost+found), once the killed install's statements have
-#                       ended in the database.
+#                       ended in the database. Also after an install from the ready-made database that failed in this
+#                       start (ready-db.sh).
 # Apache never serves installer/ (apache-no-web-installer.conf, which the entrypoint puts in place at every start).
 # These functions need root-paths.sh's in_folder and the DB_* settings. None of them prints anything that was in a
 # file or the database.
@@ -29,6 +30,20 @@ INSTALL_REDO_WAIT=180
 # client's environment, never on its command line.
 _gb_sql() {
   MYSQL_PWD="$DB_PASSWORD" mysql --skip-ssl -h "$DB_HOST" -u "$DB_USER" -N -B "$DB_NAME" -e "$1"
+}
+
+# gibbon_storable_names: the names that a first install and gibbon_finish_cut_install write, as Gibbon's tables can hold
+# them (storable-name.php says why; D506-26). A name with nothing left counts as none given, so it gets the default. In
+# UTF-8 only a character above U+FFFF has a byte from F0 on, so a start without one in its names runs nothing here. If
+# PHP fails, the name stays as it came.
+gibbon_storable_names() {
+  local n v LC_ALL=C
+  for n in GIBBON_TITLE GIBBON_FIRSTNAME GIBBON_LASTNAME GIBBON_SYSTEM_NAME GIBBON_ORGANISATION_NAME \
+    GIBBON_ORGANISATION_INITIALS; do
+    [[ "${!n:-}" == *[$'\xf0'-$'\xff']* ]] || continue
+    v="$(php -n "$GIBBON_PACKAGE_INSTALLER/storable-name.php" < <(printf '%s' "${!n}"))" || continue
+    export "$n=$v"
+  done
 }
 
 # gibbon_table_count: how many tables and views named gibbon... the database has; status 1 when it can't be read.
@@ -298,14 +313,15 @@ _gb_empty_here() {
     -exec rm -rf -- {} +
 }
 
-# redo_cut_install: for S/installing without S/installed. Logs its line (WORDS 36), waits until the cut-off install's
-# statements have ended in the database, drops the gibbon tables and checks that none is left, then empties
-# /var/www/html (S and lost+found stay), so that the start installs as on a new site. Status 1, after one line that
-# says what is left (gate_redo_failed), when a step fails; S/installing stays until an install has finished, so the
-# next start tries again.
+# redo_cut_install [after-ready]: for S/installing without S/installed. Logs its line (WORDS 36), waits until the
+# cut-off install's statements have ended in the database, drops the gibbon tables and checks that none is left, then
+# empties /var/www/html (S and lost+found stay), so that the start installs as on a new site. Status 1, after one line
+# that says what is left (gate_redo_failed), when a step fails; S/installing stays until an install has finished, so
+# the next start tries again. With after-ready it leaves its line out: the install that failed was this start's own,
+# from the ready-made database, and the entrypoint has logged that (ready-db.sh).
 redo_cut_install() {
   local n rc=0
-  gate_redo_line
+  [[ "${1:-}" == after-ready ]] || gate_redo_line
   _gb_wait_for_quiet_database || rc=$?
   case "$rc" in
     0) ;;

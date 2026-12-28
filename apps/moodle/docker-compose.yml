@@ -95,8 +95,8 @@ services:
       MOODLE_USERNAME: admin
       MOODLE_TIMEZONE: UTC
       MOODLE_PASSWORD: Admin@123
-      MOODLE_FULLNAME: Administrator
-      MOODLE_SHORTNAME: Admin
+      MOODLE_FULLNAME: Admin User
+      MOODLE_SHORTNAME: Moodle
       MOODLE_LOG_LEVEL: info
       # Cron Configuration
       # Cron schedule in standard cron format (minute hour day month weekday)

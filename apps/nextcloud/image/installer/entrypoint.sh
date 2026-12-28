@@ -11,7 +11,10 @@
 #      (SIGWINCH) on to it and reaps what SSH sessions leave behind.
 #   1. As tini's child, it traps the stop signal, copies the passwords into shell variables and takes every one out of
 #      its environment, so nothing it starts later has one: not Valkey, sshd, cron, the hooks or Apache. A step that
-#      needs one gets it on its stdin.
+#      needs one gets it on its stdin. In a start that takes long (a first install or its redo, an upgrade, a start after
+#      a stop or with a cut-off restore: nc_long_start) the stand-in's set-up page goes up on port 80 here, before the
+#      database answers, and stays until Apache takes the port (D506-12). Before that, the install gate's record moves
+#      from .clouve-state, where images before 5.0.6 kept it, to _oc_upgrade (nc_move_old_record, D506-120).
 #   2. PHP's limits go into conf.d/zz-clouve.ini as plain values. The official nextcloud.ini reads them from the
 #      environment, and occ run through sudo has none, so it would run at 128 MB with a warning on stdout.
 #   3. Apache's worker count and the preview concurrency follow the container's memory limit (the sizing is in lib.sh).
@@ -22,13 +25,13 @@
 #      only when there is one.
 #   6. It waits up to 5 minutes for the database, then exits 1, so that nothing after it runs occ against a database
 #      that is not up yet. Then the install gate (design-kit 14.2 and 14.3, D503-217; installer/install-gate.sh and
-#      install-record.sh) decides from root's record in /var/www/html/.clouve-state and Nextcloud's own test (version.php
+#      install-record.sh) decides from root's record in /var/www/html/_oc_upgrade and Nextcloud's own test (version.php
 #      and config.php's 'installed' => true) whether this start installs Nextcloud, redoes a first install that was cut
 #      off, starts the installed site, or stops: a site that isn't installed on a volume that holds one gets the STOPPED
 #      line, the note and the stand-in's stopped page, and no Apache, cron or install, so no start ever serves
 #      Nextcloud's web installer. A first install needs NEXTCLOUD_ADMIN_PASSWORD (checked before anything is written),
-#      and runs under the set-up's limit with the stand-in's set-up page on port 80. Only then, at every start that goes
-#      on, the volume's top folder becomes www-data's when it is root's, as on a new Kubernetes disk
+#      and runs under the set-up's limit. Only then, at every start that goes on, the volume's top folder becomes
+#      www-data's when it is root's, as on a new Kubernetes disk
 #      (nc_claim_new_volume), so that www-data can make the init lock in step 8; and when config.php exists, config.php's
 #      database settings are made to match NEXTCLOUD_DB_* (nc_repair_db_config as www-data, the password on its stdin).
 #      A cloned deployment's config.php still names the database it was copied from, and the official entrypoint's own
@@ -44,14 +47,17 @@
 #      environment, and it runs only on an empty volume and ends before Apache starts (the design's one exception). The
 #      hooks skip their work in it (CLV_NC_FIRST_INSTALL_STEP); the next step runs them. A failure ends the start with
 #      one line, and no Apache. When it ends, the install gate records that Nextcloud is installed (14.3), and the
-#      stand-in lets go of port 80.
-#  11. exec /entrypoint.sh apache2-foreground, which installs or upgrades nothing on a site of its version, runs the
-#      before-starting hook (the settings, and the first-install steps while they aren't done) and becomes Apache,
-#      tini's child. While a restore is cut off and the code on the volume is not this image's, it starts Apache on
-#      the volume's code instead (nc_hold_upgrade_for_restore), so no upgrade runs on a half-restored database and the
+#      set-up's limit ends.
+#  11. The official entrypoint again, as a child (start_nextcloud): it upgrades a site with older code, installs and
+#      upgrades nothing on a site of its version, and runs the before-starting hook (the settings, and the first-install
+#      steps while they aren't done). A hook that has long work to finish asks for the set-up page first, when it isn't
+#      up. Then the stand-in lets go of port 80, and this script becomes Apache, tini's child. While a restore is cut
+#      off and the code on the volume is not this image's, it starts Apache on the volume's code instead (nc_hold_upgrade_for_restore), so no upgrade runs on a half-restored database and the
 #      AI Assistant can still reach Nextcloud to finish or undo the restore. The build changed three lines of the
 #      official entrypoint (patch-official-entrypoint.sh): it opens the init lock read-only, it runs the volume's
 #      version.php as www-data, and it installs through occ-install.sh.
+#      When it fails because occ can't load an app that the database says is on, this start stops as in step 6
+#      (stop_at_broken_app). After any other failure it ends with that status, and the container restarts.
 #
 # This script never logs or echoes a password and never puts one on a command line. Its first command starts the
 # signal writer (installer/clouve-signal.sh): everything it and the programs it starts print goes to the container's
@@ -76,7 +82,11 @@ signal_start
 . "$installer/install-record.sh" || { printf '[nextcloud] ERROR: cannot read %s\n' "$installer/install-record.sh" >&2; exit 1; }
 # The stand-in (/clouve/standin/standin.sh, the same files in every image that has one): a static page on port 80 for
 # visitors while the site is stopped at the install gate (gate_wait starts it) or a first install or its redo runs. The
-# platform's probe is healthcheck.sh, which reads the gate's record for both cases. It stops before Apache takes the port.
+# platform's probe is healthcheck.sh, which passes on purpose in every state that nothing may cut short, so whenever it can
+# pass before Apache has the port, the page is up (D506-12): from the end of step 1 in a start that takes long
+# (nc_long_start in install-record.sh), and from the hook's request in one whose hook finishes what an earlier start left
+# undone (step 11). It stops right before Apache takes the port. In a start without the page, the note plain-start
+# (nc_note_plain_start in lib.sh) keeps the probe from passing on the official entrypoint's short hold of the init lock.
 # shellcheck source=../standin/standin.sh
 . /clouve/standin/standin.sh
 STANDIN_APP=nextcloud
@@ -87,6 +97,19 @@ STANDIN_PATHS=/status.php
 # CLOUVE_OPS_PASSWORD only then (read before step 1 takes it out of the environment).
 STANDIN_ASSISTANT=no
 if [ -n "${CLOUVE_OPS_PASSWORD:-}" ]; then STANDIN_ASSISTANT=yes; fi
+
+# page_up: whether the stand-in runs.
+page_up() {
+    [ -n "$STANDIN_PID" ] && kill -0 "$STANDIN_PID" 2>/dev/null
+}
+# setup_page: the stand-in's set-up page, unless it is up already: starting it again would close the port for a moment.
+# With the page up, this is no plain start any more, so the note goes, and only then.
+setup_page() {
+    if ! page_up; then
+        standin_start setup
+    fi
+    nc_note_plain_start off
+}
 
 # --- 0. tini, and what PID 1's environment holds ---------------------------------------------------------------------
 
@@ -157,6 +180,19 @@ if [ -z "$db_password" ]; then
 fi
 
 # Whether the owner's password matters is the install gate's call (step 6): only a first install needs it.
+
+# The install gate's settings (step 6). GATE_TOP comes this early for nc_long_start, which reads the record.
+GATE_APP=nextcloud
+GATE_TITLE=Nextcloud
+GATE_TOP=/var/www/html
+GATE_VOLUMES=(/var/www/html)
+# First of all the record goes where this image keeps it: everything below reads it there.
+nc_move_old_record || exit 1
+if nc_long_start; then
+    setup_page
+else
+    nc_note_plain_start on
+fi
 
 # --- 2. PHP's limits -------------------------------------------------------------------------------------------------
 
@@ -285,10 +321,6 @@ nc_log "the database answers"
 # The install gate: it only reads (version.php, config.php as www-data, the database) and decides; on installed it
 # also writes the record's installed (when missing) and last-good (15.4).
 image_version=$(nc_version_of /usr/src/nextcloud/version.php)
-GATE_APP=nextcloud
-GATE_TITLE=Nextcloud
-GATE_TOP=/var/www/html
-GATE_VOLUMES=(/var/www/html)
 # install-record.sh's gate_app_installed sets both for a site that isn't installed.
 GATE_GONE="version.php is gone"
 GATE_REPAIR=no
@@ -313,7 +345,7 @@ case $GATE_DECISION in
             gate_wait
         fi
         unset NEXTCLOUD_ADMIN_PASSWORD
-        standin_start setup
+        setup_page
         # The set-up's limit (D503-381; install-gate.sh's gate_limit_start): past it the start stops with its own
         # STOPPED line, the note and the stopped page, instead of showing the set-up page for good. 2400 s is above
         # the slowest first install measured (the image's README), and CLOUVE_INSTALL_LIMIT_SECONDS can set another.
@@ -328,11 +360,14 @@ case $GATE_DECISION in
     stop)
         # The site isn't installed, but the volume holds one: no install, no cron and no Apache. The STOPPED line, the
         # note, the stand-in's stopped page and the wait; sshd is up already (step 5).
+        nc_note_plain_start off
         gate_stop "$(nc_version_of /var/www/html/version.php)" "$image_version"
         # shellcheck disable=SC2119  # no command to start: sshd is up already
         gate_wait
         ;;
 esac
+# The time of an earlier stop, for a start that stops again in step 11.
+stop_since=$(_gate_stop_since)
 gate_clear_note || exit 1
 stopped
 
@@ -388,6 +423,7 @@ nc_make_init_lock /var/www/html/nextcloud-init-sync.lock || :
     trap '' HUP
     exec "$installer/start-cron.sh"
 ) &
+cron_pid=$!
 
 # --- 10. the first install -------------------------------------------------------------------------------------------
 
@@ -406,7 +442,7 @@ if [ "$GATE_DECISION" != installed ]; then
     # no code of the site has been served yet: from here on the install gate counts Nextcloud as installed (14.3).
     gate_set installed || exit 1
 fi
-unset admin_password db_password
+unset admin_password
 
 # --- 11. the official entrypoint -------------------------------------------------------------------------------------
 
@@ -416,11 +452,89 @@ unset admin_password db_password
 # meanwhile (step 9 needs the image's version.php).
 if nc_hold_upgrade_for_restore; then
     nc_warn "A restore was cut off ($(nc_marker_path restore) is there), and the code on the volume is not this image's, so the upgrade waits until the AI Assistant finishes or undoes the restore. Apache starts on the code that is there, without the official entrypoint."
+    nc_note_plain_start off
     gate_limit_end
     standin_stop
+    stopped
     exec "$@"
 fi
-# The set-up's limit ends, and the stand-in lets go of port 80 (both do nothing when they didn't run).
+# The set-up's limit ends here, before the hooks, whose app downloads have limits of their own.
 gate_limit_end
+
+# start_nextcloud: the official entrypoint's own work: an upgrade when the volume has older code, then the before-starting
+# hook. It runs as a child, so that this script, which is root's and has the stand-in, keeps the page up until that work
+# has ended, and starts it when the hook asks (nc_ask_for_page in lib.sh; CLV_NC_PAGE=ask says that somebody listens). Its
+# command is `apache2 -v`, which prints Apache's version and ends: the official entrypoint does its work only for a
+# command named apache. A stop request lets the work end and then ends the start. The status is the official entrypoint's.
+start_nextcloud() {
+    local rc=0 pid nap wanted answer ask=ask
+    wanted=$(nc_marker_path page-wanted)
+    answer=$(nc_marker_path page-answer)
+    rm -rf -- "$wanted" "$answer" "$(nc_marker_path broken-app)" || :
+    if page_up; then ask=''; fi
+    CLV_NC_PAGE=$ask /entrypoint.sh apache2 -v &
+    pid=$!
+    while [ -n "$ask" ] && kill -0 "$pid" 2>/dev/null; do
+        if [ -e "$wanted" ]; then
+            setup_page
+            : >"$answer" || :
+            ask=''
+        else
+            sleep 0.2 &
+            nap=$!
+            wait -n "$pid" "$nap" || :
+        fi
+    done
+    # a signal ends a wait early (the status is above 128 then too), so wait until the child is gone
+    while kill -0 "$pid" 2>/dev/null; do
+        wait "$pid" || :
+    done
+    wait "$pid" || rc=$?
+    return "$rc"
+}
+
+# stop_at_broken_app: for a start whose official entrypoint failed. When the hook left the id of an app that occ can't load
+# (nc_app_in_error in lib.sh) and the database says that this app is on, every start would end the same way, seconds
+# after it began, and take SSH with it. (occ loads no app that is off, so one that is off is not the cause, even when
+# the error names a class of it that another app asked for.) So this start stops as at the install gate: the STOPPED
+# line, the note (kind=app), the stopped page and the wait, with sshd up and no cron. It changes nothing on the site: the
+# AI Assistant or support repairs the app or moves its folder away and ends the wait (the README, "An app that keeps
+# Nextcloud from starting"), and the next start checks again. In every other case it returns, and the start ends as
+# before. www-data wrote the id, so root checks it again.
+stop_at_broken_app() {
+    local app on
+    app=$(nc_www_read "$(nc_marker_path broken-app)") || return 0
+    nc_is_app_id "$app" || return 0
+    on=$(nc_sql "SELECT configvalue FROM ${NC_PREFIX}appconfig WHERE appid = '$app' AND configkey = 'enabled'" 2>/dev/null) || return 0
+    [ -n "$on" ] && [ "$on" != no ] || return 0
+    stopped
+    kill "$cron_pid" 2>/dev/null || :
+    nc_note_plain_start off
+    _gate_stop_log "the app $app keeps Nextcloud from starting: some of its files are missing, or PHP can't run them. Nothing was changed. The AI Assistant or Clouve support can move the app's folder out of the way and start the container again. Nextcloud then runs without $app, and the app's data stays." \
+        "$stop_since" "$(nc_version_of /var/www/html/version.php)" "$image_version" "" app
+    # shellcheck disable=SC2119  # no command to start: sshd is up already
+    gate_wait
+}
+
+case ${1-} in
+    apache*)
+        rc=0
+        start_nextcloud || rc=$?
+        stopped
+        if [ "$rc" -ne 0 ]; then
+            stop_at_broken_app
+            exit "$rc"
+        fi
+        # The stand-in lets go of port 80 (nothing to do when it didn't run), and this script becomes Apache. A stop that
+        # came meanwhile still ends the start here.
+        nc_note_plain_start off
+        standin_stop
+        stopped
+        exec "$@"
+        ;;
+esac
+# Another command than the image's: the official entrypoint runs it, and does nothing else.
+nc_note_plain_start off
 standin_stop
+stopped
 exec /entrypoint.sh "$@"

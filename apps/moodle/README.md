@@ -251,12 +251,13 @@ docker exec moodle_app grep -E '^\$CFG->(dbhost|dbname|dbuser|wwwroot|sslproxy)'
 
 ### Initial Installation Configuration (Used Once)
 - `MOODLE_SITE_NAME` — Site title
-- `MOODLE_SHORTNAME` — Site short name
-- `MOODLE_FULLNAME` — Admin full name (or "Site administrator" display name)
+- `MOODLE_SHORTNAME` — Site short name, at most 255 characters. When it is empty, the site title is used
+- `MOODLE_FULLNAME` — The admin's full name. The last word is the last name and the words before it are the first name, each at most 100 characters. One word sets the first name only, and the last name stays Moodle's `User`. When it is empty, the admin is Moodle's `Admin User`
 - `MOODLE_EMAIL` — Admin email address
 - `MOODLE_USERNAME` — Admin username
 - `MOODLE_TIMEZONE` — The school's time zone (default: `UTC`). Everyone whose profile has no time zone of its own sees Moodle's times in it: due dates, quiz times, the calendar. The launch form asks for it and starts with the browser's own. A city is enough (`London` is `Europe/London`), in any letter case, and an old name becomes today's (`Asia/Calcutta` is `Asia/Kolkata`). A name that isn't on Moodle's list falls back to the default, with a line in the container's log. Afterwards an administrator changes it in Moodle, under Site administration, General, Location settings
 - `MOODLE_PASSWORD` — Admin password
+- `CLOUVE_READY_DATABASE` — `off` makes a new site's database with Moodle's own installer instead of the ready-made one (`false`, `no` and `0` do the same). See [The ready-made database](#the-ready-made-database)
 - `MOODLE_LOG_LEVEL` — Apache log level (`debug`, `info`, `warn`, `error`)
 
 ### Scheduled Tasks Configuration
@@ -294,7 +295,7 @@ environment:
   # Initial Installation Configuration
   MOODLE_SITE_NAME: My Moodle Site
   MOODLE_SHORTNAME: Moodle
-  MOODLE_FULLNAME: Administrator
+  MOODLE_FULLNAME: Admin User
   MOODLE_EMAIL: admin@example.com
   MOODLE_USERNAME: admin
   MOODLE_TIMEZONE: Europe/London
@@ -424,8 +425,8 @@ The Moodle image supports integration with Gibbon through multi-part environment
 1. **Multi-Part SQL Collection**: The entrypoint script automatically detects and concatenates all `MOODLE_INTEGRATION_SQL_*` environment variables in sequential order (1, 2, 3, ...).
 
 2. **Dependency Waiting**: Before executing SQL, the script:
-   - Waits for the Gibbon database to be ready (up to 60 attempts, 2 seconds each)
-   - Waits for Gibbon integration views to be created (up to 30 attempts, 2 seconds each)
+   - Waits for the Gibbon database to be ready, then for Gibbon's integration views to be created: up to 10 minutes on the start that installs Moodle, up to 2 on a later one ([the kit's README](../../bundles/education-kit/README.md#how-multi-part-integration-works) has the details)
+   - If Gibbon still isn't there, starts Moodle without the link and leaves `gibbon-late.sh` running beside it. That asks for Gibbon every 10 seconds, and when Gibbon has answered three times in a row it restarts Moodle once. That start makes the link
    - Validates required Gibbon database environment variables
 
 3. **Idempotency**: Integration setup runs only once. A marker file is created at `$INSTALLED_VERSIONS_PATH/.gibbon-integration-setup` to prevent re-execution on container restarts.
@@ -978,6 +979,75 @@ What changes for a site that moves from 5.2 to 5.3:
   a newer copy of the plugin.
 - Moodle 5.3 needs PHP 8.3 and MySQL 8.4, which the images already have, and upgrades only from 4.4 or later.
 
+### The ready-made database
+
+Moodle's installer makes 499 tables and about 11,700 rows one after the other. On the listing's MySQL (0.5 CPU) that was
+most of a first install. The image therefore carries the result, `image/installer/moodle-ready.sql.gz`, and a new site
+loads that (release 5.0.6). `tests/moodle-ready-db.test.sh` installs two sites with the same details, one each way, and
+compares every table, row and stored file.
+
+Nothing in the file belongs to a site. Where Moodle's installer makes a value for each site, the file has the marker
+`CLOUVE-PER-SITE`, nothing, or the time of the load. `image/installer/ready-site.php` then makes the site's own values
+with Moodle's functions:
+
+| What a site has for itself | How the ready way makes it |
+|---|---|
+| The site identifier (`siteidentifier`) | `random_string(32)` and the host, as `xmldb_main_install()` |
+| The two keys that sign for other systems, and their names (`mod_lti`, `enrol_lti`) | `mod_lti_verify_private_key()` and `enrol_lti_verify_private_key()` |
+| The guest's and the admin's password hashes | Moodle's password service, with a new salt for each |
+| The admin's username and email, the support address, the site's name and short name | The launch form's values, as `install.php` gets them |
+| The calendar's and the badges' salts, the no-reply address, the badges' contact, the Shibboleth sign-in text | The default of Moodle's own setting |
+| Those settings' rows in the two logs (`config_log`, `logstore_standard_log`) | The same values |
+| The site's address (`mnet_host`, `adminpresets`) and its container's | `$CFG->wwwroot`, and the address its host has |
+| The minutes, hours and days that Moodle draws for its scheduled tasks, and each first run | `reset_scheduled_tasks_for_component()` |
+| The two tasks that run once | `queue_adhoc_task()` |
+| Every time of the install | The time of the load |
+| The time zone | `time-zone.php`, as in Moodle's own way |
+
+A start uses the file only for a site's first try at its install, and only when all of this is true:
+
+- `CLOUVE_READY_DATABASE` isn't `off`.
+- The site's address starts with `https://`, as every deployment's does. Moodle's installer stores other settings for an `http` site.
+- The file and its record, `image/installer/moodle-ready.json`, are in the image, and the file has the record's SHA-256.
+- The record names this image's Moodle release and the versions hash of this image's Moodle code.
+- The database has no `mdl_` table, its MySQL has the record's series (8.4), and its collation is the record's.
+
+Otherwise Moodle's own installer makes the database, and the log says why:
+`[clouve-start] Moodle's ready-made database isn't used: <reason>. Moodle's own installer makes the database.`
+
+`install.sh ready` goes through these steps, each with 300 seconds:
+
+1. `install.php --skip-database` writes `config.php` and checks the server, as in Moodle's own way.
+2. Three clients load the file side by side, as root, from the image. The start then counts the tables and rows and
+   compares them with the record, in the same 300 seconds.
+3. `ready-site.php` runs as `www-data`.
+4. The start looks for the marker in the whole database and in `moodledata`, and checks that the site has an identifier
+   and counts as installed.
+
+If a step fails or runs out of time, the start logs
+`[clouve-start] Moodle couldn't be installed from the ready-made database, so what that left is removed and Moodle's own installer runs.`,
+clears the tables and the site's folders as after a cut install (the next section), and installs with Moodle's own
+installer in the same start. If it can't clear them, it ends, and the next start tries again. After a start that was
+cut off on the way, the next one installs again, also with Moodle's own installer.
+
+A line at the end of a first install says which way it went:
+`[clouve-start] Moodle was installed from the ready-made database. The database step took <n> s.` or
+`[clouve-start] Moodle was installed by its own installer. The database step took <n> s.`
+
+**When Moodle's release, a plugin or a PHP extension in the image changes**, make the file again: build the image, run
+`apps/moodle/ready-db/make.sh`, build the image again, run `bash tests/moodle-ready-db.test.sh`, and commit
+`moodle-ready.sql.gz` and `moodle-ready.json`. If this is forgotten, new sites still install correctly, only slower.
+`./build.sh` then refuses a push to UAT or prod and says to run `make.sh`. For a new release
+`tests/ready-db-record.test.sh` fails too. A changed plugin shows only in the image, which the push asks
+(`ready-db/source.sh`). No check sees a changed PHP extension: Moodle has the settings of LDAP and Solr only with their
+extensions, so new sites from an old file would have other settings than Moodle's own installer gives them. Only the cases
+`make` and `same` of `tests/moodle-ready-db.test.sh` find that.
+
+`make.sh` installs Moodle twice with different details and stops when the two still differ after `ready-db/mark.py` has
+taken out what it knows. It names the table, the row and the column. A new Moodle then makes one more value for each
+site: add it to `mark.py`, to `ready-site.php` and to the table above. It also stops when Moodle's installer makes a
+procedure, a function, an event or a trigger, because the file holds only tables and rows.
+
 ### A first install that was stopped part way
 
 A first start can be stopped while `install.php` runs: the kubelet restarts a pod that misses its startup budget, and
@@ -1080,7 +1150,8 @@ As with the gate's other stops, it leaves the note, starts the clouve-ops sshd a
 the alert on STOPPED lines (D503-361) reports it. `installing` stays in the record, so the next start redoes the
 install. When the install had finished and only the steps after it ran past the limit, the line says "Moodle's first
 install finished, but the start didn't reach Moodle within 45 minutes, so it was stopped and nothing more was changed.
-Clouve support starts the container again, and the next start goes on with the installed site."
+Clouve support starts the container again, and the next start goes on with the installed site." In the Education Kit, the
+wait for Gibbon (up to 10 minutes) is one of those steps.
 `CLOUVE_INSTALL_LIMIT_SECONDS`, a whole number from 30 to 86400, sets another limit; anything else keeps the image's
 and logs a warning. `install-gate.sh` keeps the limit with a watchdog, a child of the entrypoint started with the
 set-up page (`gate_limit_start`): at the limit it leaves a mark in `/run/clouve-gate`, sends the entrypoint `SIGUSR1`
@@ -1161,6 +1232,7 @@ Before deploying to production:
    - `MOODLE_URL` - Set to your production domain (e.g., `https://moodle.school.edu`); SSL-proxy mode is enabled automatically when this starts with `https://`.
    - `MOODLE_LOG_LEVEL` - Set to `warn` or `error`.
    - `MOODLE_SITE_NAME` / `MOODLE_SHORTNAME` - Set to your institution.
+   - `MOODLE_FULLNAME` - Set to the admin's name.
 
 3. **Deploy and Verify**:
    ```bash
@@ -1190,6 +1262,11 @@ The `clv-docker-compose.yml` file contains Clouve-specific extensions for market
 - `image/Dockerfile` - Custom Moodle Docker image definition. Now also installs `openssh-server` + `sudo` and creates the `clouve-ops` operator account. It deletes the SSH host keys that installing openssh-server makes, so each container makes its own (`tests/moodle-ssh-host-keys.test.sh`).
 - `image/installer/entrypoint.sh` - Container entrypoint (install/upgrade/config-update + cron + clouve-ops sshd bring-up).
 - `image/installer/install.sh` - Initial installation logic (non-interactive `admin/cli/install.php`, then `admin/cli/cfg.php` for the time zone, both run as `www-data`).
+- `image/installer/ready-db.sh` - Whether a new site's database comes from the ready-made file, the load, and the last check of the new site (see [The ready-made database](#the-ready-made-database)).
+- `image/installer/ready-site.php` - Makes the site's own values after that load.
+- `image/installer/moodle-ready.sql.gz` and `moodle-ready.json` - The ready-made database and its record. `ready-db/make.sh` writes both.
+- `image/installer/gibbon-late.sh` - Runs beside Apache when the Education Kit's Moodle gave up waiting for Gibbon: restarts Moodle once when Gibbon answers.
+- `image/installer/site-names.php` - The names that `install.sh` sets: the site's short name, from `MOODLE_SHORTNAME`, and the admin's, from `MOODLE_FULLNAME`.
 - `image/installer/time-zone.php` - The time zone that `install.sh` sets, from `MOODLE_TIMEZONE`: a name that Moodle lists, or `UTC` with a line in the log.
 - `image/installer/install-gate.sh` - The install gate, the same file as the Gibbon, ownCloud and Odoo images': at each start it decides, before anything is written, whether Moodle is installed, installs, installs again or stops. Its record is root's `.clouve-state/` (`installing`, `installed`, `last-good`, and the `needs-attention` note a stopped start leaves), which it keeps for good (see [A first install that was stopped part way](#a-first-install-that-was-stopped-part-way)).
 - `image/installer/install-record.sh` - Moodle's side of the gate: its own test (`config.php` there and `rolesactive` set to 1, and for a stop, which of them is gone), the check for `mdl_` tables, the redo that removes what a cut first install left before installing again, `finish_install_settings` (below), and the start's ownership passes, which leave `.clouve-state/` root's.

@@ -1,13 +1,14 @@
 #!/bin/sh
-# Kubernetes probe for the nextcloud container. The platform uses this one command for both the
-# liveness and the readiness probe and runs it as
+# Kubernetes probe for the nextcloud container. The platform uses this one command for the startup,
+# the readiness and the liveness probe (a version published before release 5.0.6 has no startup
+# probe) and runs it as
 #
 #     /bin/sh -c /clouve/nextcloud/installer/healthcheck.sh
 #
 # where sh is dash, so the script has to stay POSIX. It runs as root. Exit 0 means healthy and 1
 # means not. The checks, in order:
 #
-#   0. The install gate (installer/install-gate.sh), from its record in /var/www/html/.clouve-state, which counts only
+#   0. The install gate (installer/install-gate.sh), from its record in /var/www/html/_oc_upgrade, which counts only
 #      as a folder of root's with mode 700 (not a link), where www-data can write nothing:
 #      - a stop's note there (needs-attention, a plain file): healthy. The start stopped on purpose and waits for Clouve
 #        support with the stand-in's stopped page on port 80, sshd up and no Apache; a restart can't help, and a pod
@@ -27,9 +28,16 @@
 #      entrypoint holds the lock during an install and an upgrade, and lets go before its
 #      before-starting hooks run. So the recovery of an interrupted upgrade is covered only
 #      because our before-starting hook takes the lock itself. Apache isn't running yet during
-#      any of those. The assistant's long jobs take the same lock (backups, restores and the
-#      skill's occ.sh --init-lock), and then Apache can be up, in maintenance mode. Either way, a
-#      container killed halfway through is worse off than one that waits.
+#      any of those: the root entrypoint has the stand-in's set-up page on port 80 instead (D506-12).
+#      The assistant's long jobs take the same lock (backups, restores and the skill's occ.sh
+#      --init-lock), and then Apache can be up, in maintenance mode. Either way, a container killed
+#      halfway through is worse off than one that waits.
+#      On a plain start there is no page, and the official entrypoint still takes the lock for a
+#      moment, to compare the versions. Root's note /run/clouve/plain-start is there from such a
+#      start's first step until a page goes up or Apache starts. While it is there the check waits
+#      up to 6 s for the lock, so a moment's hold is no reason to pass. A lock that is held for
+#      longer is: a job of the assistant's, which the start waits for with port 80 closed. www-data
+#      can't make, keep or remove the note.
 #   3. Valkey must answer PING.
 #   4. status.php, fetched from localhost, must answer HTTP 200 with JSON that says
 #      "installed":true. Maintenance mode and a pending upgrade answer 200 too, so they count as
@@ -37,7 +45,8 @@
 #
 # The lock is tested the safe way. The lock file and its folder are www-data's, so www-data can
 # swap the file for a symlink or a named pipe at any moment, and flock creates a file that is
-# missing. So the test runs as www-data, looks only at a plain file, and gives up after 3 s. It
+# missing. So the test runs as www-data, looks only at a plain file, and gives up after 3 s (8 s
+# while a plain start's note is there, when nothing answers on port 80 yet and curl fails at once). It
 # takes a shared lock: liveness and readiness run at the same moment, and two shared locks never
 # conflict, while every holder that counts (an install, an upgrade, a backup, a restore) holds it
 # exclusively. Only flock's own "held" (exit 75) counts as held; any other failure goes on to the
@@ -45,14 +54,16 @@
 # the 15 s the manifest allows. When it says no, it says why on stderr, and kubelet shows that text
 # in the probe-failed event.
 #
-# NC_HEALTH_LOCK, NC_HEALTH_SOCK, NC_HEALTH_URL, NC_HEALTH_MARKER and NC_HEALTH_STATE move the things it looks at.
+# NC_HEALTH_LOCK, NC_HEALTH_SOCK, NC_HEALTH_URL, NC_HEALTH_MARKER, NC_HEALTH_STATE and NC_HEALTH_PLAIN move the things
+# it looks at.
 # They are for tests/nextcloud-image.test.sh; nothing sets them in a deployment.
 
 lock=${NC_HEALTH_LOCK:-/var/www/html/nextcloud-init-sync.lock}
 sock=${NC_HEALTH_SOCK:-/run/clouve/valkey/valkey.sock}
 url=${NC_HEALTH_URL:-http://127.0.0.1/status.php}
 marker=${NC_HEALTH_MARKER:-/var/www/html/data/clouve-backups/RESTORE-IN-PROGRESS}
-state=${NC_HEALTH_STATE:-/var/www/html/.clouve-state}
+state=${NC_HEALTH_STATE:-/var/www/html/_oc_upgrade}
+plain=${NC_HEALTH_PLAIN:-/run/clouve/plain-start}
 
 # marker_trusted FILE: succeeds when FILE is a plain file of root's (not a symlink) in a folder of root's (not a
 # symlink) that its group and others can't write to, as nc_marker_trusted in lib.sh.
@@ -85,8 +96,14 @@ if marker_trusted "$marker"; then
     exit 0
 fi
 
-# shellcheck disable=SC2016  # the single-quoted text is the script for the inner sh, which gets the path as $1
-timeout 3 runuser -u www-data -- sh -c '[ -f "$1" ] && [ ! -L "$1" ] || exit 11; exec flock -n -s -E 75 "$1" true' _ "$lock"
+wait=-n
+limit=3
+if [ -f "$plain" ]; then
+    wait='-w 6'
+    limit=8
+fi
+# shellcheck disable=SC2016  # the single-quoted text is the script for the inner sh: $1 is the path, $2 flock's -n or -w 6
+timeout "$limit" runuser -u www-data -- sh -c '[ -f "$1" ] && [ ! -L "$1" ] || exit 11; exec flock $2 -s -E 75 "$1" true' _ "$lock" "$wait"
 if [ $? -eq 75 ]; then
     exit 0
 fi

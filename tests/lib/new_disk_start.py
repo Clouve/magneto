@@ -8,12 +8,13 @@ clv-docker-compose.yml). Every volume is made by lib/new-disk-volumes.sh, the sh
 folder of root's, lost+found, none of the image's files.
 
 Each container is judged by its own probe from x-clouve-healthcheck, run as Kubernetes runs it: HTTP passes on a first
-answer of 200 to 399 (a redirect is not followed), TCP on a connection, Command on exit status 0 of
-`docker exec <container> /bin/sh -c "<path>"`. A container whose probe is off, or that has none, must be running. The
-deadline is the probe's liveness budget, initialDelay + failureThreshold x interval seconds from the container's own
-start, and never more than the 600 s the platform's launch job waits for every pod. An exit or a restart fails at once.
-Once every container has passed, a settle period follows in which each probe must keep passing and nothing may exit
-or restart.
+answer of 200 to 399 (a redirect is not followed), TCP on a connection, Command on exit status 0 of `docker exec
+<container> /bin/sh -c "<path>"`. A container whose probe is off, or that has none, must be running. The deadline is
+initialDelay + failureThreshold x interval seconds from the container's own start, and never more than the 600 s the
+platform's launch job waits for every pod. That sum is the time a version published before 5.0.6 has before Kubernetes
+restarts it; since then the platform allows longer, so this test is stricter. An exit or a restart fails at once. Once
+every container has passed, a settle period follows in which each probe must keep passing and nothing may exit or
+restart.
 
 With --upgrade-from TAG the target first installs with its images at TAG (those this machine has) and must pass; the
 current images then start on the same volumes and must pass too, and no volume's top folder may change its owner or

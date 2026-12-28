@@ -29,10 +29,12 @@
 #                names it, the note with that line's reason, and only the stand-in's stopped page answers (its
 #                X-Clouve-Standin header); the note is the only thing written, and the database is as it was.
 #   copy         the first start killed while the code is copied.
-#   database     the first start killed while auto.php makes the tables. auto.php runs under ob_start(), so none of
-#                its lines reaches the log before it ends, and no log line marks a point inside it: a root session in
-#                the database waits there for the first gibbon table, then holds FLUSH TABLES WITH READ LOCK, and the
-#                kill comes once a statement of auto.php's waits on that lock. The lock goes when the start is dead.
+#   database     the first start killed while auto.php makes the tables, with CLOUVE_READY_DATABASE=off for that start
+#                (tests/gibbon-ready-db.test.sh kills one that loads the ready-made database). auto.php runs under
+#                ob_start(), so none of its lines reaches the log before it ends, and no log line marks a point inside
+#                it: a root session in the database waits there for the first gibbon table, then holds FLUSH TABLES WITH
+#                READ LOCK, and the kill comes once a statement of auto.php's waits on that lock. The lock goes when the
+#                start is dead.
 #   after-auto   the first start killed after auto.php finished, before the record says installed. That window is
 #                school-year.sh and a few writes, under a second, so for this one start the test mounts a stand-in
 #                over school-year.sh that waits, and kills the start while it waits. Every other start is the image's.
@@ -53,8 +55,9 @@
 #                has the Education Kit's integration settings, so this image's also sets the school years from
 #                today's date and makes the three Moodle views (D503-921).
 #   mid-settings D503-892 (RV-KITRB1's rv-mid): a first install cut inside auto.php's settings loop, after the admin's
-#                staff row and absolutePath, before systemName (this image's auto.php, which is 5.0.2's byte for byte,
-#                with a wait mounted over it for that start), its record then removed, as a 5.0.2 start left none.
+#                staff row and absolutePath, before systemName (this image's auto.php with CLOUVE_READY_DATABASE=off,
+#                which does what 5.0.2's does, with a wait mounted over it for that start), its record then removed, as a
+#                5.0.2 start left none.
 #                This image's start records the site with the install's settings written.
 #   staff-removed D503-892 (RV-KITRB1's rv-staff): a finished site whose school removed the admin's staff row and set
 #                the timezone and statsCollection back to gibbon.sql's values, its record removed: this image's start
@@ -77,8 +80,9 @@
 #        [--image gibbon-old=<ref>] [<case>...]
 # The images default to r0.clv.zone/e2eorg/gibbon:latest and gibbon-mysql:latest (./build.sh gibbon first); gibbon-old,
 # the 5.0.2 image, to gibbon:2026.12.09. Containers, volumes and the network are named
-# ${GIBBON_CUT_TEST_PREFIX:-gci}-<pid>-<case>. Every docker run takes HOG_CPUSET's cores when it is set. Needs Docker.
-# About 20 minutes.
+# ${GIBBON_CUT_TEST_PREFIX:-gci}-<pid>-<case>. Every docker run takes HOG_CPUSET's cores when it is set.
+# GIBBON_CUT_TEST_NETWORK=none is for a machine whose containers may join no Docker network: each MySQL runs without one,
+# and its Gibbon shares its loopback. Needs Docker. About 20 minutes.
 
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -107,7 +111,7 @@ while [ $# -gt 0 ]; do
     unit | no-password | copy | database | after-auto | finished | window | mid-settings | staff-removed | runbook | views | \
       install-steps)
       CASES+=("$1") ;;
-    *) sed -n 's/^# \{0,1\}//; /^Usage:/,/^About 20/p' "${BASH_SOURCE[0]}" >&2; exit 2 ;;
+    *) sed -n 's/^# \{0,1\}//; /^Usage:/,/About 20 minutes/p' "${BASH_SOURCE[0]}" >&2; exit 2 ;;
   esac
   shift
 done
@@ -167,17 +171,23 @@ PW_LINE="[clouve-start] STOPPED gibbon: GIBBON_PASSWORD is empty, so Gibbon isn'
 PW_WORDS="GIBBON_PASSWORD is empty, so Gibbon isn't installed. The first install sets the admin's password from it, and \
 there is no default. Nothing was changed."
 
+TEST_NETWORK="${GIBBON_CUT_TEST_NETWORK:-}"
 new_site() {
   RUN="$PREFIX-$1"
   APP="$RUN-app"
   DB="$RUN-db"
   RUNS+=("$RUN")
-  docker network create "$RUN-net" >/dev/null || return 1
+  local net=(--network "$RUN-net")
+  if [ "$TEST_NETWORK" = none ]; then
+    net=(--network none "--add-host=$DB:127.0.0.1")
+  else
+    docker network create "$RUN-net" >/dev/null || return 1
+  fi
   local key
   for key in db_data gibbon_data; do
     nd_make_new_disk "$RUN-$key" "$RUN" "$key" || return 1
   done
-  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$DB" --network "$RUN-net" "${DB_ENV[@]}" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$DB" "${net[@]}" "${DB_ENV[@]}" \
     -v "$RUN-db_data:/var/lib/mysql" "$DB_IMAGE" >/dev/null
 }
 end_site() {
@@ -191,8 +201,10 @@ START_MOUNTS=()
 # START_ENV: more -e options for start_app (the Education Kit's integration settings, D503-921).
 START_ENV=()
 start_app() {
+  local net="$RUN-net"
+  [ "$TEST_NETWORK" != none ] || net="container:$DB"
   docker rm -f "$APP" >/dev/null 2>&1
-  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$APP" --network "$RUN-net" \
+  docker run ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -d --name "$APP" --network "$net" \
     -e GIBBON_HOST=localhost -e DB_HOST="$DB" -e DB_NAME=gibbon -e DB_USER=gibbon -e DB_PASSWORD=gibbon_password \
     -e GIBBON_URL=http://localhost -e "GIBBON_TITLE=Mr." -e "GIBBON_SYSTEM_NAME=Sample School" \
     -e "GIBBON_ORGANISATION_NAME=Sample School" -e GIBBON_FIRSTNAME=Sample -e GIBBON_LASTNAME=Admin \
@@ -707,8 +719,10 @@ case_cut() {
   new_site "$name" || { fail "$name: the site's volume and database"; return; }
   if [ "$text" = @first-table ]; then
     hold_at_first_table || { fail "$name: the database answers for the hold"; return; }
+    START_ENV=(-e CLOUVE_READY_DATABASE=off)
   fi
-  start_app || { fail "$name: the first start"; return; }
+  start_app || { fail "$name: the first start"; START_ENV=(); return; }
+  START_ENV=()
   if [ "$text" = @first-table ]; then
     if ! held_and_waiting; then
       fail "$name: a statement of auto.php's waits on the hold"; sed 's/^/    hold: /' "$HOLD_OUT"
@@ -1212,9 +1226,9 @@ echo "Gibbon's install gate: $APP_IMAGE and $DB_IMAGE"
 GIBBON_VERSION="$(gibbon_version)"
 [ -n "$GIBBON_VERSION" ] || { echo "Can't read GIBBON_VERSION in $APP_IMAGE." >&2; exit 2; }
 # mid-settings (D503-892; RV-KITRB1's probe rv-mid, 2026-12-21): a first install cut inside auto.php's settings loop,
-# after absoluteURL and absolutePath, before systemName, its record removed, as a 5.0.2 start left none. This image's
-# auto.php is 5.0.2's byte for byte, so the cut needs no 5.0.2 image: a wait goes in before systemName's write, for
-# that one start.
+# after absoluteURL and absolutePath, before systemName, its record removed, as a 5.0.2 start left none. With
+# CLOUVE_READY_DATABASE=off this image's auto.php does what 5.0.2's does, so the cut needs no 5.0.2 image: a wait goes in
+# before systemName's write, for that one start.
 case_mid_settings() {
   local got log ap n
   echo "mid-settings: cut in auto.php's settings loop after absolutePath, no record, then a start on this image (D503-892)"
@@ -1227,8 +1241,10 @@ case_mid_settings() {
   chmod 644 "$SCRATCH/auto-mid.php"
   new_site midset || { fail "mid-settings: the site couldn't be set up"; return; }
   START_MOUNTS=(-v "$SCRATCH/auto-mid.php:/clouve/$ap/installer/auto.php:ro")
-  start_app || { fail "mid-settings: the first start"; START_MOUNTS=(); return; }
+  START_ENV=(-e CLOUVE_READY_DATABASE=off)
+  start_app || { fail "mid-settings: the first start"; START_MOUNTS=(); START_ENV=(); return; }
   START_MOUNTS=()
+  START_ENV=()
   local end=$((SECONDS + 900))
   until docker exec "$APP" test -f /tmp/t-window 2>/dev/null; do
     if (( SECONDS >= end )) || [ "$(docker inspect -f '{{.State.Running}}' "$APP" 2>/dev/null)" != true ]; then

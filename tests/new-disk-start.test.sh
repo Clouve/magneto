@@ -9,9 +9,10 @@
 #   - each container gets its smallest plan's CPU and memory (cpuBase and
 #     memoryBase in clv-docker-compose.yml);
 #   - each container must pass its own probe (x-clouve-healthcheck: HTTP, TCP or
-#     Command) within its liveness budget, initialDelay + failureThreshold x
-#     interval seconds and never more than 600, and then keep passing through a
-#     settle period without exiting or restarting;
+#     Command) within initialDelay + failureThreshold x interval seconds and
+#     never more than 600 (the time a version published before 5.0.6 has before
+#     a restart; since then the platform allows longer), and then keep passing
+#     through a settle period without exiting or restarting;
 #   - an image's stand-in for its health check (the header X-Clouve-Standin, as
 #     LimeSurvey and SuiteCRM send while they install or upgrade) passes the
 #     probe but is not the app: the container is healthy when the app itself

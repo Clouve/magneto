@@ -19,6 +19,9 @@
 #       steps read the database password on stdin only when their environment has none and stdin isn't a terminal
 #       (ls_read_db_password), and tool.php writes no config.php without one.
 #   I3  No password on any process's command line in that time (the same poller), and none in the container's log.
+#       Gibbon and Moodle make a new site from the image's ready-made database or with their own installer (release
+#       5.0.6). The run above takes the first way, and one more first install takes the second, with the same poller. The
+#       log has to say which way each one went.
 #   I4  The owner signs in with the deployment's password, and a wrong one is refused (and Moodle's old default,
 #       Admin@123, and ownCloud's, admin). A first start without the owner's password stops with a line that names the
 #       variable, and leaves the volume as it found it. Every app has an install gate and waits there instead of
@@ -87,6 +90,14 @@ declare -A DB_OF=([suitecrm]=suitecrm-mariadb [limesurvey]=limesurvey-mariadb [w
 # WordPress, Moodle and Nextcloud: a first start without the owner's password waits at the install gate (I4, D503-665);
 # the others, whose checks differ, are in GATE_WAITS
 GATED="wordpress moodle nextcloud"
+# The site's address. A new Moodle uses the ready-made database only with an https address.
+declare -A ADDRESS=([moodle]="https://localhost")
+# What the log of a first install says when it came from the ready-made database, and when the app's own installer made it
+# (CLOUVE_READY_DATABASE=off).
+declare -A READY_WAY=([moodle]="[clouve-start] Moodle was installed from the ready-made database."
+  [gibbon]="[clouve-start] Gibbon was installed from the ready-made database.")
+declare -A OWN_WAY=([moodle]="[clouve-start] Moodle was installed by its own installer."
+  [gibbon]="[clouve-start] Gibbon was installed by its own installer.")
 declare -A PORT=([suitecrm]=80 [limesurvey]=8080 [wordpress]=80 [moodle]=80 [nextcloud]=80 [gibbon]=80 [owncloud]=8080)
 # The address that answers 200 once the app serves, from inside the container. WordPress, Moodle and Nextcloud
 # answer on their site address's host only (localhost here), and Nextcloud's / is a redirect to its sign-in.
@@ -290,10 +301,10 @@ image_for() {
 # signs in with it as given),
 # "owner=<VAR>", "db=<VAR>" (the app's database password variable) and "vol=<path>" per volume of the app.
 env_files() {
-  python3 -I - "$REPO_DIR/apps/$1/clv-docker-compose.yml" "$WORK/$1" <<'PY'
+  python3 -I - "$REPO_DIR/apps/$1/clv-docker-compose.yml" "$WORK/$1" "${ADDRESS[$1]:-http://localhost}" <<'PY'
 import os, secrets, sys
 import yaml
-manifest, out = sys.argv[1:3]
+manifest, out, address = sys.argv[1:4]
 doc = yaml.safe_load(open(manifest))
 fills = {"{org.name}": "Test Org", "{user.firstName}": "Test", "{user.lastName}": "User",
          "{user.userEmail}": "admin@example.test"}
@@ -319,7 +330,7 @@ for svc, suffix in ((app, "app"), (db, "db")):
         elif kind == "applicationPassword":
             value = secret(value, admin=True); print("owner=%s" % var); want.append("owner=" + value)
         elif kind == "containerReference": value = "127.0.0.1"
-        elif kind == "applicationUrl": value = "http://localhost"
+        elif kind == "applicationUrl": value = address
         elif kind == "applicationHost": value = "localhost"
         else:
             for k, v in fills.items(): value = value.replace(k, v)
@@ -403,13 +414,14 @@ wait_log() {
 poller_start() {
   docker exec -i -u 0 "$1" sh -c 'cat > /tmp/kit-apw-poll.php && rm -f /tmp/kit-apw.stop' \
     < "$SCRIPT_DIR/lib/admin-password-poll.php" 2>/dev/null || return 1
-  docker exec -i -u 0 "$1" php /tmp/kit-apw-poll.php poll /tmp/kit-apw.out < "$WORK/$APP.want" >/dev/null 2>&1 &
+  docker exec --privileged -i -u 0 "$1" php /tmp/kit-apw-poll.php poll /tmp/kit-apw.out < "$WORK/$APP.want" >/dev/null 2>&1 &
   POLLER=$!
 }
 # poller_stop CONTAINER FILE: stops the poller and appends what it found to FILE.
 poller_stop() {
   docker exec -u 0 "$1" touch /tmp/kit-apw.stop 2>/dev/null
-  wait "$POLLER" 2>/dev/null
+  # One that died on the way would have found nothing.
+  wait "$POLLER" 2>/dev/null || fail "the poller looked at every process until it was stopped"
   docker exec -u 0 "$1" sh -c 'cat /tmp/kit-apw.out 2>/dev/null; rm -f /tmp/kit-apw.out' >> "$2" 2>/dev/null
 }
 # The start's steps that may hold the database password in their environment (D503-1102): each needs it for its own
@@ -418,11 +430,30 @@ poller_stop() {
 # /proc/PID/comm has them, at most 15 characters. An app whose KEPT names its database password isn't judged: Apache and
 # every step have it by design. SuiteCRM's steps read it on stdin, and Nextcloud's one step that holds it is the design's
 # exception below.
-declare -A DB_STEPS=([suitecrm]="" [limesurvey]="mariadb mariadb-dump" [moodle]="mysql update-config.s upgrade.sh"
+declare -A DB_STEPS=([suitecrm]="" [limesurvey]="mariadb mariadb-dump" [moodle]="mysql mysqldump update-config.s upgrade.sh"
   [nextcloud]="" [gibbon]="mysql school-year.sh update-config.s")
+# judge_log LABEL: I3 from the container's whole log (DOCKER_LOG).
+judge_log() {
+  local l leaked=0
+  while IFS= read -r l; do
+    [ -n "${l#*=}" ] && grep -qF -- "${l#*=}" <<< "$DOCKER_LOG" && leaked=$((leaked + 1))
+  done < "$WORK/$APP.want"
+  assert_eq "$1 holds none of the passwords (I3)" "0" "$leaked"
+}
+# judge_way WAY OTHER: the log says once that the first install went WAY, and never OTHER.
+judge_way() {
+  assert_eq "the first install went the way it had to: ${1#*] }" "1 0" "$(grep -cF -- "$1" <<< "$DOCKER_LOG") $(grep -cF -- "$2" <<< "$DOCKER_LOG")"
+}
 # judge_poll FILE LABEL: I2 and I3 from the poller's findings.
 judge_poll() {
-  local owner cmd db step others ended
+  local owner cmd db step others ended unread
+  unread="$(grep -E '^unread ' "$1")"
+  if [ -z "$unread" ]; then
+    pass "$2: the poller could read every process it found alive (D506-124)"
+  else
+    fail "$2: the poller could read every process it found alive (D506-124)"
+    prefixed '       not read: ' <<< "$(cut -d' ' -f3- <<< "$unread" | sort -u | head -n 12)"
+  fi
   owner="$(grep -E '^env (owner|ops|extra) ' "$1")"
   cmd="$(grep -E '^cmd ' "$1")"
   db="$(grep -E '^env db ' "$1" | cut -d' ' -f4-6 | sort -u | paste -sd ',' -)"
@@ -489,12 +520,12 @@ secret_names() {
   local d skip="${KEPT[$APP]}"
   for d in ${DEFAULTS[$APP]:-}; do
     # shellcheck disable=SC2016  # the script is for the sh in the container; it prints a count, never a value
-    [ "$(docker exec -u 0 "$1" sh -c 'for p in /proc/[0-9]*; do
+    [ "$(docker exec --privileged -u 0 "$1" sh -c 'for p in /proc/[0-9]*; do
         [ "$p" = /proc/1 ] || tr "\0" "\n" 2>/dev/null < "$p/environ"
       done 2>/dev/null | grep "^${1%%=*}=" | grep -cvxF -- "$1"' _ "$d")" != 0 ] || skip+=" ${d%%=*}"
   done
-  docker exec -i -u 0 "$1" sh -c 'cat > /tmp/kit-apw-poll.php && php /tmp/kit-apw-poll.php names' \
-    < "$SCRIPT_DIR/lib/admin-password-poll.php" 2>/dev/null |
+  { docker exec --privileged -i -u 0 "$1" sh -c 'cat > /tmp/kit-apw-poll.php && php /tmp/kit-apw-poll.php names' \
+    < "$SCRIPT_DIR/lib/admin-password-poll.php" 2>/dev/null || echo "0 poller (failed)"; } |
     awk -v kept=" $skip " 'index(kept, " " $3 " ") == 0 {print $2 ":" $3}' | sort -u | paste -sd ',' -
 }
 # zombies CONTAINER: how many processes in the container are zombies.
@@ -506,14 +537,18 @@ zombies() {
 # stop_ends CONTAINER LABEL [LIMIT]: docker stop with the grace, then the container's status and how long the stop
 # took, which must be under LIMIT seconds (default: the grace).
 stop_ends() {
-  local start=$SECONDS took code limit="${3:-$GRACE}"
+  local start code end took limit="${3:-$GRACE}"
+  start="$(date +%s%N)"
   docker stop -t "$GRACE" "$1" >/dev/null 2>&1
-  took=$((SECONDS - start))
-  code="$(docker inspect -f '{{.State.ExitCode}}' "$1" 2>/dev/null)"
-  if [ "$code" = 0 ] && [ "$took" -lt "$limit" ]; then
-    pass "$2: a stop request ends it with status 0 within $limit s ($took s) (I5)"
+  # The end is Docker's FinishedAt: on a busy machine docker stop returned 15 s after it (D506-122).
+  read -r code end < <(docker inspect -f '{{.State.ExitCode}} {{.State.FinishedAt}}' "$1" 2>/dev/null)
+  took=$(($(date -d "${end:-none}" +%s%N 2>/dev/null) - start))
+  if [ "$took" -lt 0 ]; then
+    fail "$2: a stop request ends it with status 0 within $limit s (Docker names no end after the request: \"$end\") (I5)"
+  elif [ "$code" = 0 ] && [ "$took" -lt "$((limit * 1000000000))" ]; then
+    pass "$2: a stop request ends it with status 0 within $limit s ($((took / 1000000)) ms) (I5)"
   else
-    fail "$2: a stop request ends it with status 0 within $limit s (status $code after $took s) (I5)"
+    fail "$2: a stop request ends it with status 0 within $limit s (status $code after $((took / 1000000)) ms) (I5)"
   fi
 }
 # hung_try CONTAINER: 0 once a connection to port 3306 is open in CONTAINER's network namespace (the start is inside a
@@ -682,12 +717,14 @@ for APP in "${APPS[@]}"; do
     nested=()
     for v in "${VOLS[@]:1}"; do case "$v" in "${VOLS[0]}"/*) nested+=("${v#"${VOLS[0]}"/}") ;; esac; done
     if [[ " $GATED " == *" $APP "* ]]; then
+      state=.clouve-state
+      [ "$APP" != nextcloud ] || state=_oc_upgrade # from release 5.0.6 (D506-120)
       # shellcheck disable=SC2016  # the script is for the sh in the container
       left="$(docker run --rm --network none ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} \
         --mount "type=volume,src=${PREFIX}$APP-nopw-1,dst=/v" --entrypoint sh "${IMAGE[$APP]}" \
         -c 'cd /v && stat -c %u:%g:%a . && find . -mindepth 1 -printf "%P %U:%m\n" | sort' | xargs)"
       assert_eq "and leaves the volume as it found it but for the gate's own state folder, root's, with its note (I4, D503-665)" \
-        "0:0:755 .clouve-state 0:700 .clouve-state/needs-attention 0:600" "$left"
+        "0:0:755 $state 0:700 $state/needs-attention 0:600" "$left"
     else
     # shellcheck disable=SC2016  # the script is for the sh in the container
     left="$(docker run --rm --network none ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} -e "G=${GATE_WAITS[$APP]:-}" \
@@ -1076,11 +1113,26 @@ $i8_php
 
   # I3: the log.
   docker_log_caught_up "$A" "" || fail "the container's log is read whole before it's searched"
-  leaked=0
-  while IFS= read -r l; do
-    [ -n "${l#*=}" ] && grep -qF -- "${l#*=}" <<< "$DOCKER_LOG" && leaked=$((leaked + 1))
-  done < "$WORK/$APP.want"
-  assert_eq "the container's log holds none of the passwords (I3)" "0" "$leaked"
+  judge_log "the container's log"
+  if [ -n "${READY_WAY[$APP]:-}" ]; then
+    judge_way "${READY_WAY[$APP]}" "${OWN_WAY[$APP]}"
+    echo " A first install by the app's own installer, with the poller"
+    if start_db "$D-own" "${IMAGE[$DB_IMAGE]}" "$WORK/$APP.db.env"; then
+      start_app "$A-own" "${IMAGE[$APP]}" "$WORK/$APP.app.env" "$D-own" own -e CLOUVE_READY_DATABASE=off
+      poller_start "$A-own" || fail "the poller starts"
+      if serves "$A-own" "$READY_SECONDS"; then pass "$APP installs, and Apache serves"
+      else fail "$APP installs, and Apache serves"; docker logs --tail 20 "$A-own" 2>&1 | sed 's/^/       | /'; fi
+      : > "$WORK/$APP.poll-own"
+      poller_stop "$A-own" "$WORK/$APP.poll-own"
+      judge_poll "$WORK/$APP.poll-own" "through the first install by its own installer"
+      docker_log_caught_up "$A-own" "" || fail "the container's log is read whole before it's searched"
+      judge_log "that container's log"
+      judge_way "${OWN_WAY[$APP]}" "${READY_WAY[$APP]}"
+    else
+      fail "$APP: the database starts (its own installer)"
+    fi
+    docker rm -f -v "$A-own" "$D-own" >/dev/null 2>&1
+  fi
 
   echo " I4: an installed site starts without the owner's password"
   docker stop -t "$GRACE" "$A" >/dev/null 2>&1

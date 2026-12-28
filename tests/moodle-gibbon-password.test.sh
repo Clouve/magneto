@@ -7,7 +7,7 @@
 # (enrol_database). The kit's integration SQL wrote Gibbon's database password into Moodle's own settings once, at the
 # first start, so after a database password rotation those two settings would keep the old one. The image's
 # gibbon-integration-password.sh, run by the entrypoint at every start, puts the deployment's password there:
-#   - only when ENABLE_GIBBON_INTEGRATION is true, GIBBON_DB_PASSWORD is set, the integration has run (its marker)
+#   - only when ENABLE_GIBBON_INTEGRATION is true, there is a password, the integration has run (its marker)
 #     and Moodle is installed (config.php); otherwise it does nothing;
 #   - set_config for auth_db/pass and enrol_database/dbpass, only where the stored value differs (set_config clears
 #     Moodle's settings cache), and never a setting that isn't there; it says "changed" or nothing;
@@ -88,12 +88,14 @@ SH
   chmod -R a+rwX "$S"
 }
 
-# run [VAR=value ...]: runs the script in the container as the entrypoint does, with the deployment's settings.
+# run [VAR=value ...]: runs the script in the container as the entrypoint does, with the deployment's settings and
+# $GIVEN on its stdin.
+GIVEN="$NEW"
 run() {
   RC=0
-  # The passwords reach docker by their names alone (their values come from this shell's environment), never argv.
-  OUT="$(GIBBON_DB_PASSWORD="$NEW" CLOUVE_OPS_PASSWORD="$OPS" docker run --rm --network none -v "$S:/t" -w /t \
-    -e ENABLE_GIBBON_INTEGRATION=true -e GIBBON_DB_PASSWORD -e CLOUVE_OPS_PASSWORD \
+  # CLOUVE_OPS_PASSWORD reaches docker by its name alone (its value comes from this shell's environment), never argv.
+  OUT="$(printf '%s\n' "$GIVEN" | CLOUVE_OPS_PASSWORD="$OPS" docker run --rm -i --network none -v "$S:/t" -w /t \
+    -e ENABLE_GIBBON_INTEGRATION=true -e CLOUVE_OPS_PASSWORD \
     -e INSTALLED_VERSIONS_PATH=/t/installed -e MOODLE_INSTALL_PATH=/t/moodle -e CLV_AS_WWW=/t/record \
     "$@" "$IMAGE" bash /t/installer/gibbon-integration-password.sh 2>&1)" || RC=$?
 }
@@ -138,7 +140,7 @@ for case in flag marker password config; do
   case "$case" in
     flag) run -e ENABLE_GIBBON_INTEGRATION=false ;;
     marker) rm "$S/installed/.gibbon-integration-setup"; run ;;
-    password) run -e GIBBON_DB_PASSWORD= ;;
+    password) GIVEN=""; run; GIVEN="$NEW" ;;
     config) rm "$S/moodle/config.php"; run ;;
   esac
   assert_eq "$case: exits 0" "0" "$RC"
@@ -155,12 +157,18 @@ assert_eq "the warning" "⚠ Warning: Moodle's Gibbon sign-in and enrolment sett
 assert_eq "the setting stays" "$OLD" "$(setting auth_db pass)"
 
 echo "the entrypoint runs it at every start, right after update-config.sh"
-# Each call may get its password for its own call (VARIABLE="$value" before it: no process keeps one, tests/admin-password.test.sh I2); the order is the
-# scripts' names on the lines that run them (D503-941).
-order="$(grep -E '^([A-Z_]+="\$[a-z_]+" )?"\$MOODLE_PACKAGE_INSTALLER"/(update-config|gibbon-integration-password)\.sh$' "$INSTALLER/entrypoint.sh" \
-  | sed -E 's,.*/(update-config|gibbon-integration-password)\.sh$,\1,' | paste -sd' ')"
+# update-config.sh gets its password for its own call (VARIABLE="$value" before it: no process keeps one,
+# tests/admin-password.test.sh I2), this script on stdin. The order is the scripts' names on the lines that run them
+# (D503-941).
+order="$(grep -E '^([A-Z_]+="\$[a-z_]+" )?"\$MOODLE_PACKAGE_INSTALLER"/(update-config|gibbon-integration-password)\.sh( <.*)?$' "$INSTALLER/entrypoint.sh" \
+  | sed -E 's,.*/(update-config|gibbon-integration-password)\.sh( <.*)?$,\1,' | paste -sd' ')"
 assert_eq "update-config.sh, then gibbon-integration-password.sh, each on a line of its own" \
   'update-config gibbon-integration-password' "$order"
+# In its environment, every program that the script starts would get the password (D506-127)
+# shellcheck disable=SC2016  # the line as written in the entrypoint
+assert_eq "the entrypoint gives it the password on stdin, not in its environment" "1 0" \
+  "$(grep -cxF '"$MOODLE_PACKAGE_INSTALLER"/gibbon-integration-password.sh < <(printf '\''%s\n'\'' "$gibbon_db_password")' \
+    "$INSTALLER/entrypoint.sh") $(grep -vE '^[[:space:]]*#' "$INSTALLER/gibbon-integration-password.sh" | grep -c GIBBON_DB_PASSWORD)"
 
 echo
 if [[ $FAILED -eq 0 ]]; then printf '%bMoodle Gibbon password tests passed.%b\n' "$GREEN" "$NC"; exit 0

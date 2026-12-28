@@ -89,17 +89,16 @@ reads, and the container ends when Apache does. Up to 5.0.2 Apache was PID 1.
    before Apache starts.
 2. It sizes Apache's worker limit from the container's memory limit: the limit minus 450 MB, divided by 90 MB,
    and at least 4. That is 6 workers at 1 GB and 17 at 2 GB.
-3. It reads the note that a stopped start left, and removes it. Nothing else on the volume changes before the
-   decision in step 5.
+3. It reads the note that a stopped start left, and removes it. A `config_si.php` that an earlier image left goes too
+   ("A new install", below). Nothing else on the volume changes before the decision in step 5.
 4. It starts the stand-in for the health check (below) and waits for the database, up to 5 minutes.
 5. It decides what the volume holds and acts on it (the table below). An install, new or again, comes in this
    order: the owner's password has to be there, the record says `installing`, the volume's top folder goes to
    `www-data` when it is root's, as on a new cluster disk, and then the install runs, under a time limit.
 6. It writes the database settings and the site address from the environment into SuiteCRM's own files
    (`public/legacy/config.php` and `.env.local`), so a copied or restored deployment and a rotated database
-   password work at the next start. It makes `www-data` an allowed cron user, removes `config_si.php` if one is
-   left (SuiteCRM's installer writes the admin's and the database's passwords into it), and closes the OAuth2
-   keys, the key that encrypts stored mail passwords and the settings files to other users.
+   password work at the next start. It makes `www-data` an allowed cron user and closes the OAuth2 keys, the key
+   that encrypts stored mail passwords and the settings files to other users.
 7. In the Customer Kit (`CLV_CRM_LINK_SECRET` set), it sets up LimeSurvey's link (below).
 8. It starts the two background loops and becomes Apache.
 
@@ -258,31 +257,42 @@ try that was stopped doesn't count as a failed one.
 
 ### The stand-in for the health check
 
-The platform asks `GET /` on port 80 and restarts a container that doesn't answer for about 105 seconds. A
-database that starts slowly, an install or an upgrade on a network disk can take longer. So at every start,
-from before the wait for the database until Apache takes over, PHP's built-in server answers on port 80 with
-one file from the image. It runs as `nobody`, with the right to bind port 80 where the container can give it,
-and without it where unprivileged ports start at 80 or below. Where neither works there is no stand-in, and the
-log says so. It never runs as root. `GET /` and `HEAD /` get a short page and status 200, and every
-other request gets 503 with `Retry-After`, so an API caller never takes the page for an answer. Every answer
-has the header `X-Clouve-Standin: suitecrm`, which tells a tool that waits for SuiteCRM itself that this is not
-it yet. The entrypoint stops the stand-in and waits for the port before Apache starts. The stand-in runs with
-an empty environment, so it holds no password.
+The platform asks `GET /` on port 80 and restarts a container that doesn't answer within about 5 minutes of
+its start (105 seconds in a version published before 5.0.6). A database that starts slowly, an install or an
+upgrade on a network disk can take longer. So at every start, from before the wait for the database until
+Apache takes over, PHP's built-in server answers on port 80 with one file from the image. It runs as `nobody`,
+with the right to bind port 80 where the container can give it, and without it where unprivileged ports start
+at 80 or below. Where neither works there is no stand-in, and the log says so. It never runs as root. `GET /`
+and `HEAD /` get a short page and status 200, and every other request gets 503 with `Retry-After`, so an API
+caller never takes the page for an answer. Every answer has the header `X-Clouve-Standin: suitecrm`, which
+tells a tool that waits for SuiteCRM itself that this is not it yet. The entrypoint stops the stand-in and
+waits for the port before Apache starts. The stand-in runs with an empty environment, so it holds no password.
 
 The page says one of three things: "SuiteCRM is starting", "SuiteCRM is being restored" while the AI Assistant's
 restore is under way, and "SuiteCRM needs attention" when the container waits for a person.
 
 ## A new install
 
-`install.sh` copies the package from the image to the volume as `www-data`, runs SuiteCRM's installer as
-`www-data`, removes `config_si.php`, makes the OAuth2 key pair for the API, switches the scheduler on and
-removes its stamp. It has 30 minutes for all of it, or `CLOUVE_INSTALL_LIMIT_SECONDS` (30 to 86400); a first install
-took 30 to 41 s on Clouve's test machine. Past the limit the start stops at the install gate. On the volume everything is `www-data`'s, folders 2755 and files 0644, as SuiteCRM's install
-guide asks. In the image the package is root's. The stamp, `/var/www/html/.clouve-install-in-progress`, is
-there from the first step to the last. A start that finds it knows the install never finished, clears the
-volume and installs again. It refuses when the database holds more than one user besides SuiteCRM's demo users
-(their ids start with `seed_`): a cut-off install has made only the admin, and the demo users with demo records
-(`SUITECRM_INSTALL_DEMO_DATA`), and a database that people have worked in is not dropped on the stamp's word.
+`install.sh` copies the package from the image to the volume as `www-data`, runs SuiteCRM's installer as `www-data`, makes
+the OAuth2 key pair for the API, switches the scheduler on and removes its stamp. It has 30 minutes for all of it, or
+`CLOUVE_INSTALL_LIMIT_SECONDS` (30 to 86400); a first install took 30 to 41 s on Clouve's test machine. Past the limit the
+start stops at the install gate. On the volume everything is `www-data`'s, folders 2755 and files 0644, as SuiteCRM's
+install guide asks. In the image the package is root's.
+
+SuiteCRM's installer writes the owner's and the database's passwords in clear text to `public/legacy/config_si.php` and to
+PHP's session. Both are kept in `/run/clouve-install`, which goes with the container: `install.sh` puts a link in the file's
+place, and the installer writes through it. For that one line of SuiteCRM's `InstallHandler.php` names the file by its whole
+path while the installer runs, and the image's build fails when a new SuiteCRM no longer has that line. The folder and the
+link go, and SuiteCRM's own file comes back, when the installer ends, when the container is asked
+to stop and when the install runs past its limit. An image from before 5.0.6 left the file on the volume when its install
+was cut off, so every start removes one it finds before it waits for the database or decides anything, also a start that
+stops at the install gate.
+
+The stamp, `/var/www/html/.clouve-install-in-progress`, is there from the first step to the last. A start that finds it
+knows the install never finished, clears the volume and installs again. It refuses when the database holds more than one
+user besides SuiteCRM's demo users (their ids start with `seed_`): a cut-off install has made only the admin, and the demo
+users with demo records (`SUITECRM_INSTALL_DEMO_DATA`), and a database that people have worked in is not dropped on the
+stamp's word.
 The stamp has to be a file of root's: when anything else is there, as when the install couldn't remove it at its
 end, the start stops and changes nothing until a person removes it.
 

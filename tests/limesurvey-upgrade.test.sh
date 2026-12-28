@@ -23,8 +23,11 @@
 #
 # The cases (6.16.1 unless said otherwise):
 #   upgrade        The upgrade, slowed down past 105 s with the test-only
-#                  pause: the health check is asked every second and never
-#                  fails while the upgrade runs; the site ends on LimeSurvey
+#                  pause. The platform allows 105 s in a version published
+#                  before 5.0.6, and about 5 minutes since; the stand-in
+#                  answers however long it takes. The health check is asked
+#                  every second and never fails while the upgrade runs; the
+#                  site ends on LimeSurvey
 #                  7.10.0 with every piece of the data; the SuiteCRM plugin is
 #                  on again and the added plugin is left off and named; the
 #                  survey with several survey_enabled settings has one, and its
@@ -562,14 +565,14 @@ if wants upgrade; then
     docker logs --tail 30 "$APP" 2>&1 | sed 's/^/       | /'
   else
     pass "the upgraded site comes up ($took s from the container's start, 110 s of it the pause)"
-    if [ "$took" -gt 105 ]; then pass "the upgrade outlasted the health check's 105 s"; else fail "the upgrade outlasted the health check's 105 s"; fi
+    if [ "$took" -gt 105 ]; then pass "the upgrade outlasted the 105 s that a version published before 5.0.6 has"; else fail "the upgrade outlasted the 105 s that a version published before 5.0.6 has"; fi
     # The moment the stand-in handed the port to Apache, from the log's own timestamps.
     whole_log "$APP"
     # docker logs: with its times, after whole_log's read
     handover="$(docker logs -t "$APP" 2>&1 | sed -n 's/^\([^ ]*\) \[limesurvey\] the site is ready: the stand-in hands.*/\1/p' | head -n 1)"
     handover="$(date -d "$handover" +%s 2>/dev/null || echo 0)"
-    # Answers count from the first 200 on: before it the container was still starting, which the probe's 30 s
-    # initial delay covers.
+    # Answers count from the first 200 on: before it the container was still starting, which the platform's startup
+    # check covers (in a version published before 5.0.6, the probe's 30 s initial delay).
     first_ok="$(grep -n -m1 ' 200$' "$WORK/health" | cut -d: -f1)"
     tail -n "+${first_ok:-1}" "$WORK/health" > "$WORK/health.counted"
     during="$(awk -v t="$handover" '$1 < t' "$WORK/health.counted" | grep -c .)"

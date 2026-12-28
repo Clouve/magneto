@@ -11,7 +11,8 @@ a stop names"; Gibbon's is `apps/gibbon/image/installer/INSTALL-GATE.md`).
 
 - `install-gate.sh` and `clouve-signal.sh` are the same bytes in all eight images. Change every copy together.
 - The record's folder is root's with mode 700: `.clouve-state` at the top of the main volume, SuiteCRM's
-  `tmp/clouve-backup` and LimeSurvey's `clouve/`. Anything else at that name is moved aside, never read or followed.
+  `tmp/clouve-backup`, LimeSurvey's `clouve/`, and from 5.0.6 Nextcloud's `_oc_upgrade` (its README, "Where the record
+  is"). Anything else at that name is moved aside, never read or followed.
 - `installing` is written after the password check and before the install's first write, `installed` after its last. A first
   install that was cut off is removed and runs again. Any other site that isn't installed stops the start.
 - A stop logs one `[clouve-start] STOPPED <app>:` line on stdout, leaves the note `needs-attention` (six keys, `since` and
@@ -23,7 +24,13 @@ a stop names"; Gibbon's is `apps/gibbon/image/installer/INSTALL-GATE.md`).
 - In six entrypoints (all but SuiteCRM's and LimeSurvey's, which decide in their own) one case takes `gate_decide`'s status:
   0 goes on, 3 waits with `gate_wait`, any other ends the start.
 - A first install has a time limit: 30 minutes, Moodle's 45 and Nextcloud's 40, or `CLOUVE_INSTALL_LIMIT_SECONDS`. Past it the
-  start stops the same way. The limit's kill spares the signal writer.
+  start stops the same way. The limit's watchdog first stops every process below the start (SIGSTOP), then kills them all, so
+  no step can go on to its next command, and what a step would tidy up at its end stays there. A step that is ended so has the
+  status 137 (SIGKILL), where it was 143 before 5.0.6; the stopped start itself waits and has none. Only the signal writer is
+  spared. The set-up page and sshd start again.
+- An entrypoint looks for a stop request a last time right before it starts the server. In the images that stop on SIGWINCH
+  (Gibbon, Moodle, WordPress, Nextcloud, SuiteCRM and LimeSurvey) Apache listens for it 0.05 to 0.16 seconds later. A stop in
+  that time is lost, the site starts, and the platform kills it after the grace time. SIGTERM isn't lost there.
 - The stand-in (`image/standin/`, the same three files in six images, copied to `/clouve/standin` with a static busybox;
   SuiteCRM and LimeSurvey have `standin-router.php`) serves a static page while a first install, its redo or a stop's wait
   runs. GET or HEAD of `/` and the probe's path get 200, anything else 503 with `Retry-After`, and every answer has
@@ -56,7 +63,8 @@ bash tests/repair.test.sh [--image <app>=<ref>]... [moodle|gibbon|owncloud]...  
 bash tests/support-args.test.sh [--image <app>=<ref>]... [usage|suitecrm|nextcloud]...
 
 # The time limit, with an install step that sleeps, and real installs that finish within it
-bash tests/install-limit.test.sh [--image <name>=<ref>]... [moodle|gibbon|owncloud|odoo|owncloud-finished|odoo-finished]...   # about 20 minutes
+bash tests/late-stop.test.sh      # a stop request in the last steps of a start, in seven apps. No Docker
+bash tests/install-limit.test.sh [--image <name>=<ref>]... [moodle|gibbon|owncloud|odoo|owncloud-finished|odoo-finished|odoo-frozen|orphans]...   # about 20 minutes; orphans, what a stopped set-up leaves running, a minute and a half
 ```
 
 The runbook and repair cases run the README's (or `INSTALL-GATE.md`'s) code blocks as they are written, so a change to one

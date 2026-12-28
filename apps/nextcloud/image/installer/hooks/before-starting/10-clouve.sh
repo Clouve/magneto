@@ -34,7 +34,9 @@
 # The entrypoint has let go of its init lock by the time this hook runs, so the upgrade takes that lock itself, on the
 # same file, and the post-upgrade steps run under the same hold. Steps 4 and 5 take it the same way. The health check
 # counts a start as healthy while the lock is held. Without it, the check would kill a container that spends minutes in
-# an upgrade, or in the first install's app downloads, with Apache not yet running.
+# an upgrade, or in the first install's app downloads, with Apache not yet running. So before each of them the hook has
+# the root entrypoint put the set-up page on port 80, unless it is there already (nc_ask_for_page in lib.sh): a passing
+# check with a closed port would end the platform's wait before Nextcloud answers (D506-12).
 
 set -u
 
@@ -62,10 +64,19 @@ restore_marker=$(nc_marker_path restore)
 export HOME=/var/www
 
 # read_status: runs `occ status`. $status_text is what occ printed on stdout and $status_json its JSON line (nc_json_line
-# in lib.sh: php notices can come before it and after it). Succeeds when occ exited 0 and printed that line.
+# in lib.sh: php notices can come before it and after it). $status_errors is what it printed on stderr, which goes to the
+# log all the same: PHP's fatal errors come only there. Succeeds when occ exited 0 and printed the JSON line.
 read_status() {
-    local rc=0
-    status_text=$(nc_occ status --output=json --no-warnings) || rc=$?
+    local rc=0 errors
+    status_errors=''
+    if errors=$(mktemp 2>/dev/null); then
+        status_text=$(nc_occ status --output=json --no-warnings 2>"$errors") || rc=$?
+        cat -- "$errors" >&2
+        status_errors=$(head -c 65536 -- "$errors" | tr -d '\0')
+        rm -f -- "$errors"
+    else
+        status_text=$(nc_occ status --output=json --no-warnings) || rc=$?
+    fi
     status_json=$(nc_json_line "$status_text")
     [ "$rc" -eq 0 ] && [ -n "$status_json" ]
 }
@@ -113,6 +124,7 @@ finish_upgrade() {
             ;;
     esac
     reset_log_level
+    nc_ask_for_page
     # flock can only run a program, so the upgrade and the steps after it run in a bash that loads lib.sh. They share one
     # hold of the lock, and the steps only run when the upgrade worked.
     # shellcheck disable=SC2016  # $1 is for the inner bash, which gets the path of lib.sh as its first argument.
@@ -172,6 +184,7 @@ may_resume() {
 # can only run a program). A failure gives a warning that names WHAT, and the next start tries again.
 run_locked() {
     local rc=0
+    nc_ask_for_page
     # shellcheck disable=SC2016  # $1 is for the inner bash, which gets the path of lib.sh as its first argument.
     flock "$lock" bash -c '. "$1" && "$2"' _ "$installer/lib.sh" "$1" || rc=$?
     if [ "$rc" -eq 66 ]; then
@@ -240,6 +253,11 @@ if ! read_status; then
     if nc_restore_cut_off; then
         nc_warn "occ does not report the status, and a restore was cut off ($restore_marker exists), so the start goes on without the steps that need occ: Apache answers with Nextcloud's error or maintenance page, and the AI Assistant can finish or undo the restore. occ said: $(nc_first_lines "$status_text")"
         exit 0
+    fi
+    # An app that is on and that occ can't load fails every start the same way. The hook, which is www-data, leaves its
+    # id for the root entrypoint, which then stops the start with SSH up (stop_at_broken_app in entrypoint.sh).
+    if app=$(nc_app_in_error "$status_text"$'\n'"$status_errors"); then
+        (umask 022 && printf '%s\n' "$app" >"$(nc_marker_path broken-app)") 2>/dev/null || :
     fi
     printf '[nextcloud] ERROR: occ does not report the status, so Nextcloud is not started. occ said: %s\n' "$(nc_first_lines "$status_text")" >&2
     exit 1

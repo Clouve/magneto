@@ -1,0 +1,11 @@
+{
+  "app": "moodle",
+  "version": "5.3",
+  "mysql": "8.4",
+  "collation": "utf8mb4_0900_ai_ci",
+  "source": "54f0d238d58aa922aaf9b3fee382121c14106288",
+  "tables": "499",
+  "rows": "11735",
+  "sha256": "91fd98a7e5d1d4bb41f6525e3316b1342dfdf6087cee2c16b63b8060c1e0f2e0",
+  "made": "2026-12-27T20:44:22Z"
+}

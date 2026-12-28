@@ -58,14 +58,14 @@
 # No check prints a password: the test compares them inside its own shell.
 #
 # The image is r0.clv.zone/e2eorg/nextcloud, which ./build.sh nextcloud builds
-# (NC_TEST_IMAGE names another). The test first checks that the image's
+# (--image nextcloud=<ref> or NC_TEST_IMAGE names another). The test first checks that the image's
 # installer folder, hooks and persona match this checkout, and stops if they
 # don't, so it never passes against an old build. Nothing here needs the
 # network. Every container and volume it makes is named nc-tf-ep-<the run's
 # PID>-* (NC_EP_TEST_PREFIX names another prefix), and it removes those when it
 # exits and nothing else, so two runs at once don't touch each other's (D503-149).
 #
-# Usage: bash tests/nextcloud-entrypoint.test.sh
+# Usage: bash tests/nextcloud-entrypoint.test.sh [--image nextcloud=<ref>]
 # Exit status: 0 when every check passes, 1 when one fails, 2 without Docker
 # or without the image.
 # ============================================================================
@@ -81,6 +81,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 IMAGE_DIR="$REPO_DIR/apps/nextcloud/image"
 IMAGE="${NC_TEST_IMAGE:-r0.clv.zone/e2eorg/nextcloud:latest}"
+while [ $# -gt 0 ]; do
+  case "$1 ${2:-}" in
+    "--image nextcloud="?*) IMAGE="${2#*=}"; shift 2 ;;
+    *) echo "usage: bash tests/nextcloud-entrypoint.test.sh [--image nextcloud=<ref>]" >&2; exit 2 ;;
+  esac
+done
 PREFIX="${NC_EP_TEST_PREFIX:-nc-tf-ep-$$-}"    # every container and volume this run makes begins with this
 WAIT_SECONDS=90
 
@@ -333,14 +339,18 @@ expect_valkey_env() {
 
 # holders_of <name> <VAR>: which running processes have VAR in their environment, one per line and each once: "1" for
 # PID 1 (tini), the entrypoint and its own subshells (a fork shares the environment the entrypoint started with,
-# whatever it has unset since; their command name is entrypoint.sh), and the command name for any other. It reads as root, which may read the environment
-# of root's processes only (root in a container has no CAP_SYS_PTRACE). Processes started by docker exec get the
-# container's configured environment, which has VAR, so the ones this check starts (marked with NC_TEST_VAR) are left out.
+# whatever it has unset since; their command name is entrypoint.sh), and the command name for any other. --privileged:
+# without CAP_SYS_PTRACE root reads the environment of root's processes only. A process that lives (it has memory) and
+# still can't be read is "unread:<command name>" (D506-124). Processes started by docker exec get the container's
+# configured environment, which has VAR, so the ones this check starts (marked with NC_TEST_VAR) are left out.
 # shellcheck disable=SC2016  # the script is for the sh inside the container
 holders_of() {
-  docker exec -e "NC_TEST_VAR=$2" "$PREFIX$1" sh -c '
+  docker exec --privileged -e "NC_TEST_VAR=$2" "$PREFIX$1" sh -c '
     for p in /proc/[0-9]*; do
-      env="$(tr "\0" "\n" < "$p/environ" 2>/dev/null)" || continue
+      env="$(tr "\0" "\n" < "$p/environ" 2>/dev/null)" || env="$(tr "\0" "\n" < "$p/environ" 2>/dev/null)" || {
+        if grep -q "^VmSize:" "$p/status" 2>/dev/null; then echo "unread:$(cat "$p/comm" 2>/dev/null)"; fi
+        continue
+      }
       case "$env" in *NC_TEST_VAR=*) continue ;; esac
       if printf "%s\n" "$env" | grep -q "^$NC_TEST_VAR="; then
         comm="$(cat "$p/comm" 2>/dev/null)"
@@ -359,7 +369,7 @@ expect_holders() {
     if [[ "$got" == "$3" ]]; then break; fi
     sleep 1
   done
-  assert_eq "$1: of root's processes, only tini and the entrypoint (the environment each started with) show $2" "$3" "$got"
+  assert_eq "$1: only tini and the entrypoint (the environment each started with) show $2" "$3" "$got"
 }
 
 # expect_sshd <name>: sshd listens on port 22 (it makes its host keys first, which takes a moment).

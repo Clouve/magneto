@@ -53,7 +53,8 @@ are named here without braces:
   http one.
 - `trusted_domains`: `localhost` and the URL's host, each added when it is
   missing. Nothing is removed, so the Clouve host keeps working after a
-  custom domain is added.
+  custom domain is added. With a custom domain chosen at the install, the
+  Clouve host isn't in the list, and Nextcloud answers it with HTTP 400.
 - `trusted_proxies` (indexes 0 to 2): `10.0.0.0/8`, `172.16.0.0/12` and
   `192.168.0.0/16`.
 - `memcache.distributed`, `memcache.locking` and `redis`: Valkey, a
@@ -304,14 +305,19 @@ the skill's `SKILL.md`.
 
 12. **A stopped site leaves a note: read it first, and never remove
     it.** When Apache isn't serving and `sudo cat
-    /var/www/html/.clouve-state/needs-attention` (in the nextcloud
+    /var/www/html/_oc_upgrade/needs-attention` (in the nextcloud
     container, over `clouve-ops`) shows a note, the site is stopped, not
-    starting. Tell the owner the note's reason. Never remove the note or
-    `/var/www/html/.clouve-state/installed`, and never empty a volume:
+    starting. If `/var/www/html/.clouve-state` is there, an image from
+    before 5.0.6 runs, and the note is in that folder.
+    Tell the owner the note's reason. Never remove the note or
+    `/var/www/html/_oc_upgrade/installed`, and never empty a volume:
     Clouve support repairs the site, or restores it from a backup when
-    the repair can't. While Nextcloud is stopped or its first install
-    runs, a stand-in page answers on port 80 with the header
-    `X-Clouve-Standin: nextcloud`, titled "Nextcloud needs Clouve
+    the repair can't. One stop is yours to repair: when the note has the
+    line `kind=app`, an app keeps Nextcloud from starting, and the
+    skill's playbooks/install-or-update-app.md, "When occ itself stops
+    at the app", has the steps. While Nextcloud is stopped, or a start
+    installs or upgrades it, a stand-in page answers on port 80 with the
+    header `X-Clouve-Standin: nextcloud`, titled "Nextcloud needs Clouve
     support" or "Nextcloud is being set up", and
     `~/.claude/skills/nextcloud/scripts/verify-health.sh` says which.
 

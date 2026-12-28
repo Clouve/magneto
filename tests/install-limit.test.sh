@@ -30,9 +30,22 @@
 # in Odoo, which logs SIGUSR1 and goes on, it ends every process Odoo starts (a PDF report's wkhtmltopdf among them)
 # every 5 s for good. Moodle's and Gibbon's installs take minutes, so standin.test.sh's static part checks their calls.
 #
-# Usage: bash tests/install-limit.test.sh [--image <name>=<ref>]... [moodle|gibbon|owncloud|odoo|owncloud-finished|odoo-finished]...
+# And nothing of a set-up outlives its stop (orphans, D506-19): the Gibbon image's own install-gate.sh stops a start whose
+# step hangs the way install.sh does in auto.php, at a limit of 3 s. The start may wake as soon as its step has ended, and it
+# then ends the watchdog. A kill that waits 0.3 s after each signal puts that moment inside the watchdog's round every time.
+# Four shapes of step: one that ends with its child, one that goes on to a next command when its child has ended, one whose
+# child holds SIGTERM back, and one that keeps starting children. A fifth is the start's own: it goes on after a step that
+# failed, and its next step must not begin. The set-up page and a clouve-ops sshd that the start had started end with them, and both are
+# back after the stop. What runs beside the start (a health check) goes on. And a start that ends the limit before the
+# watchdog has begun its sleep isn't held up by it.
+# The file is the same in all eight images.
+# odoo-frozen: Odoo's real first install with its database frozen in the middle (docker pause): two seconds after the
+# STOPPED line nothing of the install still runs, and nothing of it is there once the database answers again.
+#
+# Usage: bash tests/install-limit.test.sh [--image <name>=<ref>]...
+#                                         [moodle|gibbon|owncloud|odoo|owncloud-finished|odoo-finished|odoo-frozen|orphans]...
 #   <name> is moodle, gibbon, owncloud, odoo or their databases' moodle-mysql, gibbon-mysql, owncloud-mariadb and
-#   odoo-postgres; each defaults to r0.clv.zone/e2eorg/<name>:latest. All six cases by default. Names start with
+#   odoo-postgres; each defaults to r0.clv.zone/e2eorg/<name>:latest. All eight cases by default. Names start with
 #   INSTALL_LIMIT_TEST_PREFIX (default ilt)-<pid>; everything the run makes is removed at its end. Every docker run
 #   takes HOG_CPUSET's cores when it is set. Needs Docker. About 20 minutes.
 # ============================================================================
@@ -60,12 +73,12 @@ while [ $# -gt 0 ]; do
       IMG[${2%%=*}]="${2#*=}"
       shift
       ;;
-    moodle | gibbon | owncloud | odoo | owncloud-finished | odoo-finished) APPS+=("$1") ;;
+    moodle | gibbon | owncloud | odoo | owncloud-finished | odoo-finished | odoo-frozen | orphans) APPS+=("$1") ;;
     *) sed -n 's/^# \{0,1\}//; /^Usage:/,/^Needs Docker/p' "${BASH_SOURCE[0]}" >&2; exit 2 ;;
   esac
   shift
 done
-[ ${#APPS[@]} -gt 0 ] || APPS=(moodle gibbon owncloud odoo owncloud-finished odoo-finished)
+[ ${#APPS[@]} -gt 0 ] || APPS=(moodle gibbon owncloud odoo owncloud-finished odoo-finished odoo-frozen orphans)
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -83,6 +96,9 @@ RUNS=()
 # end_run RUN: removes one case's containers (with their anonymous volumes), network, volumes and stub image. Each case
 # ends with it, so no case's volumes wait for the run's end (NOTE-56, D503-838); the trap runs it again for every case.
 end_run() {
+  local shape i
+  docker unpause "$1-db" > /dev/null 2>&1
+  for shape in ends goes-on holds forks steps early; do for i in 1 2 3; do docker rm -f "$1-$shape-$i" > /dev/null 2>&1; done; done
   docker rm -f -v "$1-app" "$1-db" > /dev/null 2>&1
   docker network rm "$1-net" > /dev/null 2>&1
   docker volume rm -f "$1-v1" "$1-v2" "$1-v3" "$1-db_data" > /dev/null 2>&1
@@ -273,11 +289,128 @@ finished() {
 }
 
 RUN=
+# orphans: three starts of each shape side by side, since each mostly waits.
+orphans() {
+  local i shape d="$WORK/orphans"
+  echo "orphans: ${IMG[gibbon]}, a step that hangs, a limit of 3 s and a kill that waits after each signal"
+  mkdir -p "$d/bin"
+  # php: a step's child. The one that holds SIGTERM back keeps that through its exec.
+  printf '%s\n' '#!/bin/sh' '[ ! -e /tmp/holds ] || trap "" TERM' 'exec sleep 777' > "$d/bin/php"
+  # install.sh's chain: a subshell, as_site_user and php. "goes-on" is Moodle's: a step that failed is only a warning.
+  cat > "$d/step.sh" <<'IN'
+set -e
+. /clouve/gibbon/installer/site-user.sh
+if [ "$1" = goes-on ]; then as_site_user php first.php < <(echo x) || echo "a warning"; fi
+while [ "$1" = forks ]; do as_site_user php more.php & sleep 0.25; done
+(cd /tmp; as_site_user php auto.php < <(echo x))
+IN
+  printf '%s\n' 'mkdir -p /run/sshd' 'exec /usr/sbin/sshd -D' > "$d/sshd.sh"
+  # what the stopped start runs: the wait for a person, as it is, and a look around 4 s into it, which ends the wait
+  printf '%s\n' '. /clouve/gibbon/installer/install-gate.sh' '(sleep 4; bash /t/left.sh; builtin kill -TERM "$$") &' > "$d/wait.sh"
+  cat > "$d/left.sh" <<'IN'
+out= beside=no sshd=0
+for p in /proc/[0-9]*; do
+  case "$(tr '\0' ' ' < "$p/cmdline" 2> /dev/null)" in
+    'sleep 777 '*) out+=" php" ;;
+    'bash /t/step.sh '*) out+=" shell" ;;
+    'sleep 555 '*) beside=yes ;;
+  esac
+  ! [ "$p/exe" -ef /usr/sbin/sshd ] || sshd=$((sshd + 1))
+done
+echo "left:${out:- none}, health check $beside, sshd $sshd, page $(curl -s -m 10 http://localhost/ | sed -n 's/.*<h1>\(.*\)<\/h1>.*/\1/p')"
+IN
+  cat > "$d/start.sh" <<'IN'
+. /clouve/gibbon/installer/clouve-signal.sh
+signal_writer_pids() { :; }
+. /clouve/gibbon/installer/install-gate.sh
+. /clouve/standin/standin.sh
+export PATH="/t/bin:$PATH"
+mkdir -p /tmp/top
+GATE_APP=x GATE_TITLE=X GATE_TOP=/tmp/top GATE_LIB=/t/wait.sh
+if [ "$1" = early ]; then
+  # The start's one request to end comes when the watchdog has set its trap and not begun its sleep, which takes 2 s here.
+  _gate_limit_seconds() { echo 60; }
+  trap() { builtin trap "$@"; [ "${FUNCNAME[1]}" != _gate_limit_watch ] || command sleep 2; }
+  s=$SECONDS; gate_limit_start 60 1; sleep 1; gate_limit_end; s=$((SECONDS - s))
+  if ((s < 20)); then echo "ended at once"; else echo "held up for $s s"; fi
+  exit 0
+fi
+_gate_limit_seconds() { echo 3; }
+kill() { local rc=0; builtin kill "$@" || rc=$?; sleep 0.3; return "$rc"; }
+[ "$1" != holds ] || : > /tmp/holds
+STANDIN_APP=x STANDIN_TITLE=X STANDIN_PORT=80 STANDIN_PATHS=""
+standin_start setup
+ssh-keygen -A > /dev/null
+bash /t/sshd.sh &
+set -e
+gate_limit_start 3 1 bash /t/sshd.sh
+echo "the step begins"
+# "steps": the start itself goes on after a step that failed. The watchdog's signal to the start has to end it there.
+if [ "$1" = steps ]; then
+  bash /t/step.sh ends || true
+  echo "the next step begins"
+fi
+bash /t/step.sh "$1"
+IN
+  chmod -R a+rX "$d"
+  chmod 755 "$d/bin/php"
+  for shape in ends goes-on holds forks steps early; do
+    for i in 1 2 3; do
+      timeout 90 docker run --rm --init --name "$RUN-$shape-$i" --network none --pull=never ${HOG_CPUSET:+--cpuset-cpus="$HOG_CPUSET"} \
+        -v "$d:/t:ro" --entrypoint bash "${IMG[gibbon]}" /t/start.sh "$shape" > "$WORK/orphans-$shape-$i" 2>&1 &
+      [ "$shape" = early ] || {
+        # What a health check is to the start: a process beside it, not below it.
+        for _ in {1..100}; do grep -q '^the step begins' "$WORK/orphans-$shape-$i" 2> /dev/null && break; sleep 0.2; done
+        timeout 60 docker exec "$RUN-$shape-$i" sleep 555
+      } > /dev/null 2>&1 &
+    done
+    wait
+  done
+  for shape in ends goes-on holds forks steps; do
+    for i in 1 2 3; do
+      assert_eq "orphans, $shape: the start stops at its limit in the step that hangs, nothing of it still runs, and the page and sshd are back ($i of 3)" \
+        "stopped, left: none, health check yes, sshd 1, page X needs Clouve support" \
+        "$(awk '/^the next step/ { s = $0 ", " } /STOPPED/ { s = s "stopped, " } /^left:/ { l = $0 } END { print s l }' "$WORK/orphans-$shape-$i")"
+    done
+  done
+  assert_eq "orphans, early: a start that ends the limit before the watchdog sleeps goes on at once (3 of 3)" "3 ended at once" \
+    "$(cat "$WORK"/orphans-early-* | sort | uniq -c | sed 's/^ *//')"
+}
+
+# frozen: Odoo's real first install, its database frozen in the middle
+frozen() {
+  local n=0 left
+  # What still runs of the install: its script, Odoo, and the tee of its log
+  # shellcheck disable=SC2016  # runs in the container
+  left='n=0; for d in /proc/[0-9]*; do [ "${d#/proc/}" != "$$" ] || continue
+    case "$(tr "\0" " " < "$d/cmdline" 2> /dev/null)" in *"/odoo "*"-i base"* | *"/odoo shell"* | *installer/install.sh* | "tee /tmp/"*) n=$((n + 1)) ;; esac; done; echo "$n"'
+  echo "odoo-frozen: ${IMG[odoo]}, its real first install on a database that freezes, a limit of $LIMIT s"
+  if ! new_site odoo || ! start_app odoo "${IMG[odoo]}"; then fail "odoo-frozen: the site and the start"; return; fi
+  until (($(docker exec "$RUN-db" psql -U odoo -d odoo -Atc "SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public'" 2> /dev/null || echo 0) >= 5)); do
+    ((n++ < 300)) || { fail "odoo-frozen: the install makes its first tables"; return; }
+    sleep 0.2
+  done
+  docker pause "$RUN-db" > /dev/null
+  # docker top, not a process in the container: before the limit it only has to be there
+  assert_eq "odoo-frozen: the install runs when its database freezes" "yes" "$( (($(docker exec "$RUN-app" sh -c "$left") > 0)) && echo yes || echo no)"
+  if ! wait_for '^\[clouve-start\] STOPPED ' $((LIMIT + 60)); then fail "odoo-frozen: the set-up stops at its limit"; return; fi
+  sleep 2
+  assert_eq "odoo-frozen: 2 s after the STOPPED line nothing of the install still runs" "0" "$(docker exec "$RUN-app" sh -c "$left")"
+  docker unpause "$RUN-db" > /dev/null
+  sleep 3
+  assert_eq "odoo-frozen: ... nor once the database answers again" "0" "$(docker exec "$RUN-app" sh -c "$left")"
+  docker rm -f -v "$RUN-app" "$RUN-db" > /dev/null 2>&1
+}
+
 for app in "${APPS[@]}"; do
   [ -z "$RUN" ] || end_run "$RUN"
   RUN="$PREFIX-$app"
   RUNS+=("$RUN")
-  case "$app" in *-finished) finished "${app%-finished}"; continue ;; esac
+  case "$app" in
+    *-finished) finished "${app%-finished}"; continue ;;
+    odoo-frozen) frozen; continue ;;
+    orphans) orphans; continue ;;
+  esac
   T="${TITLE[$app]}"
   echo "$app: ${IMG[$app]}, its install step a stub that sleeps, a limit of $LIMIT s"
   if ! stub_image "$app" || ! new_site "$app" || ! start_app "$app"; then
